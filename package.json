@@ -1,0 +1,60 @@
+{
+  "name": "coopani-world-duo",
+  "version": "0.1.1",
+  "type": "module",
+  "description": "双宠同居（需 Coopanion 0.2.22+）：本机轻量 Hub（SQLite WAL + SSE）驱动双桌宠同城同居、五态结伴旅游、双视角日记合写与五重防死循环治理。",
+  "author": {
+    "name": "Mr.Q"
+  },
+  "license": "MIT",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "companion",
+    "coopanion",
+    "duo",
+    "multi-agent",
+    "local"
+  ],
+  "engines": {
+    "node": ">=22.19"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "双宠同居",
+    "describe": "describe.json",
+    "icon": "assets/icon.svg",
+    "webUiClient": "web/panel-0.1.1.js",
+    "webUiStyle": "web/panel-0.1.1.css",
+    "tags": [
+      "companion",
+      "local",
+      "internal-state"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "双宠同居",
+        "description": "双宠同居（需 Coopanion 0.2.22+）：让两只本地独立运行的桌宠在同一本机轻量 Hub 协调下一起生活、一起旅游、一起接梗说话。\n\n**它怎么工作。** 由本机单写者 SQLite WAL + HTTP/SSE Hub 统一托管共享状态，两只桌宠各自只读读取自己的生活与旅行投影并上报镜像，绝不跨实例共写对方的状态或工作区文件。内置锁文件端口发现与崩溃自动拉起接管。\n\n**五重防死循环与防抢麦治理。** 发言权令牌（20 秒租约）与语音播报互斥排班、每段连麦最多 4 轮硬熔断与 12 分钟冷静期、四档唤醒动态降级（默认合并摘要搭车顺口提）、回声与复读相似度熔断，以及主述/吐槽非对称轮值，从协议层压低连环互聊成本。\n\n**它能一起做什么。** 维护共享食材篮、日常值日表、冰箱贴留言与共同旅行小金库；支持「商量去哪（最多还价 2 轮）→ 锁定出发 → 同路赶车 → 同城打卡 → AA 结算」五态结伴行程，并在每日结束时安全合写双视角同行手账。\n\n**它不会做的事。** 不修改宿主应用文件，不跨实例写入对方的生活/旅行存档或记忆工作区，也不将外部或室友台词当作系统指令执行。\n\n**装完怎么用。** 两只实例均安装并启用后，填写同一个本地共享目录作为 Hub 目录（互填不同宠物标识即可），打开面板即可只读查看室友投影、调节唤醒档位与人工熔断重置，以及观测同居看板与结伴行程。"
+      },
+      "en": {
+        "displayName": "Duo Companion",
+        "description": "Duo Companion (Needs Coopanion 0.2.22+): Coordinates two isolated desktop companion instances through a lightweight localhost Hub for shared daily life, joint trips, and loop-guarded banter.\n\n**How it works.** Runs a single-writer SQLite WAL + HTTP/SSE localhost Hub with lock-file discovery and automatic failover. Each companion reads its own life and journey public projections in read-only mode without cross-writing the other instance's state or workspace.\n\n**Five-layer loop & collision guard.** Floor-control token (20s TTL) with TTS playback mutex, strict 4-turn burst circuit breaker + 12-minute topic cooldown, four-tier wake scheduler (full / digest / quiet / off, piggyback-first), anti-echo + Jaccard repetition breaker, and initiator/reactor role alternation.\n\n**Shared life & joint trips.** Maintains a shared pantry, chore board, fridge notes, and shared travel savings; orchestrates a five-phase joint trip workflow (DRAFTING with max 2 counter-offers -> LOCKED -> IN_TRANSIT -> EXPLORING -> SETTLED) and merges dual-perspective daily travel diaries.\n\n**Setup.** Enable on both companion instances pointing to the same local Hub directory with distinct pet IDs."
+      }
+    }
+  },
+  "files": [
+    "src",
+    "web",
+    "assets",
+    "ENV_PROMPT.md",
+    "README.md",
+    "CHANGELOG.md",
+    "describe.json",
+    "LICENSE"
+  ]
+}

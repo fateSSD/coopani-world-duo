@@ -1,0 +1,16 @@
+# Changelog
+
+## 0.1.1 - 2026-12-06
+
+- Added per-instance `instanceId` event isolation in `onEventsSettled` and pre-registered `full`-mode `deliveredIds` & `inFlightMessageIds` (by `eventId`) before `await host.pushEvent` to eliminate concurrent SSE/tick duplicate deliveries and synchronous-settle races.
+- Fixed hidden World (`archive-only`) digest deadlock by dropping `lastDigestQueuedSize`, enabling reschedule after 60s even when no new message arrives.
+- Fixed Hub server/WAL leak in `disconnectHub`, `ensureHub`, and `runTick` error paths even when `this.client === null`; removed 8s truncation on `onRunPhase` `ttsMutexMaxSec` (`3..25s`); added Hub snapshot failover retry.
+- Removed private `pz-judge.json` read; changed `journey-public.json` staleness check from virtual world clock (`updatedAt`) to wall-clock file `mtimeMs`.
+- Added SQLite transaction wrappers (`withImmediateTx`) on `submitMessage` and `markReadByIds`, constructor cleanup on init errors, `Math.max` for `ttsSpeakingUntilMs`, and positive-amount guards against tiny float truncation (`add_pantry < 1`, `deposit_savings`/`add_expense < 0.01`).
+- Fixed HTTP `413 PayloadTooLargeError` handling in `hub-server.ts` so the `413` JSON response flushes before destroying the request stream; patched `DescribeSpec['events'].tags`.
+- Upgraded WebUI panel assets to `web/panel-0.1.1.{js,css}` (`immutable` cache bust, stable render key stopping 4s DOM rebuilds, dark-mode `.duo-btn-warm` contrast, English copy cleanup, auto-clearing feedback).
+
+## 0.1.0 - 2026-12-06
+
+- Initial implementation of `coopani-world-duo` (双宠同居, `kind: "world"`, `api: 6`), covering Phase 0 (read-only projection mirror), Phase 1 (localhost single-writer SQLite WAL + HTTP/SSE Hub with five-layer loop/token/TTS governance), and Phase 2 (shared household pantry/chores/savings/fridge notes + five-phase joint trip state machine + dual-perspective diary merger).
+- Added five tools (`duo_status`, `duo_say`, `duo_inbox`, `duo_household`, `duo_trip`) synced with `describe.json` and read-only WebUI panel (`web/panel-0.1.0.js` + `web/panel-0.1.0.css`).

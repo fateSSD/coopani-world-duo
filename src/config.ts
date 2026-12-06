@@ -1,0 +1,144 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import type { ConfigGroup } from 'cortico/core/config-schema.ts';
+import type { WorldSection } from 'cortico/world.ts';
+import type { WakeTier } from './protocol.ts';
+
+export const DUO_WORLD_ID = 'duo';
+
+export interface DuoConfigSection extends WorldSection {
+  /** 本机轻量 Hub 数据与锁目录（两只桌宠填同一个本地目录）。 */
+  hubDir: string;
+  /** 本宠唯一标识（如 yinyu 或 chloe；留空时按实例目录自动推导）。 */
+  petId: string;
+  /** 本宠展示名（默认读取宿主 botName）。 */
+  petName: string;
+  /** 默认唤醒档位：full / digest / quiet / off。 */
+  wakeTier: WakeTier;
+  /** 连麦最大轮次硬上限（默认 4，范围 2-8）。 */
+  maxBurstTurns: number;
+  /** 连麦熔断后的同主题冷却分钟数（默认 12，范围 5-30）。 */
+  burstCooldownMin: number;
+  /** 单宠每日互聊推送上限（默认 40，范围 5-200）。 */
+  dailyChatCap: number;
+  /** TTS 播报防抢麦最大等待秒数（默认 12，范围 3-25）。 */
+  ttsMutexMaxSec: number;
+  /** 共享生活与旅行合写日记是否纳入上下文感知。 */
+  shareLifeAndJourney: boolean;
+}
+
+export function defaultDuoHubDir(): string {
+  return join(homedir(), '.coopanion-duo');
+}
+
+export const DUO_DEFAULTS = (): DuoConfigSection => ({
+  enabled: false,
+  hubDir: defaultDuoHubDir(),
+  petId: '',
+  petName: '',
+  wakeTier: 'digest',
+  maxBurstTurns: 4,
+  burstCooldownMin: 12,
+  dailyChatCap: 40,
+  ttsMutexMaxSec: 12,
+  shareLifeAndJourney: true,
+});
+
+/** 生成设置页配置分组；所有属性键必须带完整的 worlds.duo. 前缀。 */
+export function duoConfigGroups(language?: string): ConfigGroup[] {
+  const isZh = !language || language.startsWith('zh');
+  return [
+    {
+      id: `${DUO_WORLD_ID}.main`,
+      owner: `world:${DUO_WORLD_ID}`,
+      schema: {
+        type: 'object',
+        title: isZh ? '双宠同居' : 'Duo Companion',
+        properties: {
+          [`worlds.${DUO_WORLD_ID}.hubDir`]: {
+            type: 'string',
+            title: isZh ? '本机联机 Hub 目录' : 'Local Hub Directory',
+            description: isZh
+              ? '两只桌宠共用的本机数据与锁目录绝对路径（例如 D:\\coopanion\\duo-hub-data 或默认 ~/.coopanion-duo）。不可指向 Coopanion 安装目录。'
+              : 'Shared local directory for duo-hub.sqlite, hub.lock, and merged duo diaries.',
+            'x-path': { kind: 'directory' },
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.petId`]: {
+            type: 'string',
+            title: isZh ? '本宠标识（petId）' : 'Pet ID',
+            description: isZh
+              ? '本实例在双宠中的唯一英文标识（如 yinyu 或 chloe）；留空时按数据目录自动生成。'
+              : 'Unique identifier for this companion instance (e.g. yinyu or chloe).',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.petName`]: {
+            type: 'string',
+            title: isZh ? '显示昵称' : 'Display Nickname',
+            description: isZh
+              ? '室友与面板看到的昵称；留空时直接使用当前桌宠名称。'
+              : 'Nickname shown to the roommate and panel; defaults to companion botName.',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.wakeTier`]: {
+            type: 'string',
+            enum: ['full', 'digest', 'quiet', 'off'],
+            title: isZh ? '唤醒档位' : 'Wake Tier',
+            description: isZh
+              ? 'full 全量实时唤醒（受 4 轮熔断保护）；digest 默认合批搭车；quiet 仅记入信箱不打扰；off 关闭接收。'
+              : 'Wake scheduling tier: full, digest (default piggyback), quiet, or off.',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.maxBurstTurns`]: {
+            type: 'integer',
+            minimum: 2,
+            maximum: 8,
+            title: isZh ? '连麦熔断轮数上限' : 'Max Burst Turns',
+            description: isZh
+              ? '同一段连续互动达到该轮数后强制停火归档（默认 4 轮），防止无限互聊循环。'
+              : 'Hard turn limit for a single banter burst (default 4).',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.burstCooldownMin`]: {
+            type: 'integer',
+            minimum: 5,
+            maximum: 30,
+            title: isZh ? '熔断冷静期（分钟）' : 'Burst Cooldown (Minutes)',
+            description: isZh
+              ? '达到连麦轮数上限后同主题冷却分钟数（默认 12 分钟），仅人类发言或新里程碑可重置。'
+              : 'Cooldown minutes after burst cap (default 12).',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.dailyChatCap`]: {
+            type: 'integer',
+            minimum: 5,
+            maximum: 200,
+            title: isZh ? '单日互聊推送上限' : 'Daily Chat Cap',
+            description: isZh
+              ? '单只桌宠每天最多触发的互聊唤醒次数（默认 40），超出自动降为 quiet 归档。'
+              : 'Daily push limit per pet before auto-downgrading to quiet (default 40).',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.ttsMutexMaxSec`]: {
+            type: 'integer',
+            minimum: 3,
+            maximum: 25,
+            title: isZh ? '语音防抢麦最长等待（秒）' : 'TTS Mutex Max Wait (s)',
+            description: isZh
+              ? '检测到室友正在语音播报时，下行消息延迟投递的最长等待秒数（默认 12 秒）。'
+              : 'Maximum seconds to wait while roommate TTS is speaking (default 12s).',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.shareLifeAndJourney`]: {
+            type: 'boolean',
+            title: isZh ? '联动模拟鱼生与环游世界投影' : 'Mirror Life & Journey Projections',
+            description: isZh
+              ? '开启后只读镜像本实例 life-public.json 与 journey-public.json 到 Hub。'
+              : 'Read-only mirror local life-public.json and journey-public.json.',
+            'x-hot': true,
+          },
+        },
+      },
+    },
+  ];
+}

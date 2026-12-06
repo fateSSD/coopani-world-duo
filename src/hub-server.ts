@@ -1,0 +1,609 @@
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { DuoHubStore, type HubPolicyOptions } from './hub-store.ts';
+import {
+  writeFileAtomic,
+  type DuoMessage,
+  type GovernanceState,
+  type HouseholdState,
+  type HubSnapshot,
+  type InboxScope,
+  type PetProjection,
+  type SayRequest,
+  type SayResult,
+  type TripState,
+  type WakeTier,
+} from './protocol.ts';
+
+export interface HubLockFile {
+  pid: number;
+  port: number;
+  token: string;
+  ownerPetId: string;
+  startedAtMs: number;
+}
+
+interface SseClient {
+  petId: string;
+  res: ServerResponse;
+}
+
+const MAX_BODY_BYTES = 256 * 1024;
+
+class PayloadTooLargeError extends Error {
+  constructor(message = 'Request body exceeds 256 KB limit.') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const lenHeader = Number(req.headers['content-length'] || '0');
+  if (Number.isFinite(lenHeader) && lenHeader > MAX_BODY_BYTES) {
+    throw new PayloadTooLargeError();
+  }
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  for await (const c of req) {
+    const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+    totalBytes += buf.length;
+    if (totalBytes > MAX_BODY_BYTES) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.headersSent) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(payload, 'utf8'),
+  });
+  res.end(payload);
+}
+
+export class DuoHubServer {
+  readonly hubDir: string;
+  readonly lockPath: string;
+  readonly ownerPetId: string;
+  readonly token: string;
+  readonly store: DuoHubStore;
+  private server: Server | null = null;
+  private port = 0;
+  private readonly sseClients = new Set<SseClient>();
+  private readonly pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(hubDir: string, ownerPetId: string, token?: string, policy: HubPolicyOptions = {}) {
+    this.hubDir = hubDir;
+    this.lockPath = join(hubDir, 'hub.lock');
+    this.ownerPetId = ownerPetId;
+    this.token = token || randomBytes(16).toString('hex');
+    this.store = new DuoHubStore(hubDir, policy);
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  private broadcast(event: string, data: unknown, targetPetId?: string): void {
+    const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const c of this.sseClients) {
+      if (targetPetId && c.petId !== targetPetId) continue;
+      try {
+        c.res.write(line);
+      } catch {
+        this.sseClients.delete(c);
+      }
+    }
+  }
+
+  private scheduleSayBroadcast(res: SayResult): void {
+    if (!res.accepted || !res.message || res.deliveredMode === 'quiet') return;
+    const msg = res.message;
+    const delay = res.delayMs ?? 0;
+    if (delay > 0) {
+      const t = setTimeout(() => {
+        this.pendingTimers.delete(t);
+        this.broadcast('message', msg, msg.targetPetId || undefined);
+      }, delay);
+      t.unref?.();
+      this.pendingTimers.add(t);
+    } else {
+      this.broadcast('message', msg, msg.targetPetId || undefined);
+    }
+  }
+
+  async start(): Promise<HubLockFile> {
+    if (this.server) {
+      return { pid: process.pid, port: this.port, token: this.token, ownerPetId: this.ownerPetId, startedAtMs: Date.now() };
+    }
+
+    this.server = createServer(async (req, res) => {
+      try {
+        const u = new URL(req.url || '/', 'http://127.0.0.1');
+        if (req.method === 'GET' && u.pathname === '/health') {
+          sendJson(res, 200, { ok: true, pid: process.pid, ownerPetId: this.ownerPetId, port: this.port });
+          return;
+        }
+
+        const auth = req.headers.authorization || '';
+        const queryToken = u.searchParams.get('token') || '';
+        const authorized = auth === `Bearer ${this.token}` || queryToken === this.token;
+        if (!authorized) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
+
+        if (req.method === 'GET' && u.pathname === '/api/events') {
+          const petId = u.searchParams.get('petId') || '';
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+          });
+          res.write(`event: ready\ndata: ${JSON.stringify({ petId, port: this.port })}\n\n`);
+          const client: SseClient = { petId, res };
+          this.sseClients.add(client);
+          req.on('close', () => {
+            this.sseClients.delete(client);
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && u.pathname === '/api/snapshot') {
+          sendJson(res, 200, this.store.getSnapshot(this.url, process.pid));
+          return;
+        }
+
+        if (req.method !== 'POST') {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+
+        if (u.pathname === '/api/pets/sync') {
+          const pet = this.store.upsertPet(body as unknown as PetProjection);
+          this.broadcast('state', { kind: 'pet_sync', petId: pet.petId });
+          sendJson(res, 200, pet);
+          return;
+        }
+
+        if (u.pathname === '/api/pets/remove') {
+          const petId = String(body.petId || '').trim();
+          const removed = this.store.removePet(petId);
+          if (removed) this.broadcast('state', { kind: 'pet_remove', petId });
+          sendJson(res, 200, { removed });
+          return;
+        }
+
+        if (u.pathname === '/api/pets/wake-tier') {
+          const pet = this.store.setPetWakeTier(String(body.petId || ''), body.wakeTier);
+          this.broadcast('state', { kind: 'wake_tier', petId: String(body.petId || '') });
+          sendJson(res, 200, { pet });
+          return;
+        }
+
+        if (u.pathname === '/api/pets/tts') {
+          const pet = this.store.setTtsSpeaking(
+            String(body.petId || ''),
+            Boolean(body.speaking),
+            body.durationMs ? Number(body.durationMs) : 10_000,
+          );
+          sendJson(res, 200, { pet });
+          return;
+        }
+
+        if (u.pathname === '/api/say') {
+          const result = this.store.submitMessage(body as unknown as SayRequest);
+          this.scheduleSayBroadcast(result);
+          this.broadcast('state', { kind: 'say', accepted: result.accepted });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (u.pathname === '/api/governance/reset') {
+          const gov = this.store.resetBurstCooldown();
+          this.broadcast('state', { kind: 'governance_reset' });
+          sendJson(res, 200, gov);
+          return;
+        }
+
+        if (u.pathname === '/api/governance/policy') {
+          const gov = this.store.updatePolicy(body as HubPolicyOptions);
+          this.broadcast('state', { kind: 'governance_policy' });
+          sendJson(res, 200, gov);
+          return;
+        }
+
+        if (u.pathname === '/api/inbox') {
+          const items = this.store.queryInbox({
+            petId: String(body.petId || ''),
+            scope: body.scope as InboxScope,
+            unreadOnly: Boolean(body.unreadOnly),
+            excludeQuiet: Boolean(body.excludeQuiet),
+            limit: body.limit ? Number(body.limit) : 15,
+          });
+          sendJson(res, 200, { items });
+          return;
+        }
+
+        if (u.pathname === '/api/inbox/mark-read') {
+          const ids = Array.isArray(body.messageIds) ? body.messageIds.map(Number) : [];
+          const updated = this.store.markReadByIds(String(body.petId || ''), ids);
+          sendJson(res, 200, { updated });
+          return;
+        }
+
+        if (u.pathname === '/api/household') {
+          const resH = this.store.mutateHousehold(
+            String(body.petId || ''),
+            String(body.petName || '桌宠'),
+            String(body.action || ''),
+            (body.payload as Record<string, unknown>) || {},
+          );
+          let sayResult: SayResult | null = null;
+          if (resH.emitEvent) {
+            sayResult = this.store.submitMessage(resH.emitEvent);
+            this.scheduleSayBroadcast(sayResult);
+          }
+          this.broadcast('state', { kind: 'household' });
+          sendJson(res, 200, { ...resH, sayResult });
+          return;
+        }
+
+        if (u.pathname === '/api/trip') {
+          const resT = this.store.mutateTrip(
+            String(body.petId || ''),
+            String(body.petName || '桌宠'),
+            String(body.action || ''),
+            (body.payload as Record<string, unknown>) || {},
+          );
+          let sayResult: SayResult | null = null;
+          if (resT.emitEvent) {
+            sayResult = this.store.submitMessage(resT.emitEvent);
+            this.scheduleSayBroadcast(sayResult);
+          }
+          this.broadcast('state', { kind: 'trip' });
+          sendJson(res, 200, { ...resT, sayResult });
+          return;
+        }
+
+        sendJson(res, 404, { error: 'Not found' });
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          if (!res.writableEnded && !res.headersSent) {
+            const payload = JSON.stringify({ error: err.message });
+            res.writeHead(413, {
+              'content-type': 'application/json; charset=utf-8',
+              'content-length': Buffer.byteLength(payload, 'utf8'),
+              connection: 'close',
+            });
+            res.end(payload, () => {
+              // Half-close (FIN) so Windows loopback clients can read the 413 body before socket teardown; fallback destroy if peer stalls
+              res.socket?.end();
+              const timer = setTimeout(() => req.destroy(), 250);
+              timer.unref?.();
+            });
+          } else {
+            req.destroy();
+          }
+          return;
+        }
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    await new Promise<void>((resolveListen, rejectListen) => {
+      this.server!.once('error', rejectListen);
+      this.server!.listen(0, '127.0.0.1', () => {
+        const addr = this.server!.address();
+        this.port = typeof addr === 'object' && addr ? addr.port : 0;
+        resolveListen();
+      });
+    });
+
+    // 每 25 秒发送 SSE 心跳注释帧，防止 Node fetch/undici 300s 无数据断开
+    this.pingTimer = setInterval(() => {
+      for (const c of this.sseClients) {
+        try {
+          c.res.write(': ping\n\n');
+        } catch {
+          this.sseClients.delete(c);
+        }
+      }
+    }, 25_000);
+    this.pingTimer.unref?.();
+
+    const lock: HubLockFile = {
+      pid: process.pid,
+      port: this.port,
+      token: this.token,
+      ownerPetId: this.ownerPetId,
+      startedAtMs: Date.now(),
+    };
+    writeFileAtomic(this.lockPath, JSON.stringify(lock, null, 2));
+    return lock;
+  }
+
+  async stop(): Promise<void> {
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    for (const t of this.pendingTimers) clearTimeout(t);
+    this.pendingTimers.clear();
+    for (const c of this.sseClients) {
+      try {
+        c.res.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      const closePromise = new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
+      srv.closeAllConnections?.();
+      await closePromise;
+    }
+
+    try {
+      if (existsSync(this.lockPath)) {
+        const cur = JSON.parse(readFileSync(this.lockPath, 'utf8')) as HubLockFile;
+        if (cur.pid === process.pid && cur.token === this.token) {
+          unlinkSync(this.lockPath);
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    this.store.close();
+  }
+}
+
+export class DuoHubClient {
+  readonly lock: HubLockFile;
+
+  constructor(lock: HubLockFile) {
+    this.lock = lock;
+  }
+
+  get url(): string {
+    return `http://127.0.0.1:${this.lock.port}`;
+  }
+
+  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+    const res = await fetch(`${this.url}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${this.lock.token}`,
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(4000),
+    });
+    const text = await res.text();
+    const data = text ? JSON.parse(text) : {};
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `HTTP ${res.status}`);
+    }
+    return data as T;
+  }
+
+  snapshot(): Promise<HubSnapshot> {
+    return this.request<HubSnapshot>('GET', '/api/snapshot');
+  }
+
+  syncPet(proj: PetProjection): Promise<PetProjection> {
+    return this.request<PetProjection>('POST', '/api/pets/sync', proj);
+  }
+
+  removePet(petId: string): Promise<{ removed: boolean }> {
+    return this.request('POST', '/api/pets/remove', { petId });
+  }
+
+  setWakeTier(petId: string, wakeTier: WakeTier): Promise<{ pet: PetProjection | null }> {
+    return this.request('POST', '/api/pets/wake-tier', { petId, wakeTier });
+  }
+
+  setTtsSpeaking(petId: string, speaking: boolean, durationMs?: number): Promise<{ pet: PetProjection | null }> {
+    return this.request('POST', '/api/pets/tts', { petId, speaking, durationMs });
+  }
+
+  say(req: SayRequest): Promise<SayResult> {
+    return this.request<SayResult>('POST', '/api/say', req);
+  }
+
+  resetBurst(): Promise<GovernanceState> {
+    return this.request<GovernanceState>('POST', '/api/governance/reset', {});
+  }
+
+  updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState> {
+    return this.request<GovernanceState>('POST', '/api/governance/policy', policy);
+  }
+
+  inbox(petId: string, scope: InboxScope, unreadOnly = false, limit = 15, excludeQuiet = false): Promise<{ items: DuoMessage[] }> {
+    return this.request('POST', '/api/inbox', { petId, scope, unreadOnly, limit, excludeQuiet });
+  }
+
+  markReadByIds(petId: string, messageIds: readonly number[]): Promise<{ updated: number }> {
+    return this.request('POST', '/api/inbox/mark-read', { petId, messageIds });
+  }
+
+  mutateHousehold(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }> {
+    return this.request('POST', '/api/household', { petId, petName, action, payload });
+  }
+
+  mutateTrip(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ trip: TripState | null; note: string; sayResult?: SayResult | null }> {
+    return this.request('POST', '/api/trip', { petId, petName, action, payload });
+  }
+}
+
+async function probeLock(lockPath: string): Promise<HubLockFile | null> {
+  if (!existsSync(lockPath)) return null;
+  try {
+    const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as HubLockFile;
+    if (!lock.port || !lock.token) return null;
+    const hr = await fetch(`http://127.0.0.1:${lock.port}/health`, { signal: AbortSignal.timeout(1000) });
+    if (!hr.ok) return null;
+    const sr = await fetch(`http://127.0.0.1:${lock.port}/api/snapshot`, {
+      headers: { authorization: `Bearer ${lock.token}` },
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!sr.ok) return null;
+    return lock;
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+/**
+ * 端口发现与自动接管：使用原子 wx 锁 + stale rename 消除 TOCTOU 脑裂，并在异常时完整关服释放资源。
+ */
+export async function connectOrSpawnHub(
+  hubDir: string,
+  petId: string,
+  policy: HubPolicyOptions = {},
+): Promise<{ client: DuoHubClient; ownedServer: DuoHubServer | null }> {
+  mkdirSync(hubDir, { recursive: true });
+  const lockPath = join(hubDir, 'hub.lock');
+  const existing = await probeLock(lockPath);
+  if (existing) {
+    return { client: new DuoHubClient(existing), ownedServer: null };
+  }
+
+  const electPath = join(hubDir, 'hub.starting.lock');
+  for (let attempt = 0; attempt < 25; attempt++) {
+    let fd: number | null = null;
+    const electToken = randomBytes(8).toString('hex');
+    try {
+      fd = openSync(electPath, 'wx');
+      writeSync(fd, JSON.stringify({ pid: process.pid, token: electToken, createdAtMs: Date.now() }), undefined, 'utf8');
+      closeSync(fd);
+      fd = null;
+
+      const recheck = await probeLock(lockPath);
+      if (recheck) {
+        return { client: new DuoHubClient(recheck), ownedServer: null };
+      }
+      const srv = new DuoHubServer(hubDir, petId, undefined, policy);
+      try {
+        const lock = await srv.start();
+        return { client: new DuoHubClient(lock), ownedServer: srv };
+      } catch (startErr) {
+        await srv.stop().catch(() => {});
+        throw startErr;
+      }
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+        fd = null;
+      }
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EEXIST') {
+        // 仅当 stale 锁确实过期时通过原子 rename 抢占清理，绝不裸 unlink 误删他人新锁
+        try {
+          const st = statSync(electPath);
+          const age = Date.now() - st.mtimeMs;
+          let ownerDead = false;
+          try {
+            const raw = JSON.parse(readFileSync(electPath, 'utf8')) as { pid?: number };
+            if (typeof raw.pid === 'number' && !isPidAlive(raw.pid) && age > 2000) {
+              ownerDead = true;
+            }
+          } catch {
+            // ignore
+          }
+          if (age > 15_000 || ownerDead) {
+            const staleName = `${electPath}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+            try {
+              renameSync(electPath, staleName);
+              try { unlinkSync(staleName); } catch { /* ignore */ }
+            } catch {
+              // 已被并发者移走，直接跳过
+            }
+          }
+        } catch {
+          // ignore
+        }
+        await new Promise((r) => setTimeout(r, 200));
+        const afterWait = await probeLock(lockPath);
+        if (afterWait) {
+          return { client: new DuoHubClient(afterWait), ownedServer: null };
+        }
+        continue;
+      }
+      throw err;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        if (existsSync(electPath)) {
+          const cur = JSON.parse(readFileSync(electPath, 'utf8')) as { token?: string };
+          if (cur.token === electToken) {
+            unlinkSync(electPath);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const finalProbe = await probeLock(lockPath);
+  if (finalProbe) {
+    return { client: new DuoHubClient(finalProbe), ownedServer: null };
+  }
+  throw new Error('双宠 Hub 选举锁等待超时，暂未能连接或拉起单一 Hub，请稍后重试。');
+}

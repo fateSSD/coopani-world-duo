@@ -1,0 +1,1173 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  charNgramJaccard,
+  localDateKey,
+  localIso,
+  normalizeWakeTier,
+  wrapRoommateContent,
+  writeFileAtomic,
+  type DuoMessage,
+  type GovernanceState,
+  type HouseholdState,
+  type HubSnapshot,
+  type InboxScope,
+  type PetProjection,
+  type RoleMode,
+  type SayRequest,
+  type SayResult,
+  type TripPhase,
+  type TripState,
+} from './protocol.ts';
+
+export interface HubPolicyOptions {
+  maxBurstTurns?: number;
+  burstCooldownMin?: number;
+  dailyChatCap?: number;
+  ttsMutexMaxSec?: number;
+}
+
+function assertNonEmptyPetId(petId: unknown, field = 'petId'): string {
+  const s = typeof petId === 'string' ? petId.trim() : '';
+  if (!s) throw new Error(`${field} 不能为空。`);
+  return s;
+}
+
+export class DuoHubStore {
+  readonly hubDir: string;
+  readonly dbPath: string;
+  readonly diariesDir: string;
+  private readonly db: DatabaseSync;
+  private policy: Required<HubPolicyOptions>;
+  private closed = false;
+
+  constructor(hubDir: string, policy: HubPolicyOptions = {}) {
+    this.hubDir = hubDir;
+    this.diariesDir = join(hubDir, 'diaries');
+    this.dbPath = join(hubDir, 'duo-hub.sqlite');
+    this.policy = this.clampPolicy(policy);
+
+    mkdirSync(this.hubDir, { recursive: true });
+    mkdirSync(this.diariesDir, { recursive: true });
+
+    this.db = new DatabaseSync(this.dbPath);
+    try {
+      // 先设 busy_timeout 再开 WAL，且设 200 页自动 checkpoint 防 WAL 膨胀
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA synchronous = NORMAL;');
+      this.db.exec('PRAGMA wal_autocheckpoint = 200;');
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS pets (
+          pet_id TEXT PRIMARY KEY NOT NULL CHECK(length(trim(pet_id)) > 0),
+          json TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS kv_state (
+          key TEXT PRIMARY KEY,
+          json TEXT NOT NULL,
+          updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_id TEXT NOT NULL UNIQUE,
+          origin_pet_id TEXT NOT NULL,
+          origin_pet_name TEXT NOT NULL,
+          target_pet_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          topic TEXT NOT NULL,
+          role TEXT NOT NULL,
+          text TEXT NOT NULL,
+          wrapped_text TEXT NOT NULL,
+          burst_turn INTEGER NOT NULL,
+          final_turn INTEGER NOT NULL,
+          delivered_mode TEXT NOT NULL,
+          read_by_json TEXT NOT NULL,
+          hops INTEGER NOT NULL,
+          visible_after_ms INTEGER NOT NULL DEFAULT 0,
+          ts_ms INTEGER NOT NULL,
+          ts_local TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_messages_target_id ON messages(target_pet_id, id DESC);
+      `);
+
+      // 兼容既有数据库表幂等迁移 visible_after_ms
+      const cols = this.db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === 'visible_after_ms')) {
+        this.db.exec('ALTER TABLE messages ADD COLUMN visible_after_ms INTEGER NOT NULL DEFAULT 0;');
+      }
+      // 清理历史上可能残留的 NULL pet_id 脏行
+      this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
+
+      this.ensureDefaults();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  private withImmediateTx<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT;');
+      return out;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  private clampPolicy(policy: HubPolicyOptions): Required<HubPolicyOptions> {
+    return {
+      maxBurstTurns: Math.min(8, Math.max(2, Number.isFinite(policy.maxBurstTurns) ? Number(policy.maxBurstTurns) : 4)),
+      burstCooldownMin: Math.min(30, Math.max(5, Number.isFinite(policy.burstCooldownMin) ? Number(policy.burstCooldownMin) : 12)),
+      dailyChatCap: Math.min(200, Math.max(5, Number.isFinite(policy.dailyChatCap) ? Number(policy.dailyChatCap) : 40)),
+      ttsMutexMaxSec: Math.min(25, Math.max(3, Number.isFinite(policy.ttsMutexMaxSec) ? Number(policy.ttsMutexMaxSec) : 12)),
+    };
+  }
+
+  updatePolicy(policy: HubPolicyOptions, nowMs: number = Date.now()): GovernanceState {
+    this.policy = this.clampPolicy({ ...this.policy, ...policy });
+    const gov = this.getGovernance(nowMs);
+    gov.maxBurstTurns = this.policy.maxBurstTurns;
+    gov.dailyChatCap = this.policy.dailyChatCap;
+    this.setKv('governance', gov, nowMs);
+    return gov;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      // ignore
+    }
+    try {
+      this.db.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  private getKv<T>(key: string): T | null {
+    const row = this.db.prepare('SELECT json FROM kv_state WHERE key = ?').get(key) as { json?: string } | undefined;
+    if (!row?.json) return null;
+    try {
+      return JSON.parse(row.json) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  private setKv(key: string, val: unknown, nowMs: number = Date.now()): void {
+    const ms = Number.isFinite(nowMs) ? Math.floor(nowMs) : Date.now();
+    this.db
+      .prepare('INSERT INTO kv_state (key, json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET json=excluded.json, updated_at_ms=excluded.updated_at_ms')
+      .run(key, JSON.stringify(val), ms);
+  }
+
+  private ensureDefaults(): void {
+    const now = Date.now();
+    if (!this.getKv<HouseholdState>('household')) {
+      const initialHousehold: HouseholdState = {
+        homeCity: '兰州',
+        sharedSavings: 0,
+        lastMealByPetId: '',
+        lastMealTitle: '',
+        lastMealAtLocal: '',
+        sharedPantry: [],
+        choreBoard: [
+          { id: 'chore-cook', title: '轮流做晚饭', assigneePetId: '', done: false, updatedAtLocal: localIso(now) },
+          { id: 'chore-clean', title: '收拾桌面与客厅', assigneePetId: '', done: false, updatedAtLocal: localIso(now) },
+        ],
+        fridgeNotes: [],
+        updatedAtMs: now,
+        updatedAtLocal: localIso(now),
+      };
+      this.setKv('household', initialHousehold, now);
+    }
+    if (!this.getKv<GovernanceState>('governance')) {
+      const gov: GovernanceState = {
+        floorHolderPetId: '',
+        floorExpiresAtMs: 0,
+        burstTurns: 0,
+        maxBurstTurns: this.policy.maxBurstTurns,
+        burstTopic: '',
+        cooldownUntilMs: 0,
+        cooldownTopic: '',
+        lastMessageTsMs: 0,
+        dailyCounts: {},
+        dailyDate: localDateKey(now),
+        dailyChatCap: this.policy.dailyChatCap,
+        nextRolePetId: '',
+        blockedEchoCount: 0,
+        blockedRepeatCount: 0,
+        ttsDelayedCount: 0,
+      };
+      this.setKv('governance', gov, now);
+    }
+  }
+
+  upsertPet(proj: PetProjection): PetProjection {
+    const petId = typeof proj?.petId === 'string' ? proj.petId.trim() : '';
+    if (!petId) {
+      throw new Error('petId 不能为空。');
+    }
+    const nowMs = Number.isFinite(proj.updatedAtMs) ? Math.floor(proj.updatedAtMs) : Date.now();
+    const existing = this.getPet(petId);
+    // 绝不让定时 syncPet 的默认值 0 或较短刷新覆盖更长进行中的 TTS 播报窗口
+    const incomingTts = proj.ttsSpeakingUntilMs && proj.ttsSpeakingUntilMs > nowMs ? proj.ttsSpeakingUntilMs : 0;
+    const existingTts = existing && existing.ttsSpeakingUntilMs > nowMs ? existing.ttsSpeakingUntilMs : 0;
+    const effectiveTtsUntil = Math.max(incomingTts, existingTts);
+
+    const normalized: PetProjection = {
+      ...proj,
+      petId,
+      petName: String(proj.petName || petId).trim(),
+      wakeTier: normalizeWakeTier(proj.wakeTier),
+      ttsSpeakingUntilMs: effectiveTtsUntil,
+      updatedAtMs: nowMs,
+      updatedAtLocal: proj.updatedAtLocal || localIso(nowMs),
+    };
+    this.db
+      .prepare('INSERT INTO pets (pet_id, json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(pet_id) DO UPDATE SET json=excluded.json, updated_at_ms=excluded.updated_at_ms')
+      .run(normalized.petId, JSON.stringify(normalized), normalized.updatedAtMs);
+    return normalized;
+  }
+
+  listPets(maxAgeMs?: number, nowMs: number = Date.now()): PetProjection[] {
+    const rows = this.db.prepare("SELECT json FROM pets WHERE pet_id IS NOT NULL AND trim(pet_id) != '' ORDER BY updated_at_ms DESC, pet_id ASC").all() as Array<{ json: string }>;
+    const all = rows.map((r) => JSON.parse(r.json) as PetProjection);
+    if (maxAgeMs === undefined) return all;
+    return all.filter((p) => nowMs - p.updatedAtMs <= maxAgeMs);
+  }
+
+  getPet(petId: string): PetProjection | null {
+    if (!petId) return null;
+    const row = this.db.prepare('SELECT json FROM pets WHERE pet_id = ?').get(petId) as { json?: string } | undefined;
+    return row?.json ? (JSON.parse(row.json) as PetProjection) : null;
+  }
+
+  getGovernance(nowMs: number = Date.now()): GovernanceState {
+    const gov = this.getKv<GovernanceState>('governance')!;
+    const today = localDateKey(nowMs);
+    let dirty = false;
+    if (gov.dailyDate !== today) {
+      gov.dailyDate = today;
+      gov.dailyCounts = {};
+      dirty = true;
+    }
+    // 冷却期一旦自然到期，立刻自动清零 burstTurns，解决 burstCooldownMin<10 分钟时的二次死锁
+    if (gov.cooldownUntilMs > 0 && gov.cooldownUntilMs <= nowMs) {
+      gov.cooldownUntilMs = 0;
+      gov.cooldownTopic = '';
+      gov.burstTurns = 0;
+      gov.floorHolderPetId = '';
+      gov.floorExpiresAtMs = 0;
+      dirty = true;
+    }
+    gov.maxBurstTurns = this.policy.maxBurstTurns;
+    gov.dailyChatCap = this.policy.dailyChatCap;
+    if (dirty) this.setKv('governance', gov, nowMs);
+    return gov;
+  }
+
+  removePet(petId: string): boolean {
+    const clean = typeof petId === 'string' ? petId.trim() : '';
+    if (!clean) return false;
+    const res = this.db.prepare('DELETE FROM pets WHERE pet_id = ?').run(clean);
+    return Number(res.changes) > 0;
+  }
+
+  setPetWakeTier(petId: string, wakeTier: unknown): PetProjection | null {
+    const clean = assertNonEmptyPetId(petId);
+    const pet = this.getPet(clean);
+    if (!pet) return null;
+    pet.wakeTier = normalizeWakeTier(wakeTier);
+    return this.upsertPet(pet);
+  }
+
+  setTtsSpeaking(petId: string, speaking: boolean, durationMs: number = 10_000, nowMs: number = Date.now()): PetProjection | null {
+    const clean = assertNonEmptyPetId(petId);
+    const pet = this.getPet(clean);
+    if (!pet) return null;
+    const safeDur = Number.isFinite(durationMs) ? durationMs : 10_000;
+    pet.ttsSpeakingUntilMs = speaking ? nowMs + Math.min(this.policy.ttsMutexMaxSec * 1000, Math.max(1000, safeDur)) : 0;
+    // 只更新 JSON 内 TTS 到期时间，严禁刷新 updated_at_ms 伪造在线心跳
+    this.db
+      .prepare('UPDATE pets SET json = ? WHERE pet_id = ?')
+      .run(JSON.stringify(pet), pet.petId);
+    return pet;
+  }
+
+  resetBurstCooldown(nowMs: number = Date.now()): GovernanceState {
+    const gov = this.getGovernance(nowMs);
+    gov.burstTurns = 0;
+    gov.burstTopic = '';
+    gov.cooldownUntilMs = 0;
+    gov.cooldownTopic = '';
+    gov.floorHolderPetId = '';
+    gov.floorExpiresAtMs = 0;
+    this.setKv('governance', gov, nowMs);
+    return gov;
+  }
+
+  private resolveTargetPetId(originPetId: string, explicitTarget?: string, nowMs: number = Date.now()): string {
+    if (explicitTarget && explicitTarget.trim()) return explicitTarget.trim();
+    // 优先匹配 60 秒内活跃的在线室友，防止旧改名幽灵行抢路由
+    const onlineOther = this.listPets(60_000, nowMs).find((p) => p.petId !== originPetId);
+    if (onlineOther) return onlineOther.petId;
+    const anyOther = this.listPets().find((p) => p.petId !== originPetId);
+    return anyOther ? anyOther.petId : '';
+  }
+
+  /** 计算下发给接收方应扮演的非对称角色：上一条要求收方为 initiator，则本条要求收方为 reactor。 */
+  private computeReceiverRole(
+    gov: GovernanceState,
+    originPetId: string,
+    targetPetId: string,
+    nextBurst: number,
+  ): RoleMode {
+    if (nextBurst > 1) {
+      const prev = this.db.prepare("SELECT role FROM messages WHERE scope = 'room' ORDER BY id DESC LIMIT 1").get() as { role?: string } | undefined;
+      if (prev?.role === 'initiator') return 'reactor';
+      if (prev?.role === 'reactor') return 'initiator';
+    }
+    const receiver = targetPetId || originPetId;
+    if (!gov.nextRolePetId || gov.nextRolePetId === receiver) {
+      gov.nextRolePetId = originPetId;
+      return 'reactor';
+    }
+    gov.nextRolePetId = receiver;
+    return 'initiator';
+  }
+
+  submitMessage(req: SayRequest, nowMs: number = Date.now()): SayResult {
+    return this.withImmediateTx(() => {
+    const originPetId = assertNonEmptyPetId(req?.originPetId, 'originPetId');
+    const originPetName = String(req.originPetName || originPetId).trim();
+    const ms = Math.floor(nowMs);
+    const cleanText = String(req.text ?? '').trim();
+    if (!cleanText) {
+      return { accepted: false, blockedBy: 'empty', reason: '消息正文不能为空。' };
+    }
+
+    const targetPetId = this.resolveTargetPetId(originPetId, req.targetPetId, ms);
+    const gov = this.getGovernance(ms);
+
+    if ((targetPetId && targetPetId === originPetId) || (req.hops ?? 0) > 4) {
+      gov.blockedEchoCount += 1;
+      this.setKv('governance', gov, ms);
+      return { accepted: false, blockedBy: 'echo', reason: '已拦截回流给发送方自身的消息（回声阻断）。' };
+    }
+
+    if (req.userTriggered || req.milestoneTriggered) {
+      gov.burstTurns = 0;
+      gov.cooldownUntilMs = 0;
+      gov.cooldownTopic = '';
+      gov.floorHolderPetId = '';
+      gov.floorExpiresAtMs = 0;
+    }
+
+    if (
+      gov.floorHolderPetId &&
+      gov.floorHolderPetId !== originPetId &&
+      gov.floorExpiresAtMs > ms
+    ) {
+      return {
+        accepted: false,
+        blockedBy: 'floor_busy',
+        reason: `发言权令牌当前归「${gov.floorHolderPetId}」（${Math.ceil((gov.floorExpiresAtMs - ms) / 1000)} 秒后过期），请先等对方接话或令牌超时。`,
+      };
+    }
+
+    const topic = String(req.topic || req.kind || 'daily').trim();
+    if (gov.cooldownUntilMs > ms) {
+      if (!gov.cooldownTopic || gov.cooldownTopic === topic) {
+        return {
+          accepted: false,
+          blockedBy: 'cooldown',
+          cooldownUntilLocal: localIso(gov.cooldownUntilMs),
+          reason: `连麦已达 ${gov.maxBurstTurns} 轮熔断上限，处于冷静期（至 ${localIso(gov.cooldownUntilMs)}）；仅人类用户发言或新里程碑可提前重置。`,
+        };
+      }
+      // 若换了全新主题且超过 2 分钟，允许开启新一段连麦
+      if (ms - gov.lastMessageTsMs < 120_000) {
+        return {
+          accepted: false,
+          blockedBy: 'cooldown',
+          cooldownUntilLocal: localIso(gov.cooldownUntilMs),
+          reason: `连麦处于全场景短暂冷静期（至 ${localIso(gov.cooldownUntilMs)}）。`,
+        };
+      }
+      gov.burstTurns = 0;
+      gov.cooldownUntilMs = 0;
+      gov.cooldownTopic = '';
+    }
+    if (gov.lastMessageTsMs > 0 && ms - gov.lastMessageTsMs > 10 * 60_000) {
+      gov.burstTurns = 0;
+    }
+
+    if (!req.userTriggered) {
+      const recentRows = this.db
+        .prepare('SELECT text, ts_ms FROM messages ORDER BY id DESC LIMIT 2')
+        .all() as Array<{ text: string; ts_ms: number }>;
+      for (const prev of recentRows) {
+        if (ms - prev.ts_ms <= 10 * 60_000 && charNgramJaccard(cleanText, prev.text) > 0.65) {
+          gov.blockedRepeatCount += 1;
+          this.setKv('governance', gov, ms);
+          return {
+            accepted: false,
+            blockedBy: 'repeat',
+            reason: '检测到与最近两轮台词高度复读（2-gram Jaccard > 0.65），已静默截断以防客套死循环。',
+          };
+        }
+      }
+    }
+
+    const nextBurst = gov.burstTurns + 1;
+    if (nextBurst > gov.maxBurstTurns) {
+      gov.cooldownUntilMs = ms + this.policy.burstCooldownMin * 60_000;
+      gov.cooldownTopic = topic;
+      this.setKv('governance', gov, ms);
+      return {
+        accepted: false,
+        blockedBy: 'burst_cap',
+        cooldownUntilLocal: localIso(gov.cooldownUntilMs),
+        reason: `已达 ${gov.maxBurstTurns} 轮连麦硬上限，触发熔断并进入 ${this.policy.burstCooldownMin} 分钟冷却。`,
+      };
+    }
+
+    const targetPet = targetPetId ? this.getPet(targetPetId) : null;
+    const targetTier = targetPet ? normalizeWakeTier(targetPet.wakeTier) : 'digest';
+    const targetDaily = gov.dailyCounts[targetPetId || '_'] ?? 0;
+
+    if (targetTier === 'off' && !req.userTriggered) {
+      return { accepted: false, blockedBy: 'off_tier', reason: '对方当前唤醒档位为 off，消息未发送。' };
+    }
+
+    const finalTurn = nextBurst === gov.maxBurstTurns - 1;
+    const reachedCapNow = nextBurst >= gov.maxBurstTurns;
+
+    let deliveredMode: 'full' | 'digest' | 'quiet' = 'digest';
+    if (
+      reachedCapNow ||
+      targetTier === 'quiet' ||
+      targetTier === 'off' ||
+      targetDaily >= gov.dailyChatCap ||
+      (targetPet && (targetPet.isSleeping || targetPet.pzDangerActive || targetPet.handoffQuietUntilMs > ms))
+    ) {
+      deliveredMode = 'quiet';
+    } else if (targetTier === 'full') {
+      deliveredMode = 'full';
+    } else {
+      deliveredMode = 'digest';
+    }
+
+    let delayMs = 0;
+    if (deliveredMode !== 'quiet' && targetPet && targetPet.ttsSpeakingUntilMs > ms) {
+      delayMs = Math.min(this.policy.ttsMutexMaxSec * 1000, Math.max(200, targetPet.ttsSpeakingUntilMs - ms + 150));
+      gov.ttsDelayedCount += 1;
+    }
+    const visibleAfterMs = delayMs > 0 ? ms + delayMs : 0;
+
+    const role = this.computeReceiverRole(gov, originPetId, targetPetId, nextBurst);
+    const wrappedText = wrapRoommateContent(originPetName, cleanText);
+    const eventId = `duo-${ms}-${randomUUID().slice(0, 8)}`;
+    const tsLocal = localIso(ms);
+    const kind = req.kind ?? 'chat';
+    const scope: 'room' | 'system' = 'room';
+    const readBy = [originPetId];
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO messages (
+          event_id, origin_pet_id, origin_pet_name, target_pet_id,
+          kind, scope, topic, role, text, wrapped_text,
+          burst_turn, final_turn, delivered_mode, read_by_json, hops, visible_after_ms, ts_ms, ts_local
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        eventId,
+        originPetId,
+        originPetName,
+        targetPetId,
+        kind,
+        scope,
+        topic,
+        role,
+        cleanText,
+        wrappedText,
+        nextBurst,
+        finalTurn ? 1 : 0,
+        deliveredMode,
+        JSON.stringify(readBy),
+        (req.hops ?? 0) + 1,
+        visibleAfterMs,
+        ms,
+        tsLocal,
+      );
+
+    gov.burstTurns = nextBurst;
+    gov.burstTopic = topic;
+    gov.lastMessageTsMs = ms;
+    if (deliveredMode !== 'quiet' && targetPetId) {
+      gov.dailyCounts[targetPetId] = targetDaily + 1;
+    }
+    if (reachedCapNow) {
+      gov.cooldownUntilMs = ms + this.policy.burstCooldownMin * 60_000;
+      gov.cooldownTopic = topic;
+      gov.floorHolderPetId = '';
+      gov.floorExpiresAtMs = 0;
+    } else if (targetPetId) {
+      gov.floorHolderPetId = targetPetId;
+      gov.floorExpiresAtMs = ms + 20_000;
+    }
+    this.setKv('governance', gov, ms);
+
+    const msg: DuoMessage = {
+      id: Number(info.lastInsertRowid),
+      eventId,
+      originPetId,
+      originPetName,
+      targetPetId,
+      kind,
+      scope,
+      topic,
+      role,
+      text: cleanText,
+      wrappedText,
+      burstTurn: nextBurst,
+      finalTurn,
+      deliveredMode,
+      readByPetIds: readBy,
+      hops: (req.hops ?? 0) + 1,
+      visibleAfterMs,
+      tsMs: ms,
+      tsLocal,
+    };
+
+    const reason = reachedCapNow
+      ? `第 ${nextBurst}/${gov.maxBurstTurns} 轮已落库归档（quiet），已自动停火并进入 ${this.policy.burstCooldownMin} 分钟冷却。`
+      : finalTurn
+        ? `第 ${nextBurst}/${gov.maxBurstTurns} 轮已投递（已附带 finalTurn 提示对方收尾）。`
+        : `第 ${nextBurst}/${gov.maxBurstTurns} 轮已按 ${deliveredMode} 投递。`;
+
+    return {
+      accepted: true,
+      reason,
+      finalTurn,
+      burstTurn: nextBurst,
+      deliveredMode,
+      delayMs,
+      cooldownUntilLocal: reachedCapNow ? localIso(gov.cooldownUntilMs) : undefined,
+      message: msg,
+    };
+    });
+  }
+
+  private rowToMessage(r: Record<string, unknown>): DuoMessage {
+    return {
+      id: Number(r.id),
+      eventId: String(r.event_id),
+      originPetId: String(r.origin_pet_id),
+      originPetName: String(r.origin_pet_name),
+      targetPetId: String(r.target_pet_id),
+      kind: r.kind as DuoMessage['kind'],
+      scope: r.scope as DuoMessage['scope'],
+      topic: String(r.topic),
+      role: r.role as RoleMode,
+      text: String(r.text),
+      wrappedText: String(r.wrapped_text),
+      burstTurn: Number(r.burst_turn),
+      finalTurn: Boolean(r.final_turn),
+      deliveredMode: r.delivered_mode as DuoMessage['deliveredMode'],
+      readByPetIds: JSON.parse(String(r.read_by_json || '[]')) as string[],
+      hops: Number(r.hops),
+      visibleAfterMs: Number(r.visible_after_ms || 0),
+      tsMs: Number(r.ts_ms),
+      tsLocal: String(r.ts_local),
+    };
+  }
+
+  /** 显式校验 scope（room | all），纯 SQL 过滤未读与 quiet 档位（防止 >500 条历史漏旧未读或 10 条 quiet 堵死轮询）。 */
+  queryInbox(opts: {
+    petId: string;
+    scope: InboxScope;
+    unreadOnly?: boolean;
+    excludeQuiet?: boolean;
+    limit?: number;
+    nowMs?: number;
+  }): DuoMessage[] {
+    const petId = assertNonEmptyPetId(opts?.petId);
+    if (opts.scope !== 'room' && opts.scope !== 'all') {
+      throw new Error('scope 必须显式指定为 room 或 all。');
+    }
+    const nowMs = Math.floor(opts.nowMs ?? Date.now());
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(opts.limit ?? 15) || 15)));
+    const scopeSql = opts.scope === 'room' ? "AND scope = 'room'" : '';
+    const quietSql = opts.excludeQuiet ? "AND delivered_mode != 'quiet'" : '';
+
+    if (opts.unreadOnly) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM messages
+           WHERE visible_after_ms <= ?
+             AND (target_pet_id = '' OR target_pet_id = ?)
+             AND origin_pet_id != ?
+             AND NOT EXISTS (SELECT 1 FROM json_each(messages.read_by_json) WHERE value = ?)
+             ${scopeSql}
+             ${quietSql}
+           ORDER BY id DESC
+           LIMIT ?`,
+        )
+        .all(nowMs, petId, petId, petId, limit) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.rowToMessage(r));
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages
+         WHERE visible_after_ms <= ?
+           AND (target_pet_id = '' OR target_pet_id = ? OR origin_pet_id = ?)
+           ${scopeSql}
+           ${quietSql}
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(nowMs, petId, petId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToMessage(r));
+  }
+
+  /** 按明确返回/送达的 messageIds[] 标已读，绝不按 upToId 吞掉未返回旧信。 */
+  markReadByIds(petId: string, messageIds: readonly number[]): number {
+    return this.withImmediateTx(() => {
+      const cleanPet = assertNonEmptyPetId(petId);
+      if (!Array.isArray(messageIds) || messageIds.length === 0) return 0;
+      const cleanIds = [...new Set(messageIds.map((n) => Math.floor(Number(n))).filter((n) => Number.isFinite(n) && n > 0))];
+      if (cleanIds.length === 0) return 0;
+      const sel = this.db.prepare('SELECT id, read_by_json FROM messages WHERE id = ?');
+      const upd = this.db.prepare('UPDATE messages SET read_by_json = ? WHERE id = ?');
+      let updated = 0;
+      for (const id of cleanIds) {
+        const r = sel.get(id) as { id: number; read_by_json: string } | undefined;
+        if (!r) continue;
+        const list = JSON.parse(r.read_by_json || '[]') as string[];
+        if (!list.includes(cleanPet)) {
+          list.push(cleanPet);
+          upd.run(JSON.stringify(list), id);
+          updated += 1;
+        }
+      }
+      return updated;
+    });
+  }
+
+  getHousehold(): HouseholdState {
+    return this.getKv<HouseholdState>('household')!;
+  }
+
+  mutateHousehold(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+    nowMs: number = Date.now(),
+  ): { household: HouseholdState; note: string; emitEvent?: SayRequest } {
+    const cleanPetId = assertNonEmptyPetId(petId);
+    const cleanPetName = String(petName || cleanPetId).trim();
+    const ms = Math.floor(nowMs);
+    const h = this.getHousehold();
+    const tsLocal = localIso(ms);
+    let note = '';
+    let emitEvent: SayRequest | undefined;
+
+    switch (action) {
+      case 'set_home_city': {
+        const city = String(payload.city || '').trim();
+        if (!city) throw new Error('城市名不能为空。');
+        h.homeCity = city;
+        note = `同居城市已更新为「${city}」。`;
+        break;
+      }
+      case 'add_pantry': {
+        const name = String(payload.item || '').trim();
+        const qty = Number(payload.qty ?? 1);
+        if (!name) throw new Error('食材名称不能为空。');
+        if (!Number.isFinite(qty) || qty < 1) throw new Error('食材数量必须大于等于 1。');
+        const intQty = Math.floor(qty);
+        const existing = h.sharedPantry.find((p) => p.name === name);
+        if (existing) {
+          existing.qty += intQty;
+          existing.addedByPetId = cleanPetId;
+          existing.addedByPetName = cleanPetName;
+          existing.addedAtLocal = tsLocal;
+        } else {
+          h.sharedPantry.unshift({
+            id: `pan-${ms}-${Math.random().toString(36).slice(2, 6)}`,
+            name,
+            qty: intQty,
+            addedByPetId: cleanPetId,
+            addedByPetName: cleanPetName,
+            addedAtLocal: tsLocal,
+            note: payload.note ? String(payload.note) : undefined,
+          });
+        }
+        note = `${cleanPetName}往共享食材篮放了 ${intQty} 份「${name}」。`;
+        break;
+      }
+      case 'cook_meal': {
+        const meal = String(payload.meal || payload.item || '家常热菜').trim();
+        const usedItem = payload.usePantryItem ? String(payload.usePantryItem).trim() : '';
+        if (usedItem) {
+          const idx = h.sharedPantry.findIndex((p) => p.name === usedItem);
+          if (idx >= 0) {
+            h.sharedPantry[idx].qty -= 1;
+            if (h.sharedPantry[idx].qty <= 0) h.sharedPantry.splice(idx, 1);
+          }
+        }
+        h.lastMealByPetId = cleanPetId;
+        h.lastMealTitle = meal;
+        h.lastMealAtLocal = tsLocal;
+        note = `${cleanPetName}做好了「${meal}」，喊室友过来开饭。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `刚刚做好了「${meal}」，快趁热来吃。`,
+          topic: 'meal_ready',
+          kind: 'household',
+          milestoneTriggered: true,
+        };
+        break;
+      }
+      case 'deposit_savings': {
+        const amount = Number(payload.amount);
+        if (!Number.isFinite(amount) || amount < 0.01) throw new Error('存钱金额必须至少为 0.01 元。');
+        h.sharedSavings = Math.round((h.sharedSavings + amount) * 100) / 100;
+        note = `${cleanPetName}往共同旅行小金库存了 ${amount.toFixed(2)} 元，当前总额 ${h.sharedSavings.toFixed(2)} 元。`;
+        break;
+      }
+      case 'toggle_chore': {
+        const title = String(payload.title || '').trim();
+        let chore = h.choreBoard.find((c) => c.id === payload.choreId || (title && c.title === title));
+        if (!chore && title) {
+          chore = {
+            id: `chore-${ms}-${Math.random().toString(36).slice(2, 6)}`,
+            title,
+            assigneePetId: cleanPetId,
+            done: true,
+            updatedAtLocal: tsLocal,
+          };
+          h.choreBoard.push(chore);
+        } else if (chore) {
+          chore.done = !chore.done;
+          chore.assigneePetId = cleanPetId;
+          chore.updatedAtLocal = tsLocal;
+        } else {
+          throw new Error('请提供要打卡的值日项标题或 ID。');
+        }
+        note = `值日「${chore.title}」已标记为${chore.done ? '完成' : '待办'}。`;
+        break;
+      }
+      case 'leave_fridge_note': {
+        const text = String(payload.text || '').trim();
+        if (!text) throw new Error('冰箱贴内容不能为空。');
+        h.fridgeNotes.unshift({
+          id: `fn-${ms}-${Math.random().toString(36).slice(2, 6)}`,
+          authorPetId: cleanPetId,
+          authorPetName: cleanPetName,
+          text: text.slice(0, 200),
+          createdAtMs: ms,
+          createdAtLocal: tsLocal,
+        });
+        h.fridgeNotes = h.fridgeNotes.slice(0, 12);
+        note = `${cleanPetName}在冰箱贴留了一句话：「${text.slice(0, 60)}」`;
+        break;
+      }
+      default:
+        throw new Error(`未知家庭操作: ${action}`);
+    }
+
+    h.updatedAtMs = ms;
+    h.updatedAtLocal = tsLocal;
+    this.setKv('household', h, ms);
+    return { household: h, note, emitEvent };
+  }
+
+  getTrip(): TripState | null {
+    return this.getKv<TripState>('trip');
+  }
+
+  private writeMergedDiary(trip: TripState, targetDateKey?: string): string {
+    // 保留中文与字母数字，按天分别落盘合写手账，防止跨日文件名漂移并降级正文 ### 标题保 keepsake-memory 精确分宠切段
+    const safeCity = (trip.cityId || trip.city || 'duo')
+      .replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'duo';
+    const groups = new Map<string, typeof trip.diaries>();
+    for (const d of trip.diaries) {
+      const k = d.dateKey || localDateKey(trip.departureTsMs || trip.updatedAtMs || Date.now());
+      if (targetDateKey && k !== targetDateKey) continue;
+      const arr = groups.get(k) || [];
+      arr.push(d);
+      groups.set(k, arr);
+    }
+    if (groups.size === 0) {
+      const fallbackDate = targetDateKey || localDateKey(trip.departureTsMs || trip.updatedAtMs || Date.now());
+      return join(this.diariesDir, `${fallbackDate}_duo_${safeCity}.md`);
+    }
+
+    let lastFilePath = '';
+    for (const [dateKey, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const fileName = `${dateKey}_duo_${safeCity}.md`;
+      const filePath = join(this.diariesDir, fileName);
+      const lines = [
+        `# 双宠同行手账 · ${trip.city}（${dateKey}）`,
+        '',
+        `- 行程编号：\`${trip.tripId}\` · 状态：\`${trip.phase}\` · 分摊方式：\`${trip.budgetSplit}\``,
+        `- 统一发车：${trip.departureLocal || '待定'} · 预计抵达：${trip.arrivalLocal || '待定'}`,
+        ...(trip.settlementSummary ? [`- 结算摘要：${trip.settlementSummary}`] : []),
+        '',
+        '## 双视角记录',
+        ...list.map((d) => {
+          const cleanBody = d.text.replace(/^#{1,3}(\s+)/gm, '####$1');
+          return `### ${d.petName}（${d.dateKey} · ${d.atLocal}）\n\n${cleanBody}\n`;
+        }),
+      ];
+      writeFileAtomic(filePath, lines.join('\n'));
+      lastFilePath = filePath;
+    }
+    return lastFilePath;
+  }
+
+  mutateTrip(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+    nowMs: number = Date.now(),
+  ): { trip: TripState | null; note: string; emitEvent?: SayRequest } {
+    const cleanPetId = assertNonEmptyPetId(petId);
+    const cleanPetName = String(petName || cleanPetId).trim();
+    const ms = Math.floor(nowMs);
+    const tsLocal = localIso(ms);
+    let trip = this.getTrip();
+    let note = '';
+    let emitEvent: SayRequest | undefined;
+
+    switch (action) {
+      case 'propose': {
+        if (trip && trip.phase !== 'SETTLED') {
+          throw new Error(`当前已有未结束的结伴行程「${trip.city}」（${trip.phase}），请先结算或 clear 后再发起新提案。`);
+        }
+        const city = String(payload.city || '').trim();
+        if (!city) throw new Error('提案城市不能为空。');
+        const cityId = String(payload.cityId || city).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-');
+        const rawDays = Number(payload.days ?? 2);
+        const days = Number.isFinite(rawDays) ? Math.min(14, Math.max(1, Math.floor(rawDays))) : 2;
+        const budgetSplit =
+          payload.budgetSplit === 'proposer_treat' || payload.budgetSplit === 'shared_fund'
+            ? payload.budgetSplit
+            : 'AA';
+        const transportMode = String(payload.transportMode || '高铁').trim();
+        trip = {
+          tripId: `trip-${ms}-${randomUUID().slice(0, 6)}`,
+          phase: 'DRAFTING',
+          proposerPetId: cleanPetId,
+          lastOfferByPetId: cleanPetId,
+          city,
+          cityId,
+          days,
+          budgetSplit,
+          counterRounds: 0,
+          maxCounterRounds: 2,
+          transportMode,
+          departureTsMs: 0,
+          departureLocal: '',
+          arrivalTsMs: 0,
+          arrivalLocal: '',
+          lastTransitBanterMs: 0,
+          expenses: [],
+          settlementSummary: '',
+          diaries: [],
+          mergedDiaryFile: '',
+          updatedAtMs: ms,
+          updatedAtLocal: tsLocal,
+        };
+        note = `${cleanPetName}发起结伴出游提案：去「${city}」玩 ${days} 天（${transportMode} · ${budgetSplit}）。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `我提议咱们一起去「${city}」玩 ${days} 天（${transportMode}，${budgetSplit}），你怎么看？`,
+          topic: `trip:${trip.tripId}`,
+          kind: 'trip',
+          milestoneTriggered: true,
+        };
+        break;
+      }
+      case 'counter': {
+        if (!trip || trip.phase !== 'DRAFTING') throw new Error('当前没有处于商议中（DRAFTING）的行程提案。');
+        const activePeersCounter = this.listPets(120_000, ms);
+        const latestOfferBy = trip.lastOfferByPetId || trip.proposerPetId;
+        if (activePeersCounter.length >= 2 && latestOfferBy === cleanPetId) {
+          throw new Error('不可连续对自己的方案还价，请等待室友还价或确认。');
+        }
+        if (trip.counterRounds >= trip.maxCounterRounds) {
+          throw new Error(`已达到最多 ${trip.maxCounterRounds} 轮还价上限，请直接 accept 锁定或 clear 重来。`);
+        }
+        trip.counterRounds += 1;
+        trip.lastOfferByPetId = cleanPetId;
+        if (payload.city) {
+          trip.city = String(payload.city).trim();
+          trip.cityId = String(payload.cityId || trip.city).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-');
+        }
+        if (payload.days !== undefined) {
+          const d = Number(payload.days);
+          if (!Number.isFinite(d) || d < 1) throw new Error('天数必须为正整数。');
+          trip.days = Math.min(14, Math.floor(d));
+        }
+        if (payload.budgetSplit === 'AA' || payload.budgetSplit === 'proposer_treat' || payload.budgetSplit === 'shared_fund') {
+          trip.budgetSplit = payload.budgetSplit;
+        }
+        if (payload.transportMode) trip.transportMode = String(payload.transportMode).trim();
+        note = `${cleanPetName}提出第 ${trip.counterRounds}/${trip.maxCounterRounds} 轮还价调整：去「${trip.city}」${trip.days} 天（${trip.transportMode} · ${trip.budgetSplit}）。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `要不改去「${trip.city}」待 ${trip.days} 天、按 ${trip.budgetSplit} 分摊怎么样？`,
+          topic: `trip:${trip.tripId}`,
+          kind: 'trip',
+        };
+        break;
+      }
+      case 'accept': {
+        if (!trip || trip.phase !== 'DRAFTING') throw new Error('当前没有处于 DRAFTING 的提案可确认。');
+        const activePeers = this.listPets(120_000, ms);
+        const lastOfferBy = trip.lastOfferByPetId || trip.proposerPetId;
+        if (activePeers.length >= 2 && lastOfferBy === cleanPetId) {
+          throw new Error('最新方案由本方提出，须由室友确认（accept），不能单方面自审拍板。');
+        }
+        const rawDepart = payload.departureTsMs !== undefined ? Number(payload.departureTsMs) : ms + 10 * 60_000;
+        const departAt = Number.isFinite(rawDepart) ? Math.floor(rawDepart) : ms + 10 * 60_000;
+        const rawDur = payload.durationMin !== undefined ? Number(payload.durationMin) : 120;
+        const travelMs = Math.max(30 * 60_000, (Number.isFinite(rawDur) ? rawDur : 120) * 60_000);
+        trip.phase = 'LOCKED';
+        trip.departureTsMs = departAt;
+        trip.departureLocal = localIso(departAt);
+        trip.arrivalTsMs = departAt + travelMs;
+        trip.arrivalLocal = localIso(departAt + travelMs);
+        note = `结伴行程已锁定（LOCKED）：「${trip.city}」${trip.days} 天，统一发车 ${trip.departureLocal}。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `拍板定下来了！咱们一起去「${trip.city}」，发车时间定在 ${trip.departureLocal}。`,
+          topic: `trip:${trip.tripId}`,
+          kind: 'trip',
+          milestoneTriggered: true,
+        };
+        break;
+      }
+      case 'depart': {
+        if (!trip || trip.phase !== 'LOCKED') {
+          throw new Error('只有 LOCKED 状态的行程才可以发车（IN_TRANSIT）。');
+        }
+        trip.phase = 'IN_TRANSIT';
+        note = `双宠已同步发车前往「${trip.city}」（IN_TRANSIT）。`;
+        break;
+      }
+      case 'transit_banter': {
+        if (!trip || trip.phase !== 'IN_TRANSIT') throw new Error('当前不在赶路途中（IN_TRANSIT）。');
+        if (trip.lastTransitBanterMs > 0 && ms - trip.lastTransitBanterMs < 2 * 3600_000) {
+          throw new Error('赶路闲聊每 2 小时至多触发 1 次，当前仍在节流冷却中。');
+        }
+        const text = String(payload.text || '车窗外的云飘得好快，你要不要来点零食？').trim();
+        trip.lastTransitBanterMs = ms;
+        note = '已记录赶路途中闲聊（每 2 小时限 1 次）。';
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text,
+          topic: `trip:${trip.tripId}:transit`,
+          kind: 'trip',
+        };
+        break;
+      }
+      case 'arrive': {
+        if (!trip || (trip.phase !== 'IN_TRANSIT' && trip.phase !== 'LOCKED')) {
+          throw new Error('当前行程未在赶路或待发车状态。');
+        }
+        trip.phase = 'EXPLORING';
+        note = `已同步抵达「${trip.city}」（EXPLORING），进入同城打卡阶段。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `到「${trip.city}」啦！先找地方逛逛还是去吃点当地特色？`,
+          topic: `trip:${trip.tripId}:arrive`,
+          kind: 'trip',
+          milestoneTriggered: true,
+        };
+        break;
+      }
+      case 'add_expense': {
+        if (!trip || trip.phase === 'DRAFTING' || trip.phase === 'SETTLED') {
+          throw new Error('仅锁定或进行中（LOCKED / IN_TRANSIT / EXPLORING）的行程可记账。');
+        }
+        const amount = Number(payload.amount);
+        if (!Number.isFinite(amount) || amount < 0.01) throw new Error('花销金额必须至少为 0.01 元。');
+        const expNote = String(payload.note || '同行花销').trim();
+        trip.expenses.push({
+          id: `exp-${ms}-${Math.random().toString(36).slice(2, 6)}`,
+          paidByPetId: cleanPetId,
+          amount: Math.round(amount * 100) / 100,
+          note: expNote,
+          atLocal: tsLocal,
+        });
+        note = `已记入行程账单：${cleanPetName}垫付 ${amount.toFixed(2)} 元（${expNote}）。`;
+        break;
+      }
+      case 'write_diary': {
+        if (!trip) throw new Error('当前没有行程记录可合写手账。');
+        const text = String(payload.text || '').trim();
+        if (!text) throw new Error('日记正文不能为空。');
+        const dKey = localDateKey(ms);
+        const idx = trip.diaries.findIndex((d) => d.petId === cleanPetId && d.dateKey === dKey);
+        const entry = { dateKey: dKey, petId: cleanPetId, petName: cleanPetName, city: trip.city, text, atLocal: tsLocal };
+        if (idx >= 0) trip.diaries[idx] = entry;
+        else trip.diaries.push(entry);
+        trip.updatedAtMs = ms;
+        trip.updatedAtLocal = tsLocal;
+        trip.mergedDiaryFile = this.writeMergedDiary(trip, dKey);
+        note = `${cleanPetName}已写入今日视角（${dKey}），双宠合写手账已更新至 ${trip.mergedDiaryFile}。`;
+        break;
+      }
+      case 'settle': {
+        if (!trip) throw new Error('当前没有可结算的行程。');
+        if (trip.phase === 'DRAFTING') {
+          throw new Error('尚在提案商议阶段（DRAFTING），请先由室友 accept 锁定后再结算或直接 clear。');
+        }
+        if (trip.phase === 'SETTLED') {
+          return { trip, note: `行程「${trip.city}」已完成过结算（幂等）：${trip.settlementSummary}` };
+        }
+        const total = Math.round(trip.expenses.reduce((s, e) => s + e.amount, 0) * 100) / 100;
+        const activePets = this.listPets(120_000, ms);
+        const allPets = activePets.length >= 2 ? activePets : this.listPets();
+        let summary = `总花销 ${total.toFixed(2)} 元`;
+
+        const finalizeTrip = () => {
+          trip!.phase = 'SETTLED' as TripPhase;
+          trip!.settlementSummary = summary;
+          trip!.updatedAtMs = ms;
+          trip!.updatedAtLocal = tsLocal;
+          if (trip!.diaries.length > 0) {
+            trip!.mergedDiaryFile = this.writeMergedDiary(trip!);
+          }
+        };
+
+        if (trip.budgetSplit === 'shared_fund' && total > 0) {
+          this.db.exec('BEGIN IMMEDIATE');
+          try {
+            const h = this.getHousehold();
+            const covered = Math.min(h.sharedSavings, total);
+            h.sharedSavings = Math.round((h.sharedSavings - covered) * 100) / 100;
+            h.updatedAtMs = ms;
+            h.updatedAtLocal = tsLocal;
+            this.setKv('household', h, ms);
+            const remainder = Math.round((total - covered) * 100) / 100;
+            summary = `总花销 ${total.toFixed(2)} 元（共同旅行基金扣减 ${covered.toFixed(2)} 元，余 ${remainder.toFixed(2)} 元）。`;
+            finalizeTrip();
+            this.setKv('trip', trip, ms);
+            this.db.exec('COMMIT');
+          } catch (err) {
+            try {
+              this.db.exec('ROLLBACK');
+            } catch {
+              // ignore
+            }
+            throw err;
+          }
+          note = `行程「${trip.city}」已结算（SETTLED）：${summary}`;
+          return { trip, note, emitEvent };
+        }
+
+        if (trip.budgetSplit === 'proposer_treat' && total > 0) {
+          const proposer = allPets.find((p) => p.petId === trip!.proposerPetId);
+          const othersPaid = Math.round(
+            trip.expenses.filter((e) => e.paidByPetId !== trip!.proposerPetId).reduce((s, e) => s + e.amount, 0) * 100,
+          ) / 100;
+          summary =
+            othersPaid > 0
+              ? `总花销 ${total.toFixed(2)} 元（由提案方「${proposer?.petName || trip.proposerPetId}」请客，应补还对方垫付 ${othersPaid.toFixed(2)} 元）。`
+              : `总花销 ${total.toFixed(2)} 元（全部由提案方请客结清）。`;
+        } else if (trip.budgetSplit === 'AA' && total > 0) {
+          const participantIds = [...new Set([
+            trip.proposerPetId,
+            ...trip.expenses.map((e) => e.paidByPetId),
+            ...allPets.map((p) => p.petId),
+          ])].filter(Boolean);
+          if (participantIds.length >= 2) {
+            const id1 = participantIds[0];
+            const id2 = participantIds.find((id) => id !== id1)!;
+            const name1 = allPets.find((p) => p.petId === id1)?.petName || id1;
+            const name2 = allPets.find((p) => p.petId === id2)?.petName || id2;
+            const paid1 = trip.expenses.filter((e) => e.paidByPetId === id1).reduce((s, e) => s + e.amount, 0);
+            const each = total / 2;
+            const diff = Math.round((paid1 - each) * 100) / 100;
+            if (Math.abs(diff) < 0.01) {
+              summary = `总花销 ${total.toFixed(2)} 元（人均 ${each.toFixed(2)} 元），双方刚好扯平。`;
+            } else if (diff > 0) {
+              summary = `总花销 ${total.toFixed(2)} 元，AA 结算：${name2}应转给${name1} ${diff.toFixed(2)} 元。`;
+            } else {
+              summary = `总花销 ${total.toFixed(2)} 元，AA 结算：${name1}应转给${name2} ${Math.abs(diff).toFixed(2)} 元。`;
+            }
+          }
+        }
+
+        finalizeTrip();
+        note = `行程「${trip.city}」已结算（SETTLED）：${summary}`;
+        break;
+      }
+      case 'clear': {
+        this.db.prepare('DELETE FROM kv_state WHERE key = ?').run('trip');
+        return { trip: null, note: '已归档清空当前行程槽位，可随时发起下一次出行提案。' };
+      }
+      default:
+        throw new Error(`未知行程操作: ${action}`);
+    }
+
+    if (trip) {
+      trip.updatedAtMs = ms;
+      trip.updatedAtLocal = tsLocal;
+      this.setKv('trip', trip, ms);
+    }
+    return { trip, note, emitEvent };
+  }
+
+  getSnapshot(hubUrl: string, hubPid: number): HubSnapshot {
+    const now = Date.now();
+    const rows = this.db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT 20').all() as Array<Record<string, unknown>>;
+    return {
+      hubUrl,
+      hubPid,
+      pets: this.listPets(),
+      household: this.getHousehold(),
+      trip: this.getTrip(),
+      governance: this.getGovernance(now),
+      recentMessages: rows.map((r) => this.rowToMessage(r)),
+      tsMs: now,
+      tsLocal: localIso(now),
+    };
+  }
+}

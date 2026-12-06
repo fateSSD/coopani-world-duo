@@ -1,0 +1,323 @@
+.duo-root,
+.duo-root * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.duo-root {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding: 12px 14px 18px;
+  color: var(--ink, #2f332e);
+  background: var(--paper, #f6f4ec);
+  font-family: var(--sans, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.duo-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.duo-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.duo-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink, #222621);
+}
+
+.duo-ver {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent, #6e8b74) 14%, var(--sheet-2, #e5e8df));
+  color: var(--ink-soft, #4a5649);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.duo-pill {
+  display: inline-block;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.duo-pill-ok {
+  background: color-mix(in srgb, var(--ok, #4b8f5c) 16%, transparent);
+  color: var(--ok, #2e5d3a);
+}
+
+.duo-pill-off {
+  background: var(--sheet-2, #e8e5dc);
+  color: var(--ink-soft, #5e5c55);
+}
+
+.duo-pill-err {
+  background: color-mix(in srgb, var(--danger, #c86d51) 18%, transparent);
+  color: var(--danger, #9e3d28);
+}
+
+.duo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 640px) {
+  .duo-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.duo-card {
+  background: var(--sheet, #fffdf8);
+  border: 1px solid var(--line, #e4dfd1);
+  border-radius: 10px;
+  padding: 11px 12px;
+  margin-bottom: 10px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.duo-grid .duo-card {
+  margin-bottom: 0;
+}
+
+.duo-card-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink, #2f332e);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.duo-muted {
+  color: var(--ink-soft, #6b6f68);
+  font-size: 12px;
+  margin: 0;
+}
+
+.duo-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+@media (max-width: 560px) {
+  .duo-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.duo-stat {
+  background: var(--sheet, #fffdf8);
+  border: 1px solid var(--line, #e4dfd1);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.duo-stat-v {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink, #2f332e);
+}
+
+.duo-stat-k {
+  font-size: 11px;
+  color: var(--ink-soft, #6b6f68);
+}
+
+.duo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.duo-btn {
+  border: 1px solid var(--accent, #6e8b74);
+  background: var(--accent, #6e8b74);
+  color: var(--on-accent, #ffffff);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.duo-btn-ghost {
+  background: var(--sheet-2, #ffffff);
+  color: var(--ink, #425345);
+  border-color: var(--line-2, #c9d2c8);
+}
+
+.duo-btn-warm {
+  background: color-mix(in srgb, var(--danger, #c86d51) 18%, var(--sheet-2, #ffffff));
+  border-color: color-mix(in srgb, var(--danger, #c86d51) 45%, var(--line-2, #c9d2c8));
+  color: var(--danger, #c86d51);
+}
+
+.duo-btn.is-active {
+  background: var(--accent, #6e8b74);
+  border-color: var(--accent, #6e8b74);
+  color: var(--on-accent, #ffffff);
+}
+
+.duo-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid var(--line-2, #d7d1c1);
+  border-radius: 7px;
+  background: var(--sheet-2, #ffffff);
+  color: var(--ink, #2f332e);
+  font-size: 12px;
+}
+
+.duo-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.duo-list li {
+  padding: 6px 0;
+  border-top: 1px dashed var(--line, #ebe6d8);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-list li:first-child {
+  border-top: 0;
+}
+
+.duo-tag {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--accent, #6e8b74) 14%, transparent);
+  color: var(--ink, #46604b);
+  font-size: 11px;
+  margin-right: 4px;
+}
+
+.duo-tag-warm {
+  background: color-mix(in srgb, var(--warn, #c86d51) 18%, transparent);
+  color: var(--warn, #a84e34);
+}
+
+.duo-feedback {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--ok, #6e8b74) 15%, transparent);
+  color: var(--ink, #35503a);
+  font-size: 12px;
+}
+
+.duo-feedback.is-err {
+  background: color-mix(in srgb, var(--danger, #c86d51) 16%, transparent);
+  color: var(--danger, #9e3d28);
+}
+
+.duo-details {
+  background: var(--sheet, #fffdf8);
+  border: 1px solid var(--line, #e4dfd1);
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+.duo-details summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-soft, #4b5249);
+}
+
+.duo-details-body {
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.duo-intro {
+  width: 100%;
+  max-width: 100%;
+  margin-bottom: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line, #e4dfd1);
+  background: color-mix(in srgb, var(--accent, #6e8b74) 9%, var(--sheet, #fffdf8));
+  color: var(--ink, #353b34);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-hint-bar {
+  width: 100%;
+  max-width: 100%;
+  margin-top: -4px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--sheet-2, rgba(127, 127, 127, 0.06));
+  font-size: 11.5px;
+  color: var(--ink-soft, #6b6f68);
+  overflow-wrap: anywhere;
+}
+
+.duo-section-desc {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  color: var(--ink-soft, #6b6f68);
+  overflow-wrap: anywhere;
+}
+
+.duo-inline-code {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--sheet-2, rgba(127, 127, 127, 0.12));
+  color: var(--ink, #222621);
+}
+
+.duo-btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.duo-fb-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin-top: 8px;
+}
+
+.duo-fb-ch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
