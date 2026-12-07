@@ -8,10 +8,11 @@ import {
   localIso,
   normalizeWakeTier,
   wrapRoommateContent,
-  writeFileAtomic,
+  writeMergedTripDiaries,
   type DuoMessage,
   type GovernanceState,
   type HouseholdState,
+  type HubPolicyOptions,
   type HubSnapshot,
   type InboxScope,
   type PetProjection,
@@ -22,12 +23,7 @@ import {
   type TripState,
 } from './protocol.ts';
 
-export interface HubPolicyOptions {
-  maxBurstTurns?: number;
-  burstCooldownMin?: number;
-  dailyChatCap?: number;
-  ttsMutexMaxSec?: number;
-}
+export type { HubPolicyOptions };
 
 function assertNonEmptyPetId(petId: unknown, field = 'petId'): string {
   const s = typeof petId === 'string' ? petId.trim() : '';
@@ -813,44 +809,7 @@ export class DuoHubStore {
   }
 
   private writeMergedDiary(trip: TripState, targetDateKey?: string): string {
-    // 保留中文与字母数字，按天分别落盘合写手账，防止跨日文件名漂移并降级正文 ### 标题保 keepsake-memory 精确分宠切段
-    const safeCity = (trip.cityId || trip.city || 'duo')
-      .replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'duo';
-    const groups = new Map<string, typeof trip.diaries>();
-    for (const d of trip.diaries) {
-      const k = d.dateKey || localDateKey(trip.departureTsMs || trip.updatedAtMs || Date.now());
-      if (targetDateKey && k !== targetDateKey) continue;
-      const arr = groups.get(k) || [];
-      arr.push(d);
-      groups.set(k, arr);
-    }
-    if (groups.size === 0) {
-      const fallbackDate = targetDateKey || localDateKey(trip.departureTsMs || trip.updatedAtMs || Date.now());
-      return join(this.diariesDir, `${fallbackDate}_duo_${safeCity}.md`);
-    }
-
-    let lastFilePath = '';
-    for (const [dateKey, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const fileName = `${dateKey}_duo_${safeCity}.md`;
-      const filePath = join(this.diariesDir, fileName);
-      const lines = [
-        `# 双宠同行手账 · ${trip.city}（${dateKey}）`,
-        '',
-        `- 行程编号：\`${trip.tripId}\` · 状态：\`${trip.phase}\` · 分摊方式：\`${trip.budgetSplit}\``,
-        `- 统一发车：${trip.departureLocal || '待定'} · 预计抵达：${trip.arrivalLocal || '待定'}`,
-        ...(trip.settlementSummary ? [`- 结算摘要：${trip.settlementSummary}`] : []),
-        '',
-        '## 双视角记录',
-        ...list.map((d) => {
-          const cleanBody = d.text.replace(/^#{1,3}(\s+)/gm, '####$1');
-          return `### ${d.petName}（${d.dateKey} · ${d.atLocal}）\n\n${cleanBody}\n`;
-        }),
-      ];
-      writeFileAtomic(filePath, lines.join('\n'));
-      lastFilePath = filePath;
-    }
-    return lastFilePath;
+    return writeMergedTripDiaries(this.diariesDir, trip, targetDateKey);
   }
 
   mutateTrip(

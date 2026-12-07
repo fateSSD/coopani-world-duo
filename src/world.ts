@@ -15,19 +15,34 @@ import type {
   WorldWebUiDecl,
 } from 'cortico/core/types.ts';
 import {
+  CloudDuoHubClient,
+  CloudHubHttpError,
+  ensureCloudHubAuth,
+  readCloudHubAuth,
+  type CloudHubAuthRecord,
+} from './cloud-client.ts';
+import {
+  DEFAULT_CLOUD_HUB_URL,
   defaultDuoHubDir,
   DUO_DEFAULTS,
   duoConfigGroups,
+  normalizeDuoMode,
+  normCloudHubUrl,
   type DuoConfigSection,
 } from './config.ts';
 import { connectOrSpawnHub, type DuoHubClient, type DuoHubServer } from './hub-server.ts';
 import {
   localIso,
   normalizeWakeTier,
+  writeMergedTripDiaries,
+  type CloudRoomInfo,
   type DuoMessage,
+  type DuoMode,
   type HubSnapshot,
+  type IDuoHubClient,
   type InboxScope,
   type PetProjection,
+  type TripState,
 } from './protocol.ts';
 import { DUO_DESCRIBE_SPEC } from './tools.ts';
 
@@ -36,9 +51,9 @@ const PKG_FILE = fileURLToPath(new URL('../package.json', import.meta.url));
 
 const PKG_VERSION: string = (() => {
   try {
-    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.1.1';
+    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.2.0';
   } catch {
-    return '0.1.1';
+    return '0.2.0';
   }
 })();
 
@@ -81,18 +96,30 @@ export class DuoWorld implements World {
   private readonly cfg: DuoConfigSection;
   private readonly opts: DuoWorldOptions;
   private readonly pollMs: number;
+  private readonly explicitPollMs: boolean;
   private host: WorldHost | null = null;
   private log: Logger | null = null;
-  private client: DuoHubClient | null = null;
+  private client: IDuoHubClient | null = null;
+  private localClient: DuoHubClient | null = null;
   private ownedServer: DuoHubServer | null = null;
+  private connectedMode: DuoMode | null = null;
   private connectedHubDir = '';
-  private timer: ReturnType<typeof setInterval> | null = null;
+  private cloudAuth: CloudHubAuthRecord | null = null;
+  private cloudRoom: CloudRoomInfo | null = null;
+  private connectedCloudKey = '';
+  private cloudBackoffUntilMs = 0;
+  private archiveBackoffUntilMs = 0;
+  private cloudFailStreak = 0;
+  private failedJoinCode = '';
+  private controlOpTail: Promise<void> = Promise.resolve();
+  private timer: ReturnType<typeof setTimeout> | null = null;
   private sseAbort: AbortController | null = null;
   private sseConnected = false;
   private ssePetId = '';
   private runGen = 0;
   private tickInFlight: Promise<void> | null = null;
   private hubInitInFlight: Promise<DuoHubClient> | null = null;
+  private cloudInitInFlight: Promise<IDuoHubClient | null> | null = null;
   private lastTickAt = 0;
   private lastHubError = '';
   private handoffQuietUntilMs = 0;
@@ -101,6 +128,7 @@ export class DuoWorld implements World {
   private readonly deliveredIds = new Set<string>();
   private readonly pendingDigest = new Map<string, DuoMessage>();
   private readonly inFlightMessageIds = new Map<string, number>(); // msg.eventId -> msg.id
+  private readonly inFlightCursors = new Map<string, number>(); // msg.eventId -> cursor
   private readonly inFlightDigestBatches = new Map<string, Array<{ msgId: number; eventId: string }>>();
   private digestGen = 0;
   private digestScheduled = false;
@@ -109,15 +137,33 @@ export class DuoWorld implements World {
   private lastReportedTtsUntilMs = 0;
   private lastSyncedPetId = '';
   private lastPolicySig = '';
+  private syncedDiarySig = '';
   private stopped = false;
 
   constructor(opts: DuoWorldOptions) {
     this.opts = opts;
     this.cfg = opts.cfg ?? DUO_DEFAULTS();
+    this.explicitPollMs = typeof opts.pollMs === 'number' && Number.isFinite(opts.pollMs);
     this.pollMs = Math.max(1000, opts.pollMs ?? 5000);
   }
 
+  private resolveMode(): DuoMode {
+    return normalizeDuoMode(this.cfg.mode);
+  }
+
+  private resolveCloudHubUrl(): string {
+    const raw = typeof this.cfg.cloudHubUrl === 'string' ? this.cfg.cloudHubUrl.trim() : '';
+    return normCloudHubUrl(raw || DEFAULT_CLOUD_HUB_URL);
+  }
+
+  private resolveCloudRoomCode(): string {
+    return String(this.cfg.cloudRoomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  }
+
   private resolvePetId(): string {
+    if (this.resolveMode() === 'cloud' && this.cloudAuth?.petId) {
+      return this.cloudAuth.petId;
+    }
     const raw = typeof this.cfg.petId === 'string' ? this.cfg.petId.trim() : '';
     const dirHash = createHash('sha1').update(resolve(this.opts.dataDir || '.')).digest('hex').slice(0, 6);
     if (raw) {
@@ -205,37 +251,111 @@ export class DuoWorld implements World {
 
     const pzDangerActive = false;
 
+    const safeNum = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : (Number.isFinite(Number(v)) ? Number(v) : fb));
+    const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const safeOptNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
     return {
-      petId,
-      petName,
+      petId: petId.slice(0, 64),
+      petName: petName.trim().slice(0, 32) || 'Coopanion',
       updatedAtMs: nowMs,
       updatedAtLocal: localIso(nowMs),
-      lifeCity: typeof town.name === 'string' ? town.name : '',
-      lifeWeather: typeof town.weather === 'string' ? town.weather : '',
-      asleepUntil,
+      lifeCity: safeStr(town.name, 32),
+      lifeWeather: safeStr(town.weather, 32),
+      asleepUntil: asleepUntil.slice(0, 48),
       isSleeping,
-      cash: Number(ledger.cash ?? 0),
-      ownCash: Number(ledger.ownCash ?? 0),
-      allowanceCash: Number(ledger.allowanceCash ?? 0),
+      cash: safeNum(ledger.cash, 0),
+      ownCash: safeNum(ledger.ownCash, 0),
+      allowanceCash: safeNum(ledger.allowanceCash, 0),
       vitals: {
-        food: typeof vitalsRaw.food === 'number' ? vitalsRaw.food : undefined,
-        energy: typeof vitalsRaw.energy === 'number' ? vitalsRaw.energy : undefined,
-        clean: typeof vitalsRaw.clean === 'number' ? vitalsRaw.clean : undefined,
-        fun: typeof vitalsRaw.fun === 'number' ? vitalsRaw.fun : undefined,
-        social: typeof vitalsRaw.social === 'number' ? vitalsRaw.social : undefined,
+        food: safeOptNum(vitalsRaw.food),
+        energy: safeOptNum(vitalsRaw.energy),
+        clean: safeOptNum(vitalsRaw.clean),
+        fun: safeOptNum(vitalsRaw.fun),
+        social: safeOptNum(vitalsRaw.social),
       },
-      activityLabel,
-      journeyPhase: jPhase,
-      journeyCity: journeyCityName,
-      journeyCityId: typeof jCity.id === 'string' ? jCity.id : '',
-      hotelTier: typeof journey?.hotelTier === 'string' ? journey.hotelTier : '',
-      journeyOnWay,
-      journeySpent: Number(jMoney.spent ?? 0),
+      activityLabel: activityLabel.trim().slice(0, 80) || '日常待机',
+      journeyPhase: safeStr(jPhase, 32),
+      journeyCity: journeyCityName.trim().slice(0, 48),
+      journeyCityId: safeStr(jCity.id, 64),
+      hotelTier: safeStr(journey?.hotelTier, 32),
+      journeyOnWay: journeyOnWay.trim().slice(0, 80),
+      journeySpent: Math.max(0, safeNum(jMoney.spent, 0)),
       pzDangerActive,
       handoffQuietUntilMs: this.handoffQuietUntilMs,
       ttsSpeakingUntilMs: this.ttsActiveUntilMs > nowMs ? this.ttsActiveUntilMs : 0,
       wakeTier,
     };
+  }
+
+  private withdrawInFlightEvents(): void {
+    if (typeof this.host?.withdrawPending === 'function') {
+      for (const cursor of this.inFlightCursors.values()) {
+        void this.host.withdrawPending(cursor).catch(() => {});
+      }
+    }
+    this.inFlightCursors.clear();
+  }
+
+  private clearDeliveryQueues(): void {
+    this.withdrawInFlightEvents();
+    this.digestGen += 1;
+    this.digestScheduled = false;
+    this.digestScheduledAtMs = 0;
+    this.pendingDigest.clear();
+    this.inFlightMessageIds.clear();
+    this.inFlightDigestBatches.clear();
+    this.deliveredIds.clear();
+  }
+
+  private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.controlOpTail.then(fn, fn);
+    this.controlOpTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private syncCloudRoomMetadata(room: CloudRoomInfo | null): void {
+    if (!room) return;
+    const url = this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL;
+    if (this.cloudRoom && this.cloudRoom.roomId === room.roomId && room.inviteCode !== this.cloudRoom.inviteCode) {
+      this.cfg.cloudRoomCode = room.inviteCode;
+      this.opts.persist?.({ cloudRoomCode: room.inviteCode });
+      if (this.client?.mode === 'cloud') {
+        this.connectedCloudKey = `${url}|${room.inviteCode}`;
+      }
+    } else if (!this.cloudRoom && room.inviteCode && !this.resolveCloudRoomCode()) {
+      this.cfg.cloudRoomCode = room.inviteCode;
+      this.opts.persist?.({ cloudRoomCode: room.inviteCode });
+    }
+  }
+
+  private async drainPendingAndBumpGen(): Promise<number> {
+    const nextGen = ++this.runGen;
+    if (this.tickInFlight) {
+      try { await this.tickInFlight; } catch { /* ignore */ }
+    }
+    if (this.hubInitInFlight) {
+      try { await this.hubInitInFlight; } catch { /* ignore */ }
+    }
+    if (this.cloudInitInFlight) {
+      try { await this.cloudInitInFlight; } catch { /* ignore */ }
+    }
+    return nextGen;
+  }
+
+  private recordCloudBackoff(err: unknown): void {
+    const step = Math.min(this.cloudFailStreak, 5);
+    this.cloudFailStreak += 1;
+    const baseMs = err instanceof CloudHubHttpError && err.status === 429 ? 30_000 : 4_000;
+    this.cloudBackoffUntilMs = Date.now() + Math.min(120_000, baseMs * 2 ** step);
+  }
+
+  private resetCloudBackoff(): void {
+    this.cloudFailStreak = 0;
+    this.cloudBackoffUntilMs = 0;
   }
 
   private async disconnectHub(): Promise<void> {
@@ -244,13 +364,151 @@ export class DuoWorld implements World {
     this.sseConnected = false;
     this.ssePetId = '';
     this.client = null;
+    this.localClient = null;
     const srv = this.ownedServer;
     this.ownedServer = null;
+    this.connectedMode = null;
     this.connectedHubDir = '';
+    this.cloudRoom = null;
+    this.connectedCloudKey = '';
     this.lastPolicySig = '';
     this.lastSyncedPetId = '';
+    this.syncedDiarySig = '';
+    this.clearDeliveryQueues();
+    this.resetCloudBackoff();
+    this.failedJoinCode = '';
     if (srv) {
       await srv.stop();
+    }
+  }
+
+  private syncCloudDiaries(trip: TripState | null): void {
+    if (this.resolveMode() !== 'cloud' || !trip || !Array.isArray(trip.diaries) || trip.diaries.length === 0) return;
+    const sig = JSON.stringify({
+      tripId: trip.tripId,
+      phase: trip.phase,
+      settle: trip.settlementSummary,
+      diaries: trip.diaries,
+    });
+    if (sig === this.syncedDiarySig) return;
+    try {
+      const targetDir = join(this.opts.dataDir, 'duo-diaries');
+      const file = writeMergedTripDiaries(targetDir, trip);
+      trip.mergedDiaryFile = file;
+      this.syncedDiarySig = sig;
+    } catch {
+      // ignore transient disk errors
+    }
+  }
+
+  private async ensureCloudConnection(autoJoinFromConfig = true): Promise<IDuoHubClient | null> {
+    if (this.stopped || !this.cfg.enabled) return null;
+    if (this.cloudInitInFlight) {
+      return this.cloudInitInFlight;
+    }
+    const p = (async () => {
+      if (this.ownedServer || this.connectedMode === 'local') {
+        await this.disconnectHub().catch(() => {});
+      }
+      const url = this.resolveCloudHubUrl();
+      if (!url) {
+        this.lastHubError = '云端 Hub 地址无效，请检查设置中的 cloudHubUrl（远程需使用 https://，本机测试可用 http://127.0.0.1 或 http://localhost）。';
+        this.client = null;
+        this.cloudRoom = null;
+        return null;
+      }
+      const code = this.resolveCloudRoomCode();
+      const wantKey = `${url}|${code}`;
+      if (
+        this.client
+        && this.client.mode === 'cloud'
+        && this.client.url === url
+        && this.cloudRoom
+        && (!code || this.cloudRoom.inviteCode === code)
+      ) {
+        this.connectedCloudKey = wantKey;
+        return this.client;
+      }
+
+      const auth = await ensureCloudHubAuth(this.opts.dataDir, url, this.resolvePetName());
+      if (this.stopped) return null;
+      this.cloudAuth = auth;
+
+      let room = await CloudDuoHubClient.getMyRoom(url, auth.token);
+      if (this.stopped) return null;
+
+      // 房主刷新邀请码后：如果房间还是同一个 roomId，自动跟进新邀请码而不是缓存未命中循环
+      if (room && this.cloudRoom && this.cloudRoom.roomId === room.roomId && room.inviteCode !== this.cloudRoom.inviteCode) {
+        this.syncCloudRoomMetadata(room);
+        this.cloudRoom = room;
+        this.client = new CloudDuoHubClient(url, auth.token, auth.petId, room.roomId);
+        this.connectedMode = 'cloud';
+        this.connectedCloudKey = `${url}|${room.inviteCode}`;
+        this.lastHubError = '';
+        this.resetCloudBackoff();
+        return this.client;
+      }
+
+      if (code) {
+        if (room && room.inviteCode !== code) {
+          this.lastHubError = `本宠当前仍在云端房间 ${room.inviteCode}，如需改加 ${code} 请先在面板退出当前房间。`;
+          this.cloudRoom = room;
+          this.client = new CloudDuoHubClient(url, auth.token, auth.petId, room.roomId);
+          this.connectedMode = 'cloud';
+          this.connectedCloudKey = `${url}|${room.inviteCode}`;
+          this.resetCloudBackoff();
+          return this.client;
+        }
+        if (!room && autoJoinFromConfig) {
+          if (this.failedJoinCode === code) {
+            return null;
+          }
+          try {
+            room = await CloudDuoHubClient.joinRoom(url, auth.token, code);
+            this.failedJoinCode = '';
+          } catch (joinErr) {
+            this.lastHubError = joinErr instanceof Error ? joinErr.message : String(joinErr);
+            if (
+              joinErr instanceof CloudHubHttpError
+              && (joinErr.status === 404 || joinErr.status === 403 || joinErr.status === 409 || joinErr.status === 400)
+            ) {
+              this.failedJoinCode = code;
+            } else {
+              this.recordCloudBackoff(joinErr);
+            }
+            return null;
+          }
+        }
+      }
+
+      this.cloudRoom = room;
+      if (!room) {
+        this.client = null;
+        this.lastSnapshot = null;
+        this.connectedMode = 'cloud';
+        this.connectedCloudKey = wantKey;
+        if (autoJoinFromConfig) {
+          this.lastHubError = '';
+          this.resetCloudBackoff();
+        }
+        return null;
+      }
+
+      this.client = new CloudDuoHubClient(url, auth.token, auth.petId, room.roomId);
+      this.connectedMode = 'cloud';
+      this.connectedCloudKey = `${url}|${room.inviteCode}`;
+      this.lastHubError = '';
+      this.resetCloudBackoff();
+      return this.client;
+    })();
+
+    this.cloudInitInFlight = p;
+    try {
+      return await p;
+    } finally {
+      if (this.cloudInitInFlight === p) {
+        this.cloudInitInFlight = null;
+      }
     }
   }
 
@@ -280,13 +538,15 @@ export class DuoWorld implements World {
         throw new Error('DuoWorld already stopped');
       }
       this.client = res.client;
+      this.localClient = res.client;
+      this.connectedMode = 'local';
       this.connectedHubDir = hubDir;
       this.lastPolicySig = JSON.stringify(policy);
       if (res.ownedServer) {
         this.ownedServer = res.ownedServer;
       }
       this.lastHubError = '';
-      return this.client;
+      return res.client;
     })();
     this.hubInitInFlight = p;
     try {
@@ -299,14 +559,14 @@ export class DuoWorld implements World {
   }
 
   private startSseListener(): void {
-    if (!this.client || this.stopped) return;
+    if (!this.localClient || this.resolveMode() !== 'local' || this.stopped) return;
     this.sseAbort?.abort();
     const ac = new AbortController();
     this.sseAbort = ac;
     this.sseConnected = true;
     const petId = this.resolvePetId();
     this.ssePetId = petId;
-    const url = `${this.client.url}/api/events?petId=${encodeURIComponent(petId)}&token=${encodeURIComponent(this.client.lock.token)}`;
+    const url = `${this.localClient.url}/api/events?petId=${encodeURIComponent(petId)}&token=${encodeURIComponent(this.localClient.lock.token)}`;
 
     void (async () => {
       let watchdog: ReturnType<typeof setTimeout> | null = null;
@@ -347,7 +607,7 @@ export class DuoWorld implements World {
               if (currentEvent === 'message' && raw) {
                 try {
                   const msg = JSON.parse(raw) as DuoMessage;
-                  await this.handleIncomingMessage(msg);
+                  await this.handleIncomingMessage(msg, true);
                 } catch {
                   // ignore malformed sse frame
                 }
@@ -366,8 +626,9 @@ export class DuoWorld implements World {
     })();
   }
 
-  private async handleIncomingMessage(msg: DuoMessage): Promise<void> {
+  private async handleIncomingMessage(msg: DuoMessage, fromSse = false): Promise<void> {
     if (!this.host || this.stopped) return;
+    if (fromSse && Date.now() < this.archiveBackoffUntilMs) return;
     const myId = this.resolvePetId();
     if (msg.originPetId === myId) return;
     if (this.deliveredIds.has(msg.eventId)) return;
@@ -416,10 +677,15 @@ export class DuoWorld implements World {
         throw err;
       }
       if (env.contextDelivery === 'archive-only') {
-        // 隐藏 World 时不吞队列、不预标已读
+        // 隐藏 World 时不吞队列、不预标已读，并触发 60 秒退避减少空轮询
+        this.archiveBackoffUntilMs = Date.now() + 60_000;
         this.inFlightMessageIds.delete(msg.eventId);
         this.deliveredIds.delete(msg.eventId);
         return;
+      }
+      this.archiveBackoffUntilMs = 0;
+      if (typeof env.cursor === 'number') {
+        this.inFlightCursors.set(msg.eventId, env.cursor);
       }
       return;
     }
@@ -482,6 +748,7 @@ export class DuoWorld implements World {
       const msgId = eventId ? this.inFlightMessageIds.get(eventId) : undefined;
       if (msgId !== undefined) {
         this.inFlightMessageIds.delete(eventId);
+        this.inFlightCursors.delete(eventId);
         if (outcome === 'delivered') {
           deliveredIdsToCommit.push(msgId);
         } else {
@@ -576,14 +843,127 @@ export class DuoWorld implements World {
     }
   }
 
-  private async runTick(gen: number): Promise<void> {
+  private computePollDelayMs(nowMs: number = Date.now()): number {
+    if (this.explicitPollMs) {
+      return this.pollMs;
+    }
+    const baseDelay = (() => {
+      if (this.resolveMode() === 'local') {
+        return this.pollMs;
+      }
+      if (!this.client || !this.cloudRoom || normalizeWakeTier(this.cfg.wakeTier) === 'off') {
+        return 30_000;
+      }
+      const myId = this.resolvePetId();
+      const other = this.lastSnapshot ? this.pickOtherPet(this.lastSnapshot.pets, myId, nowMs) : null;
+      const peerOnline = Boolean(other && nowMs - other.updatedAtMs <= 60_000);
+      const gov = this.lastSnapshot?.governance;
+      const activeBurst = Boolean(gov && gov.burstTurns > 0 && gov.cooldownUntilMs <= nowMs);
+      if (peerOnline && (normalizeWakeTier(this.cfg.wakeTier) === 'full' || activeBurst)) {
+        return 4_000;
+      }
+      return 15_000;
+    })();
+    if (nowMs < this.archiveBackoffUntilMs) {
+      return Math.max(baseDelay, 60_000);
+    }
+    return baseDelay;
+  }
+
+  private scheduleNextTick(gen: number): void {
     if (this.stopped || gen !== this.runGen) return;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    const delayMs = this.computePollDelayMs();
+    this.timer = setTimeout(() => {
+      if (this.stopped || gen !== this.runGen) return;
+      void this.tick()
+        .catch((err) => {
+          this.log?.warn(`双宠同居轮询异常：${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          if (!this.stopped && gen === this.runGen) {
+            this.scheduleNextTick(gen);
+          }
+        });
+    }, delayMs);
+    this.timer.unref?.();
+  }
+
+  private async runTick(gen: number): Promise<void> {
+    if (this.stopped || !this.cfg.enabled || !this.host || gen !== this.runGen) return;
     const nowMs = Date.now();
     this.lastTickAt = nowMs;
+
+    if (this.resolveMode() === 'cloud') {
+      if (nowMs < this.cloudBackoffUntilMs) return;
+      try {
+        const cloudClient = await this.ensureCloudConnection(true);
+        if (this.stopped || gen !== this.runGen || this.resolveMode() !== 'cloud') return;
+        if (!cloudClient || !cloudClient.syncAndPull) {
+          return;
+        }
+        const proj = this.readLocalProjection(nowMs);
+        const policy = this.currentPolicy();
+        const policySig = JSON.stringify(policy);
+        const needPolicy = policySig !== this.lastPolicySig;
+        const pull = await cloudClient.syncAndPull(proj, {
+          ...(needPolicy ? { policy } : {}),
+          includeUnread: true,
+          unreadLimit: 15,
+        });
+        if (this.stopped || gen !== this.runGen || this.resolveMode() !== 'cloud') return;
+        this.syncCloudRoomMetadata(pull.room);
+        this.cloudRoom = pull.room;
+        this.lastSnapshot = pull.snapshot;
+        this.lastPolicySig = policySig;
+        this.lastSyncedPetId = proj.petId;
+        const cfgCode = this.resolveCloudRoomCode();
+        if (pull.room && cfgCode && pull.room.inviteCode !== cfgCode) {
+          this.lastHubError = `本宠当前仍在云端房间 ${pull.room.inviteCode}，如需改加 ${cfgCode} 请先在面板退出当前房间。`;
+        } else {
+          this.lastHubError = '';
+        }
+        this.resetCloudBackoff();
+        this.syncCloudDiaries(pull.snapshot.trip);
+        const sorted = [...(pull.unreadItems ?? [])].sort((a, b) => a.id - b.id);
+        for (const m of sorted) {
+          await this.handleIncomingMessage(m);
+        }
+      } catch (err) {
+        if (err instanceof CloudHubHttpError && (err.status === 404 || err.status === 403 || err.code === 'NOT_ROOM_MEMBER' || err.code === 'ROOM_NOT_FOUND')) {
+          const prevCode = this.cloudRoom?.inviteCode || this.resolveCloudRoomCode();
+          this.cloudRoom = null;
+          this.client = null;
+          this.connectedCloudKey = '';
+          this.lastSnapshot = null;
+          if (prevCode) this.failedJoinCode = prevCode;
+          this.lastHubError = '云端同居房间已解散或你已不在房间中。';
+          this.cloudBackoffUntilMs = Date.now() + 30_000;
+          return;
+        }
+        if (err instanceof CloudHubHttpError && err.status === 401) {
+          this.lastHubError = '云端鉴权令牌失效，请检查本机凭据或重新注册。';
+          this.client = null;
+          this.recordCloudBackoff(err);
+          return;
+        }
+        this.lastHubError = err instanceof Error ? err.message : String(err);
+        this.recordCloudBackoff(err);
+      }
+      return;
+    }
+
+    if (this.connectedMode === 'cloud') {
+      await this.disconnectHub().catch(() => {});
+    }
+    if (this.stopped || gen !== this.runGen || this.resolveMode() !== 'local') return;
     const proj = this.readLocalProjection(nowMs);
 
     try {
-      let client = this.client;
+      let client = this.localClient;
       const desiredDir = this.resolveHubDir();
       if (!client || this.connectedHubDir !== desiredDir) {
         client = await this.ensureHub();
@@ -654,20 +1034,15 @@ export class DuoWorld implements World {
     await this.tick();
     if (this.stopped || gen !== this.runGen) return;
 
-    this.timer = setInterval(() => {
-      void this.tick().catch((err) => {
-        this.log?.warn(`双宠同居轮询异常：${err instanceof Error ? err.message : String(err)}`);
-      });
-    }, this.pollMs);
-    this.timer.unref?.();
-    host.log.info(`双宠同居已启动 v${PKG_VERSION}`);
+    this.scheduleNextTick(gen);
+    host.log.info(`双宠同居已启动 v${PKG_VERSION}（mode=${this.resolveMode()}）`);
   }
 
   async stop(): Promise<void> {
     this.stopped = true;
     this.runGen += 1;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
     this.sseAbort?.abort();
@@ -688,30 +1063,48 @@ export class DuoWorld implements World {
         // ignore
       }
     }
-    this.digestGen += 1;
-    this.digestScheduled = false;
-    this.digestScheduledAtMs = 0;
-    this.pendingDigest.clear();
-    this.inFlightMessageIds.clear();
-    this.inFlightDigestBatches.clear();
-    this.deliveredIds.clear();
+    if (this.cloudInitInFlight) {
+      try {
+        await this.cloudInitInFlight;
+      } catch {
+        // ignore
+      }
+    }
+    this.clearDeliveryQueues();
+    this.resetCloudBackoff();
+    this.failedJoinCode = '';
     this.ttsActiveUntilMs = 0;
     this.lastReportedTtsUntilMs = 0;
     this.lastSyncedPetId = '';
     this.lastPolicySig = '';
+    this.syncedDiarySig = '';
+    this.connectedMode = null;
+    this.cloudRoom = null;
+    this.connectedCloudKey = '';
     if (this.ownedServer) {
       await this.ownedServer.stop();
       this.ownedServer = null;
     }
     this.client = null;
+    this.localClient = null;
     this.host = null;
   }
 
   envPromptVars(): Record<string, string> {
+    const isCloud = this.resolveMode() === 'cloud';
+    const url = isCloud ? this.resolveCloudHubUrl() : '';
+    const petId = isCloud
+      ? (this.cloudAuth?.petId || (url ? readCloudHubAuth(this.opts.dataDir, url)?.petId : '') || this.resolvePetId())
+      : this.resolvePetId();
+    const hubInfo = isCloud
+      ? (this.cloudRoom
+          ? `云端房间 ${this.cloudRoom.inviteCode} (${url})`
+          : `云端待配对 (${url || DEFAULT_CLOUD_HUB_URL})`)
+      : this.resolveHubDir();
     return {
       PET_NAME: this.resolvePetName(),
-      PET_ID: this.resolvePetId(),
-      HUB_DIR: this.resolveHubDir(),
+      PET_ID: petId,
+      HUB_DIR: hubInfo,
     };
   }
 
@@ -719,10 +1112,20 @@ export class DuoWorld implements World {
     return duoConfigGroups(language);
   }
 
-  private async ensureClientForTool(): Promise<DuoHubClient | null> {
-    if (this.client && this.connectedHubDir === this.resolveHubDir()) return this.client;
+  private async ensureClientForTool(): Promise<IDuoHubClient | null> {
     if (!this.host || this.stopped) {
       return null;
+    }
+    if (this.resolveMode() === 'cloud') {
+      try {
+        return await this.ensureCloudConnection(true);
+      } catch (err) {
+        this.lastHubError = err instanceof Error ? err.message : String(err);
+        return null;
+      }
+    }
+    if (this.localClient && this.connectedMode === 'local' && this.connectedHubDir === this.resolveHubDir()) {
+      return this.localClient;
     }
     try {
       return await this.ensureHub();
@@ -738,9 +1141,16 @@ export class DuoWorld implements World {
       {
         ...specMap.get('duo_status')!,
         handler: async (): Promise<ToolOutcome> => {
+          const isCloud = this.resolveMode() === 'cloud';
           const client = await this.ensureClientForTool();
           if (!client) {
-            return { text: `双宠 Hub 暂未连上：${this.lastHubError || '尚未启动或目录不可写。'}`, failed: true };
+            if (isCloud && !this.lastHubError) {
+              return {
+                text: `双宠云端同居待配对（本宠 ID：${this.resolvePetId()}）：请先在「双宠同居」面板点击创建房间或输入 8 位邀请码加入（总服：${this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL}）。`,
+                failed: true,
+              };
+            }
+            return { text: `双宠 Hub 暂未连上：${this.lastHubError || (isCloud ? '云端房间尚未连入。' : '尚未启动或目录不可写。')}`, failed: true };
           }
           try {
             const snap = await client.snapshot();
@@ -753,7 +1163,9 @@ export class DuoWorld implements World {
               `- 本宠：${me?.petName || this.resolvePetName()}（${myId} · wakeTier=${me?.wakeTier || 'digest'}）`,
               other
                 ? `- 室友：${other.petName}（${other.petId} · 状态=${other.activityLabel} · 鱼生城=${other.lifeCity || '未知'} · 旅行=${other.journeyCity || '在家'}(${other.journeyPhase || '-'}) · 唤醒=${other.wakeTier}${other.isSleeping ? ' · 睡眠中' : ''}）`
-                : '- 室友：尚未检测到另一只桌宠上线（请确认对方也启用了双宠同居并指向同一 hubDir）。',
+                : (isCloud
+                    ? '- 室友：暂无另一只桌宠加入当前云端房间（把面板中的 8 位邀请码发给室友加入即可配对）。'
+                    : '- 室友：尚未检测到另一只桌宠上线（请确认对方也启用了双宠同居并指向同一 hubDir）。'),
               `- 连麦熔断：当前 ${snap.governance.burstTurns}/${snap.governance.maxBurstTurns} 轮${snap.governance.cooldownUntilMs > Date.now() ? `（冷静中至 ${localIso(snap.governance.cooldownUntilMs)}）` : ''}`,
               `- 同居看板：城市 ${snap.household.homeCity} · 旅行基金 ${snap.household.sharedSavings} 元 · 食材 ${snap.household.sharedPantry.length} 种 · 冰箱贴 ${snap.household.fridgeNotes.length} 条`,
               snap.trip
@@ -772,7 +1184,14 @@ export class DuoWorld implements World {
           const text = typeof args?.text === 'string' ? args.text.trim() : '';
           if (!text) return { text: '发送失败：text 不能为空。', failed: true };
           const client = await this.ensureClientForTool();
-          if (!client) return { text: `双宠 Hub 暂未连上：${this.lastHubError || '请先启用并检查 hubDir。'}`, failed: true };
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在「双宠同居」面板点击创建房间或输入 8 位邀请码加入。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || (this.resolveMode() === 'cloud' ? '请检查云端 Hub 地址或房间状态。' : '请先启用并检查 hubDir。')}`,
+              failed: true,
+            };
+          }
           try {
             // 禁止模型通过参数自填 userTriggered 绕过熔断，userTriggered 仅保留给面板人工触发
             const res = await client.say({
@@ -801,14 +1220,23 @@ export class DuoWorld implements World {
             return { text: '查询失败：scope 为必填项，必须显式传入 "room" 或 "all"。', failed: true };
           }
           const client = await this.ensureClientForTool();
-          if (!client) return { text: `双宠 Hub 暂未连上：${this.lastHubError || '请检查 hubDir。'}`, failed: true };
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在面板创建或用 8 位邀请码加入房间。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || '请检查配置。'}`,
+              failed: true,
+            };
+          }
           try {
             const myId = this.resolvePetId();
+            const rawLimit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : 15;
+            const safeLimit = Math.max(1, Math.min(50, rawLimit));
             const res = await client.inbox(
               myId,
               scope,
               Boolean(args.unreadOnly),
-              typeof args.limit === 'number' ? args.limit : 15,
+              safeLimit,
             );
             if (args.markRead && res.items.length > 0) {
               await client.markReadByIds(myId, res.items.map((m) => m.id));
@@ -831,7 +1259,14 @@ export class DuoWorld implements World {
           const action = typeof args?.action === 'string' ? args.action.trim() : '';
           if (!action) return { text: '家庭操作失败：必须指定 action。', failed: true };
           const client = await this.ensureClientForTool();
-          if (!client) return { text: `双宠 Hub 暂未连上：${this.lastHubError || '请检查 hubDir。'}`, failed: true };
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在面板创建或用 8 位邀请码加入房间。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || '请检查配置。'}`,
+              failed: true,
+            };
+          }
           try {
             const res = await client.mutateHousehold(
               this.resolvePetId(),
@@ -853,7 +1288,14 @@ export class DuoWorld implements World {
           const action = typeof args?.action === 'string' ? args.action.trim() : '';
           if (!action) return { text: '结伴行程操作失败：必须指定 action。', failed: true };
           const client = await this.ensureClientForTool();
-          if (!client) return { text: `双宠 Hub 暂未连上：${this.lastHubError || '请检查 hubDir。'}`, failed: true };
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在面板创建或用 8 位邀请码加入房间。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || '请检查配置。'}`,
+              failed: true,
+            };
+          }
           try {
             const res = await client.mutateTrip(
               this.resolvePetId(),
@@ -861,6 +1303,7 @@ export class DuoWorld implements World {
               action,
               (args ?? {}) as Record<string, unknown>,
             );
+            this.syncCloudDiaries(res.trip);
             const warn =
               res.sayResult && !res.sayResult.accepted ? `（注：室友唤醒未推送，原因：${res.sayResult.reason}）` : '';
             return { text: `${res.note}${warn}` };
@@ -874,26 +1317,45 @@ export class DuoWorld implements World {
 
   private buildLamps(isZh: boolean): WorldLamp[] {
     const snap = this.lastSnapshot;
+    const isCloud = this.resolveMode() === 'cloud';
     const myId = this.resolvePetId();
     const other = snap ? this.pickOtherPet(snap.pets, myId) : null;
 
-    const hubLamp: WorldLamp = !this.client
-      ? {
-          label: isZh ? '联机中枢' : 'Local Hub',
-          state: this.lastHubError ? 'error' : 'offline',
-          hint: isZh
-            ? (this.lastHubError
-                ? `本机 Hub 启动或连接异常（${this.lastHubError}）。请去设置核对 hubDir 是否可写。`
-                : '本机 Hub 尚未启动（启用并稍等一次轮询即可自动拉起，不用管）。')
-            : this.lastHubError || 'Hub starting.',
-        }
-      : {
-          label: isZh ? '联机中枢' : 'Local Hub',
-          state: 'online',
-          hint: isZh
-            ? `本机 Hub 在线（${this.ownedServer ? '本实例托管' : '连接室友主 Hub'} · ${this.client.url}）。`
-            : `Local Hub online at ${this.client.url}.`,
-        };
+    const hubLamp: WorldLamp = isCloud
+      ? (!this.client || !this.cloudRoom
+          ? {
+              label: isZh ? '联机中枢' : 'Cloud Hub',
+              state: this.lastHubError ? 'error' : 'offline',
+              hint: isZh
+                ? (this.lastHubError
+                    ? `云端同居连接异常（${this.lastHubError}）。`
+                    : '云端模式尚未加入房间：去「双宠同居」面板点击创建房间或填入 8 位邀请码加入。')
+                : this.lastHubError || 'Cloud room not joined yet.',
+            }
+          : {
+              label: isZh ? '联机中枢' : 'Cloud Hub',
+              state: 'online',
+              hint: isZh
+                ? `云端同居在线（房间码 ${this.cloudRoom.inviteCode} · ${this.cloudRoom.role === 'owner' ? '房主' : '室友'} · ${this.client.url}）。`
+                : `Cloud Duo online (${this.cloudRoom.inviteCode}).`,
+            })
+      : (!this.client
+          ? {
+              label: isZh ? '联机中枢' : 'Local Hub',
+              state: this.lastHubError ? 'error' : 'offline',
+              hint: isZh
+                ? (this.lastHubError
+                    ? `本机 Hub 启动或连接异常（${this.lastHubError}）。请去设置核对 hubDir 是否可写。`
+                    : '本机 Hub 尚未启动（启用并稍等一次轮询即可自动拉起，不用管）。')
+                : this.lastHubError || 'Hub starting.',
+            }
+          : {
+              label: isZh ? '联机中枢' : 'Local Hub',
+              state: 'online',
+              hint: isZh
+                ? `本机 Hub 在线（${this.ownedServer ? '本实例托管' : '连接室友主 Hub'} · ${this.client.url}）。`
+                : `Local Hub online at ${this.client.url}.`,
+            });
 
     const peerOnline = Boolean(other && Date.now() - other.updatedAtMs <= 60_000);
     const peerLamp: WorldLamp = !snap
@@ -907,8 +1369,12 @@ export class DuoWorld implements World {
             label: isZh ? '室友投影' : 'Roommate',
             state: 'offline',
             hint: isZh
-              ? '目前室友不在线或未连到同一个 hubDir（单宠待命可不用管；要联机请让另一只也开启本扩展并填同一目录）。'
-              : 'Waiting for roommate instance on the same hubDir.',
+              ? (isCloud
+                  ? '目前室友不在线或尚未加入同一云端房间（把面板里的 8 位邀请码发给另一只桌宠即可配对）。'
+                  : '目前室友不在线或未连到同一个 hubDir（单宠待命可不用管；要联机请让另一只也开启本扩展并填同一目录）。')
+              : (isCloud
+                  ? 'Waiting for roommate in this cloud room.'
+                  : 'Waiting for roommate instance on the same hubDir.'),
           }
         : {
             label: isZh ? '室友投影' : 'Roommate',
@@ -963,7 +1429,7 @@ export class DuoWorld implements World {
           vars: [
             { name: 'PET_NAME', description: isZh ? '当前桌宠名称' : 'Current companion name' },
             { name: 'PET_ID', description: isZh ? '当前桌宠标识' : 'Current companion petId' },
-            { name: 'HUB_DIR', description: isZh ? '本机共享 Hub 目录' : 'Shared localhost Hub directory' },
+            { name: 'HUB_DIR', description: isZh ? '本机共享 Hub 目录（云端模式为房间标识）' : 'Shared localhost Hub directory (or cloud room target)' },
           ],
         },
       ],
@@ -980,50 +1446,291 @@ export class DuoWorld implements World {
         if (panel !== 'main') {
           throw new Error(`未知面板：${panel}`);
         }
-        const myId = this.resolvePetId();
+        const argList = Array.isArray(args) ? args : args !== undefined ? [args] : [];
         const myName = this.resolvePetName();
         const hubDir = this.resolveHubDir();
 
         if (method === 'snapshot' || method === '') {
-          let client = await this.ensureClientForTool();
+          const isCloud = this.resolveMode() === 'cloud';
+          const canOperate = Boolean(this.cfg.enabled && this.host && !this.stopped);
+          let client = canOperate
+            ? (isCloud
+                ? await this.ensureCloudConnection(false).catch((err) => {
+                    this.lastHubError = err instanceof Error ? err.message : String(err);
+                    return null;
+                  })
+                : await this.ensureClientForTool())
+            : null;
           let snap: HubSnapshot | null = null;
           if (client) {
             try {
               snap = await client.snapshot();
               this.lastHubError = '';
             } catch (err) {
-              this.lastHubError = err instanceof Error ? err.message : String(err);
-              await this.disconnectHub().catch(() => {});
-              client = await this.ensureClientForTool();
-              if (client) {
-                try {
-                  snap = await client.snapshot();
-                  this.lastHubError = '';
-                } catch (retryErr) {
-                  this.lastHubError = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              if (
+                isCloud
+                && err instanceof CloudHubHttpError
+                && (err.status === 404 || err.status === 403 || err.code === 'NOT_ROOM_MEMBER' || err.code === 'ROOM_NOT_FOUND')
+              ) {
+                this.cloudRoom = null;
+                this.client = null;
+                this.connectedCloudKey = '';
+                this.lastSnapshot = null;
+                this.lastHubError = '云端同居房间已解散或你已不在房间中。';
+              } else {
+                this.lastHubError = err instanceof Error ? err.message : String(err);
+              }
+              if (!isCloud) {
+                await this.disconnectHub().catch(() => {});
+                client = await this.ensureClientForTool();
+                if (client) {
+                  try {
+                    snap = await client.snapshot();
+                    this.lastHubError = '';
+                  } catch (retryErr) {
+                    this.lastHubError = retryErr instanceof Error ? retryErr.message : String(retryErr);
+                  }
                 }
               }
             }
           }
           if (!snap) snap = this.lastSnapshot;
-          else this.lastSnapshot = snap;
+          else {
+            this.lastSnapshot = snap;
+            if (snap.room) {
+              this.syncCloudRoomMetadata(snap.room);
+              this.cloudRoom = snap.room;
+            }
+          }
           return {
             version: PKG_VERSION,
-            myPetId: myId,
+            enabled: this.cfg.enabled,
+            mode: this.resolveMode(),
+            wakeTier: normalizeWakeTier(this.cfg.wakeTier),
+            cloudHubUrl: this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL,
+            cloudRoomCode: this.resolveCloudRoomCode(),
+            cloudRoom: this.cloudRoom,
+            cloudPetId: this.cloudAuth?.petId || '',
+            myPetId: this.resolvePetId(),
             myPetName: myName,
             hubDir,
             ownedByMe: Boolean(this.ownedServer),
-            hubError: this.lastHubError,
+            hubError: canOperate ? this.lastHubError : (this.cfg.enabled ? '' : '扩展未启用（请先在设置页打开「启用双宠同居」）。'),
             snapshot: snap,
           };
         }
 
+        if (!this.cfg.enabled || !this.host || this.stopped) {
+          throw new Error('双宠同居尚未启用或未启动，请先在设置中启用后再操作。');
+        }
+
+        if (method === 'setMode') {
+          const nextMode = normalizeDuoMode(argList[0]);
+          return await this.runExclusive(async () => {
+            if (this.stopped || !this.host) return { ok: false, mode: nextMode };
+            if (nextMode !== this.resolveMode()) {
+              const opGen = await this.drainPendingAndBumpGen();
+              if (this.stopped || !this.host) return { ok: false, mode: nextMode };
+              this.cfg.mode = nextMode;
+              this.opts.persist?.({ mode: nextMode });
+              await this.disconnectHub().catch(() => {});
+              if (this.stopped || !this.host) return { ok: false, mode: nextMode };
+              this.lastSnapshot = null;
+              this.lastHubError = '';
+              await this.tick().catch(() => {});
+              if (!this.stopped && this.host && opGen === this.runGen) {
+                this.scheduleNextTick(opGen);
+              }
+            }
+            return { ok: true, mode: nextMode };
+          });
+        }
+
+        if (method === 'setCloudHubUrl') {
+          const rawUrl = typeof argList[0] === 'string' ? argList[0].trim() : '';
+          const norm = rawUrl ? normCloudHubUrl(rawUrl) : DEFAULT_CLOUD_HUB_URL;
+          if (!norm) {
+            throw new Error('云端 Hub 地址无效（远程需使用 https://，本机测试可用 http://127.0.0.1 或 http://localhost）。');
+          }
+          return await this.runExclusive(async () => {
+            if (this.stopped || !this.host) return { ok: false, cloudHubUrl: norm };
+            const prevUrl = this.resolveCloudHubUrl();
+            const switchedServer = norm !== prevUrl;
+            const opGen = await this.drainPendingAndBumpGen();
+            if (this.stopped || !this.host) return { ok: false, cloudHubUrl: norm };
+            this.cfg.cloudHubUrl = norm;
+            if (switchedServer) {
+              this.cfg.cloudRoomCode = '';
+              this.opts.persist?.({ cloudHubUrl: norm, cloudRoomCode: '' });
+            } else {
+              this.opts.persist?.({ cloudHubUrl: norm });
+            }
+            await this.disconnectHub().catch(() => {});
+            if (this.stopped || !this.host) return { ok: false, cloudHubUrl: norm };
+            this.cloudAuth = null;
+            this.lastSnapshot = null;
+            this.lastHubError = '';
+            if (this.resolveMode() === 'cloud') {
+              await this.tick().catch(() => {});
+            }
+            if (!this.stopped && this.host && opGen === this.runGen) {
+              this.scheduleNextTick(opGen);
+            }
+            return { ok: true, cloudHubUrl: norm };
+          });
+        }
+
+        if (method === 'createCloudRoom') {
+          const homeCity = typeof argList[0] === 'string' ? argList[0].trim() : '';
+          return await this.runExclusive(async () => {
+            if (this.stopped || !this.host) return { ok: false };
+            const url = this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL;
+            const auth = await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+            if (this.stopped || !this.host) return { ok: false };
+            const lifeCity = homeCity || this.readLocalProjection().lifeCity || '兰州';
+            const room = await CloudDuoHubClient.createRoom(url, auth.token, lifeCity, this.currentPolicy());
+            if (this.stopped || !this.host) return { ok: false };
+            const opGen = await this.drainPendingAndBumpGen();
+            if (this.stopped || !this.host) return { ok: false };
+            if (this.connectedMode === 'local' || this.ownedServer) {
+              await this.disconnectHub().catch(() => {});
+              if (this.stopped || !this.host) return { ok: false };
+            }
+            this.clearDeliveryQueues();
+            this.cfg.mode = 'cloud';
+            this.cfg.cloudHubUrl = url;
+            this.cloudAuth = auth;
+            this.cloudRoom = room;
+            this.cfg.cloudRoomCode = room.inviteCode;
+            this.opts.persist?.({ mode: 'cloud', cloudHubUrl: url, cloudRoomCode: room.inviteCode });
+            this.client = new CloudDuoHubClient(url, auth.token, auth.petId, room.roomId);
+            this.connectedMode = 'cloud';
+            this.connectedCloudKey = `${url}|${room.inviteCode}`;
+            this.failedJoinCode = '';
+            this.resetCloudBackoff();
+            this.lastHubError = '';
+            await this.tick().catch(() => {});
+            if (!this.stopped && this.host && opGen === this.runGen) {
+              this.scheduleNextTick(opGen);
+            }
+            return { ok: true, room };
+          });
+        }
+
+        if (method === 'joinCloudRoom') {
+          const rawCode = typeof argList[0] === 'string' ? argList[0] : '';
+          const cleanCode = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
+          if (cleanCode.length < 4) {
+            throw new Error('请输入有效的 8 位房间邀请码。');
+          }
+          return await this.runExclusive(async () => {
+            if (this.stopped || !this.host) return { ok: false };
+            const url = this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL;
+            const auth = await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+            if (this.stopped || !this.host) return { ok: false };
+            const room = await CloudDuoHubClient.joinRoom(url, auth.token, cleanCode);
+            if (this.stopped || !this.host) return { ok: false };
+            const opGen = await this.drainPendingAndBumpGen();
+            if (this.stopped || !this.host) return { ok: false };
+            if (this.connectedMode === 'local' || this.ownedServer) {
+              await this.disconnectHub().catch(() => {});
+              if (this.stopped || !this.host) return { ok: false };
+            }
+            this.clearDeliveryQueues();
+            this.cfg.mode = 'cloud';
+            this.cfg.cloudHubUrl = url;
+            this.cloudAuth = auth;
+            this.cloudRoom = room;
+            this.cfg.cloudRoomCode = room.inviteCode;
+            this.opts.persist?.({ mode: 'cloud', cloudHubUrl: url, cloudRoomCode: room.inviteCode });
+            this.client = new CloudDuoHubClient(url, auth.token, auth.petId, room.roomId);
+            this.connectedMode = 'cloud';
+            this.connectedCloudKey = `${url}|${room.inviteCode}`;
+            this.failedJoinCode = '';
+            this.resetCloudBackoff();
+            this.lastHubError = '';
+            await this.tick().catch(() => {});
+            if (!this.stopped && this.host && opGen === this.runGen) {
+              this.scheduleNextTick(opGen);
+            }
+            return { ok: true, room };
+          });
+        }
+
+        if (method === 'leaveCloudRoom') {
+          return await this.runExclusive(async () => {
+            if (this.stopped || !this.host) return { ok: false };
+            const url = this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL;
+            const auth = this.cloudAuth && this.cloudAuth.hubUrl === url
+              ? this.cloudAuth
+              : await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+            if (this.stopped || !this.host) return { ok: false };
+            this.cloudAuth = auth;
+            const isRoomGoneErr = (err: unknown): boolean =>
+              err instanceof CloudHubHttpError
+              && (err.status === 404 || err.status === 403 || err.code === 'NOT_ROOM_MEMBER' || err.code === 'ROOM_NOT_FOUND');
+            let existing: CloudRoomInfo | null = this.cloudRoom;
+            if (!existing) {
+              try {
+                existing = await CloudDuoHubClient.getMyRoom(url, auth.token);
+              } catch (err) {
+                if (!isRoomGoneErr(err)) throw err;
+                existing = null;
+              }
+            }
+            if (existing) {
+              const c = new CloudDuoHubClient(url, auth.token, auth.petId, existing.roomId);
+              try {
+                await c.leaveRoom();
+              } catch (err) {
+                if (!isRoomGoneErr(err)) throw err;
+              }
+            }
+            if (this.stopped || !this.host) return { ok: false };
+            const opGen = await this.drainPendingAndBumpGen();
+            if (this.stopped || !this.host) return { ok: false };
+            this.clearDeliveryQueues();
+            this.cloudRoom = null;
+            this.client = null;
+            this.connectedMode = null;
+            this.connectedCloudKey = '';
+            this.failedJoinCode = '';
+            this.resetCloudBackoff();
+            this.lastSnapshot = null;
+            this.lastHubError = '';
+            this.cfg.cloudRoomCode = '';
+            this.opts.persist?.({ cloudRoomCode: '' });
+            if (!this.stopped && this.host && opGen === this.runGen) {
+              this.scheduleNextTick(opGen);
+            }
+            return { ok: true };
+          });
+        }
+
+        if (method === 'rotateInviteCode') {
+          const url = this.resolveCloudHubUrl() || DEFAULT_CLOUD_HUB_URL;
+          if (!this.cloudRoom) {
+            throw new Error('当前未连入云端同居房间。');
+          }
+          const auth = this.cloudAuth && this.cloudAuth.hubUrl === url
+            ? this.cloudAuth
+            : await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+          this.cloudAuth = auth;
+          const c = new CloudDuoHubClient(url, auth.token, auth.petId, this.cloudRoom.roomId);
+          const rot = await c.rotateCode();
+          this.cloudRoom = { ...this.cloudRoom, inviteCode: rot.inviteCode };
+          this.connectedCloudKey = `${url}|${rot.inviteCode}`;
+          this.cfg.cloudRoomCode = rot.inviteCode;
+          this.opts.persist?.({ cloudRoomCode: rot.inviteCode });
+          return { ok: true, inviteCode: rot.inviteCode };
+        }
+
         if (method === 'setWakeTier') {
-          const tier = normalizeWakeTier(args?.[0]);
+          const tier = normalizeWakeTier(argList[0]);
           this.cfg.wakeTier = tier;
           this.opts.persist?.({ wakeTier: tier });
           const client = await this.ensureClientForTool();
-          if (client) await client.setWakeTier(myId, tier);
+          if (client) await client.setWakeTier(this.resolvePetId(), tier);
           return { ok: true, wakeTier: tier };
         }
 

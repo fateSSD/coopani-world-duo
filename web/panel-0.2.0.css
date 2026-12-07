@@ -59,7 +59,7 @@
 
 .duo-pill-ok {
   background: color-mix(in srgb, var(--ok, #4b8f5c) 16%, transparent);
-  color: var(--ok, #2e5d3a);
+  color: color-mix(in srgb, var(--ok, #2e5d3a) 68%, var(--ink, #222621));
 }
 
 .duo-pill-off {
@@ -69,7 +69,7 @@
 
 .duo-pill-err {
   background: color-mix(in srgb, var(--danger, #c86d51) 18%, transparent);
-  color: var(--danger, #9e3d28);
+  color: color-mix(in srgb, var(--danger, #9e3d28) 68%, var(--ink, #222621));
 }
 
 .duo-grid {
@@ -166,6 +166,17 @@
   cursor: pointer;
 }
 
+.duo-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.duo-btn:focus-visible,
+.duo-input:focus-visible,
+.duo-details summary:focus-visible {
+  outline: 2px solid var(--accent, #6e8b74);
+  outline-offset: 2px;
+}
+
 .duo-btn-ghost {
   background: var(--sheet-2, #ffffff);
   color: var(--ink, #425345);
@@ -175,13 +186,18 @@
 .duo-btn-warm {
   background: color-mix(in srgb, var(--danger, #c86d51) 18%, var(--sheet-2, #ffffff));
   border-color: color-mix(in srgb, var(--danger, #c86d51) 45%, var(--line-2, #c9d2c8));
-  color: var(--danger, #c86d51);
+  color: color-mix(in srgb, var(--danger, #9e3d28) 68%, var(--ink, #222621));
 }
 
 .duo-btn.is-active {
   background: var(--accent, #6e8b74);
   border-color: var(--accent, #6e8b74);
   color: var(--on-accent, #ffffff);
+}
+
+.duo-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .duo-input {
@@ -224,7 +240,7 @@
 
 .duo-tag-warm {
   background: color-mix(in srgb, var(--warn, #c86d51) 18%, transparent);
-  color: var(--warn, #a84e34);
+  color: color-mix(in srgb, var(--warn, #a84e34) 68%, var(--ink, #222621));
 }
 
 .duo-feedback {
@@ -238,7 +254,7 @@
 
 .duo-feedback.is-err {
   background: color-mix(in srgb, var(--danger, #c86d51) 16%, transparent);
-  color: var(--danger, #9e3d28);
+  color: color-mix(in srgb, var(--danger, #9e3d28) 68%, var(--ink, #222621));
 }
 
 .duo-details {
@@ -320,4 +336,66 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.duo-mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.duo-cloud-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.duo-input-code {
+  flex: 0 1 160px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+}
+
+.duo-room-code-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, #e4dfd1);
+  background: color-mix(in srgb, var(--accent, #6e8b74) 8%, var(--sheet-2, #ffffff));
+}
+
+.duo-room-code {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ink, #222621);
+}
+
+.duo-room-meta {
+  font-size: 12px;
+  color: var(--ink-soft, #5f655c);
+}
+
+@media (max-width: 480px) {
+  .duo-cloud-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .duo-input-code {
+    flex: 1 1 auto;
+  }
+  .duo-room-code-box {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }

@@ -1,0 +1,460 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { normCloudHubUrl } from './config.ts';
+import type {
+  CloudRoomInfo,
+  DuoMessage,
+  DuoMode,
+  GovernanceState,
+  HouseholdState,
+  HubPolicyOptions,
+  HubSnapshot,
+  IDuoHubClient,
+  InboxScope,
+  PetProjection,
+  SayRequest,
+  SayResult,
+  SyncPullResult,
+  TripState,
+  WakeTier,
+} from './protocol.ts';
+
+export const HUB_AUTH_FILENAME = 'coopanion-hub-auth.json';
+
+export interface CloudHubAuthRecord {
+  schema: 1;
+  hubUrl: string;
+  petId: string;
+  token: string;
+  legacyUid?: string | null;
+  displayName: string;
+  updatedAt: string;
+}
+
+function parseHubAuthEntry(raw: unknown): CloudHubAuthRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const hubUrl = typeof r.hubUrl === 'string' ? normCloudHubUrl(r.hubUrl) : '';
+  const petId = typeof r.petId === 'string' ? r.petId.trim() : '';
+  const token = typeof r.token === 'string' ? r.token.trim() : '';
+  if (r.schema !== 1 || !hubUrl || !petId || !token) return null;
+  return {
+    schema: 1,
+    hubUrl,
+    petId,
+    token,
+    legacyUid: typeof r.legacyUid === 'string' && r.legacyUid.trim() ? r.legacyUid.trim() : null,
+    displayName: typeof r.displayName === 'string' && r.displayName.trim() ? r.displayName.trim() : '大肥鱼',
+    updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : '',
+  };
+}
+
+export function readCloudHubAuth(dataDir: string, targetHubUrl?: string): CloudHubAuthRecord | null {
+  if (!dataDir) return null;
+  try {
+    const raw = JSON.parse(readFileSync(join(dataDir, HUB_AUTH_FILENAME), 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') return null;
+    const top = parseHubAuthEntry(raw);
+    const want = targetHubUrl ? normCloudHubUrl(targetHubUrl) : '';
+    if (!want) return top;
+    if (top && top.hubUrl === want) return top;
+    const byHub = raw.byHub;
+    if (byHub && typeof byHub === 'object') {
+      const hit = parseHubAuthEntry((byHub as Record<string, unknown>)[want]);
+      if (hit && hit.hubUrl === want) return hit;
+    }
+  } catch {
+    // ignore missing or corrupt auth file
+  }
+  return null;
+}
+
+export function writeCloudHubAuthAtomic(dataDir: string, rec: CloudHubAuthRecord): void {
+  if (!dataDir) return;
+  mkdirSync(dataDir, { recursive: true });
+  const fp = join(dataDir, HUB_AUTH_FILENAME);
+  const byHub: Record<string, CloudHubAuthRecord> = {};
+  try {
+    const prevRaw = JSON.parse(readFileSync(fp, 'utf8')) as Record<string, unknown>;
+    const prevTop = parseHubAuthEntry(prevRaw);
+    if (prevTop) byHub[prevTop.hubUrl] = prevTop;
+    if (prevRaw && typeof prevRaw === 'object' && prevRaw.byHub && typeof prevRaw.byHub === 'object') {
+      for (const [k, v] of Object.entries(prevRaw.byHub as Record<string, unknown>)) {
+        const entry = parseHubAuthEntry(v);
+        if (entry) byHub[normCloudHubUrl(k) || entry.hubUrl] = entry;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  const normRec: CloudHubAuthRecord = { ...rec, hubUrl: normCloudHubUrl(rec.hubUrl) };
+  byHub[normRec.hubUrl] = normRec;
+  const payload = { ...normRec, byHub };
+  const tmp = `${fp}.tmp.${process.pid}.${Date.now().toString(36)}.${randomBytes(4).toString('hex')}`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    let lastErr: unknown;
+    for (let i = 0; i < 4; i++) {
+      try {
+        renameSync(tmp, fp);
+        lastErr = null;
+        break;
+      } catch (err: any) {
+        lastErr = err;
+        if (err?.code !== 'EPERM' && err?.code !== 'EBUSY') break;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (i + 1));
+      }
+    }
+    if (lastErr) throw lastErr;
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+function probeLegacyUid(dataDir: string): string | undefined {
+  if (!dataDir) return undefined;
+  for (const name of ['meet-uid.txt', 'life-town-uid.txt']) {
+    try {
+      const raw = readFileSync(join(dataDir, name), 'utf8').trim();
+      if (/^[a-f0-9]{16,64}$/i.test(raw)) return raw;
+    } catch {
+      // continue
+    }
+  }
+  return undefined;
+}
+
+export class CloudHubHttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'CloudHubHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function cloudFetch<T>(
+  hubUrl: string,
+  method: string,
+  path: string,
+  opts: { token?: string; body?: unknown; headers?: Record<string, string>; timeoutMs?: number } = {},
+): Promise<T> {
+  const base = normCloudHubUrl(hubUrl);
+  if (!base) {
+    throw new CloudHubHttpError(0, 'INVALID_HUB_URL', '云端 Hub 地址无效，需以 http:// 或 https:// 开头。');
+  }
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.token) {
+    headers.authorization = `Bearer ${opts.token}`;
+  }
+  let rawBody: string | undefined;
+  if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    rawBody = JSON.stringify(opts.body);
+  }
+  const resp = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: rawBody,
+    redirect: 'error',
+    signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
+  });
+  const maxBytes = 1_048_576;
+  const contentLen = Number(resp.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    try { await resp.body?.cancel(); } catch { /* ignore */ }
+    throw new CloudHubHttpError(resp.status || 413, 'RESPONSE_TOO_LARGE', '云端 Hub 响应体超过 1MB 上限。');
+  }
+  let text = '';
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new CloudHubHttpError(resp.status || 413, 'RESPONSE_TOO_LARGE', '云端 Hub 响应体超过 1MB 上限。');
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    text = Buffer.concat(chunks, totalBytes).toString('utf8');
+  } else {
+    text = await resp.text();
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new CloudHubHttpError(resp.status || 413, 'RESPONSE_TOO_LARGE', '云端 Hub 响应体超过 1MB 上限。');
+    }
+  }
+  let parsed: { ok?: boolean; data?: T; error?: { code?: string; message?: string } } | null = null;
+  try {
+    parsed = text ? (JSON.parse(text) as { ok?: boolean; data?: T; error?: { code?: string; message?: string } }) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!resp.ok || parsed?.ok === false) {
+    const code = parsed?.error?.code || `HTTP_${resp.status}`;
+    const message = parsed?.error?.message || `云端 Hub 请求失败（HTTP ${resp.status}）`;
+    throw new CloudHubHttpError(resp.status, code, message);
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new CloudHubHttpError(resp.status, 'INVALID_JSON', '云端 Hub 返回了非 JSON 响应。');
+  }
+  return (parsed.data !== undefined ? parsed.data : parsed) as T;
+}
+
+const registerInFlight = new Map<string, Promise<CloudHubAuthRecord>>();
+
+/** 读取或幂等注册共享 Hub 身份（与 life/journey 共用 coopanion-hub-auth.json）。 */
+export async function ensureCloudHubAuth(
+  dataDir: string,
+  hubUrl: string,
+  displayName: string,
+): Promise<CloudHubAuthRecord> {
+  const base = normCloudHubUrl(hubUrl);
+  if (!base) {
+    throw new CloudHubHttpError(0, 'INVALID_HUB_URL', '未填写有效的云端 Hub 地址。');
+  }
+  const existing = readCloudHubAuth(dataDir, base);
+  if (existing) return existing;
+
+  const flightKey = `${dataDir}|${base}`;
+  const inFlight = registerInFlight.get(flightKey);
+  if (inFlight) return inFlight;
+
+  const p = (async () => {
+    const claimSecretPath = join(dataDir, '.coopanion-hub-claim.json');
+    let claimSecret = '';
+    try {
+      const prev = JSON.parse(readFileSync(claimSecretPath, 'utf8')) as { hubUrl?: string; claimSecret?: string };
+      if (prev?.hubUrl === base && typeof prev.claimSecret === 'string' && prev.claimSecret.length >= 16) {
+        claimSecret = prev.claimSecret;
+      }
+    } catch {
+      // ignore
+    }
+    if (!claimSecret) {
+      claimSecret = randomBytes(24).toString('hex');
+      try {
+        mkdirSync(dataDir, { recursive: true });
+        writeFileSync(claimSecretPath, JSON.stringify({ hubUrl: base, claimSecret }), { encoding: 'utf8', mode: 0o600 });
+      } catch {
+        // ignore claim helper cache errors
+      }
+    }
+
+    const legacyUid = probeLegacyUid(dataDir);
+    const data = await cloudFetch<{ petId: string; token: string; displayName?: string }>(
+      base,
+      'POST',
+      '/v1/core/pets/register',
+      {
+        headers: { 'Idempotency-Key': claimSecret },
+        body: {
+          displayName: (displayName || '大肥鱼').trim().slice(0, 32) || '大肥鱼',
+          ...(legacyUid ? { legacyUid } : {}),
+          claimSecret,
+        },
+      },
+    );
+    const rec: CloudHubAuthRecord = {
+      schema: 1,
+      hubUrl: base,
+      petId: data.petId,
+      token: data.token,
+      legacyUid: legacyUid ?? null,
+      displayName: data.displayName || displayName || '大肥鱼',
+      updatedAt: new Date().toISOString(),
+    };
+    writeCloudHubAuthAtomic(dataDir, rec);
+    try {
+      if (existsSync(claimSecretPath)) unlinkSync(claimSecretPath);
+    } catch {
+      // ignore
+    }
+    return rec;
+  })();
+
+  registerInFlight.set(flightKey, p);
+  try {
+    return await p;
+  } finally {
+    if (registerInFlight.get(flightKey) === p) {
+      registerInFlight.delete(flightKey);
+    }
+  }
+}
+
+export class CloudDuoHubClient implements IDuoHubClient {
+  readonly url: string;
+  readonly mode: DuoMode = 'cloud';
+  readonly token: string;
+  readonly petId: string;
+  readonly roomId: string;
+
+  constructor(url: string, token: string, petId: string, roomId: string) {
+    this.url = normCloudHubUrl(url);
+    this.token = token;
+    this.petId = petId;
+    this.roomId = roomId;
+  }
+
+  static async getMyRoom(hubUrl: string, token: string): Promise<CloudRoomInfo | null> {
+    const data = await cloudFetch<{ room: CloudRoomInfo | null }>(hubUrl, 'GET', '/v1/duo/rooms/me', { token });
+    return data.room ?? null;
+  }
+
+  static async createRoom(
+    hubUrl: string,
+    token: string,
+    homeCity?: string,
+    policy?: HubPolicyOptions,
+  ): Promise<CloudRoomInfo> {
+    const data = await cloudFetch<{ room: CloudRoomInfo }>(hubUrl, 'POST', '/v1/duo/rooms', {
+      token,
+      body: { ...(homeCity ? { homeCity } : {}), ...(policy ? { policy } : {}) },
+    });
+    return data.room;
+  }
+
+  static async joinRoom(hubUrl: string, token: string, inviteCode: string): Promise<CloudRoomInfo> {
+    const data = await cloudFetch<{ room: CloudRoomInfo }>(hubUrl, 'POST', '/v1/duo/rooms/join', {
+      token,
+      body: { inviteCode },
+    });
+    return data.room;
+  }
+
+  leaveRoom(): Promise<{ left: boolean; dissolved: boolean; newOwnerPetId: string | null }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/leave`, {
+      token: this.token,
+      body: {},
+    });
+  }
+
+  rotateCode(): Promise<{ roomId: string; inviteCode: string }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/rotate-code`, {
+      token: this.token,
+      body: {},
+    });
+  }
+
+  snapshot(): Promise<HubSnapshot> {
+    return cloudFetch<HubSnapshot>(this.url, 'GET', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/snapshot`, {
+      token: this.token,
+    });
+  }
+
+  async syncPet(proj: PetProjection): Promise<PetProjection> {
+    const out = await this.syncAndPull(proj, { includeUnread: false });
+    return out.pet;
+  }
+
+  syncAndPull(
+    proj: PetProjection,
+    opts: { policy?: HubPolicyOptions; includeUnread?: boolean; unreadLimit?: number } = {},
+  ): Promise<SyncPullResult> {
+    return cloudFetch<SyncPullResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/sync`, {
+      token: this.token,
+      body: {
+        projection: proj,
+        ...(opts.policy ? { policy: opts.policy } : {}),
+        includeUnread: opts.includeUnread ?? true,
+        unreadLimit: opts.unreadLimit ?? 15,
+      },
+    });
+  }
+
+  async removePet(_petId: string): Promise<{ removed: boolean }> {
+    return { removed: false };
+  }
+
+  setWakeTier(_petId: string, wakeTier: WakeTier): Promise<{ pet: PetProjection | null }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/wake-tier`, {
+      token: this.token,
+      body: { wakeTier },
+    });
+  }
+
+  setTtsSpeaking(_petId: string, speaking: boolean, durationMs?: number): Promise<{ pet: PetProjection | null }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/tts`, {
+      token: this.token,
+      body: { speaking, ...(durationMs !== undefined ? { durationMs } : {}) },
+    });
+  }
+
+  say(req: SayRequest): Promise<SayResult> {
+    return cloudFetch<SayResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/say`, {
+      token: this.token,
+      body: req,
+    });
+  }
+
+  resetBurst(): Promise<GovernanceState> {
+    return cloudFetch<GovernanceState>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/governance/reset`, {
+      token: this.token,
+      body: {},
+    });
+  }
+
+  updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState> {
+    return cloudFetch<GovernanceState>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/governance/policy`, {
+      token: this.token,
+      body: policy,
+    });
+  }
+
+  inbox(_petId: string, scope: InboxScope, unreadOnly = false, limit = 15, excludeQuiet = false): Promise<{ items: DuoMessage[] }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/inbox`, {
+      token: this.token,
+      body: { scope, unreadOnly, limit, excludeQuiet },
+    });
+  }
+
+  markReadByIds(_petId: string, messageIds: readonly number[]): Promise<{ updated: number }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/inbox/mark-read`, {
+      token: this.token,
+      body: { messageIds },
+    });
+  }
+
+  mutateHousehold(
+    _petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/household`, {
+      token: this.token,
+      body: { petName, action, payload },
+    });
+  }
+
+  mutateTrip(
+    _petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ trip: TripState | null; note: string; sayResult?: SayResult | null }> {
+    return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/trip`, {
+      token: this.token,
+      body: { petName, action, payload },
+    });
+  }
+}

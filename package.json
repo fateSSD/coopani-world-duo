@@ -1,6 +1,6 @@
 {
   "name": "coopani-world-duo",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "type": "module",
   "description": "双宠同居（需 Coopanion 0.2.22+）：本机轻量 Hub（SQLite WAL + SSE）驱动双桌宠同城同居、五态结伴旅游、双视角日记合写与五重防死循环治理。",
   "author": {
@@ -29,8 +29,8 @@
     "displayName": "双宠同居",
     "describe": "describe.json",
     "icon": "assets/icon.svg",
-    "webUiClient": "web/panel-0.1.1.js",
-    "webUiStyle": "web/panel-0.1.1.css",
+    "webUiClient": "web/panel-0.2.0.js",
+    "webUiStyle": "web/panel-0.2.0.css",
     "tags": [
       "companion",
       "local",

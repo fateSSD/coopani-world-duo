@@ -21,7 +21,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_status',
       description:
-        'Read the current localhost Hub connection state, roommate life/journey projection, burst turn counter, cooldown status, household board summary, and active joint trip phase.',
+        'Read the current Hub connection state (localhost or cloud room), roommate life/journey projection, burst turn counter, cooldown status, household board summary, and active joint trip phase.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -36,7 +36,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_say',
       description:
-        'Send a controlled banter, household comment, or greeting to the roommate via the localhost Hub. Enforces the 20s floor token, 4-turn burst cap, topic cooldown, anti-echo, and repetition breaker.',
+        'Send a controlled banter, household comment, or greeting to the roommate via the Hub. Enforces the 20s floor token, 4-turn burst cap, topic cooldown, anti-echo, and repetition breaker.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -106,7 +106,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_household',
       description:
-        'Update shared household state in the localhost Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, leave a fridge note, or update home city.',
+        'Update shared household state in the Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, leave a fridge note, or update home city.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -192,7 +192,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       type: 'duo.message',
       description: {
-        zh: '收到室友通过本机 Hub 发来的消息、开饭提醒或结伴行程通知；按 wakeTier 自动分派实时唤醒或 piggyback 搭车投递。',
+        zh: '收到室友通过 Hub（本机或云端房间）发来的消息、开饭提醒或结伴行程通知；按 wakeTier 自动分派实时唤醒或 piggyback 搭车投递。',
         en: 'Incoming roommate message, meal notice, or trip notification delivered by the Hub.',
       },
       trigger: 'piggyback',

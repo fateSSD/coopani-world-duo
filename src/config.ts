@@ -2,11 +2,42 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ConfigGroup } from 'cortico/core/config-schema.ts';
 import type { WorldSection } from 'cortico/world.ts';
-import type { WakeTier } from './protocol.ts';
+import type { DuoMode, WakeTier } from './protocol.ts';
 
 export const DUO_WORLD_ID = 'duo';
+export const DEFAULT_CLOUD_HUB_URL = 'https://hub.cooppetsjourney.top';
+
+export function normalizeDuoMode(v: unknown): DuoMode {
+  return v === 'cloud' ? 'cloud' : 'local';
+}
+
+export function normCloudHubUrl(raw: unknown): string {
+  const txt = typeof raw === 'string' ? raw.trim() : '';
+  if (!txt) return '';
+  try {
+    const u = new URL(txt);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    if (u.username || u.password) return '';
+    const host = u.hostname.toLowerCase();
+    if (!host) return '';
+    if (host.startsWith('169.254.') || host.startsWith('fe80:') || host.startsWith('[fe80:')) return '';
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (u.protocol === 'http:' && !isLoopback) return '';
+    u.search = '';
+    u.hash = '';
+    return u.toString().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
 
 export interface DuoConfigSection extends WorldSection {
+  /** 同居联机模式：local（本机 SQLite Hub）或 cloud（云端跨电脑房间）。 */
+  mode: DuoMode;
+  /** 云端联机 Hub 地址（默认 https://hub.cooppetsjourney.top）。 */
+  cloudHubUrl: string;
+  /** 云端同居房间邀请码（8 位字母数字，房主建房生成、室友填入加入）。 */
+  cloudRoomCode: string;
   /** 本机轻量 Hub 数据与锁目录（两只桌宠填同一个本地目录）。 */
   hubDir: string;
   /** 本宠唯一标识（如 yinyu 或 chloe；留空时按实例目录自动推导）。 */
@@ -33,6 +64,9 @@ export function defaultDuoHubDir(): string {
 
 export const DUO_DEFAULTS = (): DuoConfigSection => ({
   enabled: false,
+  mode: 'local',
+  cloudHubUrl: DEFAULT_CLOUD_HUB_URL,
+  cloudRoomCode: '',
   hubDir: defaultDuoHubDir(),
   petId: '',
   petName: '',
@@ -55,6 +89,31 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
         type: 'object',
         title: isZh ? '双宠同居' : 'Duo Companion',
         properties: {
+          [`worlds.${DUO_WORLD_ID}.mode`]: {
+            type: 'string',
+            enum: ['local', 'cloud'],
+            title: isZh ? '联机模式' : 'Connection Mode',
+            description: isZh
+              ? 'local：同一台电脑通过本地目录联机（默认）；cloud：两台电脑或跨实例通过 Coopanion Hub 云端同居房间联机。'
+              : 'local: same-PC shared hubDir; cloud: cross-device Duo room via Coopanion Hub.',
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.cloudHubUrl`]: {
+            type: 'string',
+            title: isZh ? '云端 Hub 地址' : 'Cloud Hub URL',
+            description: isZh
+              ? `云端同居总服地址（默认 ${DEFAULT_CLOUD_HUB_URL}，仅 cloud 模式使用）。`
+              : `Coopanion Hub base URL used in cloud mode (default ${DEFAULT_CLOUD_HUB_URL}).`,
+            'x-hot': true,
+          },
+          [`worlds.${DUO_WORLD_ID}.cloudRoomCode`]: {
+            type: 'string',
+            title: isZh ? '云端房间邀请码' : 'Cloud Room Invite Code',
+            description: isZh
+              ? '8 位字母数字邀请码（cloud 模式下也可直接在「双宠同居」面板一键建房/输入加入）。'
+              : '8-char invite code for cloud mode (can also create/join directly in Duo panel).',
+            'x-hot': true,
+          },
           [`worlds.${DUO_WORLD_ID}.hubDir`]: {
             type: 'string',
             title: isZh ? '本机联机 Hub 目录' : 'Local Hub Directory',

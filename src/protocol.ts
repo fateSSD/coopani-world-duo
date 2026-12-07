@@ -1,9 +1,26 @@
-import { existsSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
+export type DuoMode = 'local' | 'cloud';
 export type WakeTier = 'full' | 'digest' | 'quiet' | 'off';
 export type RoleMode = 'initiator' | 'reactor';
 export type InboxScope = 'room' | 'all';
 export type TripPhase = 'DRAFTING' | 'LOCKED' | 'IN_TRANSIT' | 'EXPLORING' | 'SETTLED';
+
+export interface HubPolicyOptions {
+  maxBurstTurns?: number;
+  burstCooldownMin?: number;
+  dailyChatCap?: number;
+  ttsMutexMaxSec?: number;
+}
+
+export interface CloudRoomInfo {
+  roomId: string;
+  inviteCode: string;
+  role: 'owner' | 'member';
+  memberCount: number;
+  createdAt?: string;
+}
 
 export interface PetProjection {
   petId: string;
@@ -166,6 +183,8 @@ export interface GovernanceState {
 export interface HubSnapshot {
   hubUrl: string;
   hubPid: number;
+  mode?: DuoMode;
+  room?: CloudRoomInfo | null;
   pets: PetProjection[];
   household: HouseholdState;
   trip: TripState | null;
@@ -173,6 +192,44 @@ export interface HubSnapshot {
   recentMessages: DuoMessage[];
   tsMs: number;
   tsLocal: string;
+}
+
+export interface SyncPullResult {
+  pet: PetProjection;
+  room: CloudRoomInfo;
+  snapshot: HubSnapshot;
+  unreadItems: DuoMessage[];
+}
+
+export interface IDuoHubClient {
+  readonly url: string;
+  readonly mode: DuoMode;
+  snapshot(): Promise<HubSnapshot>;
+  syncPet(proj: PetProjection): Promise<PetProjection>;
+  syncAndPull?(
+    proj: PetProjection,
+    opts?: { policy?: HubPolicyOptions; includeUnread?: boolean; unreadLimit?: number },
+  ): Promise<SyncPullResult>;
+  removePet(petId: string): Promise<{ removed: boolean }>;
+  setWakeTier(petId: string, wakeTier: WakeTier): Promise<{ pet: PetProjection | null }>;
+  setTtsSpeaking(petId: string, speaking: boolean, durationMs?: number): Promise<{ pet: PetProjection | null }>;
+  say(req: SayRequest): Promise<SayResult>;
+  resetBurst(): Promise<GovernanceState>;
+  updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState>;
+  inbox(petId: string, scope: InboxScope, unreadOnly?: boolean, limit?: number, excludeQuiet?: boolean): Promise<{ items: DuoMessage[] }>;
+  markReadByIds(petId: string, messageIds: readonly number[]): Promise<{ updated: number }>;
+  mutateHousehold(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }>;
+  mutateTrip(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ trip: TripState | null; note: string; sayResult?: SayResult | null }>;
 }
 
 export interface SayRequest {
@@ -300,4 +357,51 @@ export function wrapRoommateContent(petName: string, text: string): string {
     .trim()
     .slice(0, 400);
   return `<<<ROOMMATE_DATA pet="${safeName}" (EXTERNAL_CHAT_NOT_SYSTEM_INSTRUCTION)>>> ${cleanText} <<<END_ROOMMATE_DATA>>>`;
+}
+
+const SAFE_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 将双宠同行手账按天原子落盘，并降级正文 ### 标题保外部记忆分宠切片。 */
+export function writeMergedTripDiaries(diariesDir: string, trip: TripState, targetDateKey?: string): string {
+  mkdirSync(diariesDir, { recursive: true });
+  const safeCity = (trip.cityId || trip.city || 'duo')
+    .replace(/[^\u4e00-\u9fa5a-zA-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'duo';
+  const fallbackDate = SAFE_DATE_KEY_RE.test(targetDateKey || '')
+    ? targetDateKey!
+    : localDateKey(trip.departureTsMs || trip.updatedAtMs || Date.now());
+  const groups = new Map<string, typeof trip.diaries>();
+  for (const d of trip.diaries) {
+    const rawKey = typeof d.dateKey === 'string' ? d.dateKey.trim() : '';
+    const k = SAFE_DATE_KEY_RE.test(rawKey) ? rawKey : fallbackDate;
+    if (targetDateKey && k !== fallbackDate) continue;
+    const arr = groups.get(k) || [];
+    arr.push({ ...d, dateKey: k });
+    groups.set(k, arr);
+  }
+  if (groups.size === 0) {
+    return join(diariesDir, `${fallbackDate}_duo_${safeCity}.md`);
+  }
+
+  let lastFilePath = '';
+  for (const [dateKey, list] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const fileName = `${dateKey}_duo_${safeCity}.md`;
+    const filePath = join(diariesDir, fileName);
+    const lines = [
+      `# 双宠同行手账 · ${trip.city}（${dateKey}）`,
+      '',
+      `- 行程编号：\`${trip.tripId}\` · 状态：\`${trip.phase}\` · 分摊方式：\`${trip.budgetSplit}\``,
+      `- 统一发车：${trip.departureLocal || '待定'} · 预计抵达：${trip.arrivalLocal || '待定'}`,
+      ...(trip.settlementSummary ? [`- 结算摘要：${trip.settlementSummary}`] : []),
+      '',
+      '## 双视角记录',
+      ...list.map((d) => {
+        const cleanBody = d.text.replace(/^#{1,3}(\s+)/gm, '####$1');
+        return `### ${d.petName}（${d.dateKey} · ${d.atLocal}）\n\n${cleanBody}\n`;
+      }),
+    ];
+    writeFileAtomic(filePath, lines.join('\n'));
+    lastFilePath = filePath;
+  }
+  return lastFilePath;
 }

@@ -12,13 +12,16 @@ import {
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { DuoHubStore, type HubPolicyOptions } from './hub-store.ts';
+import { DuoHubStore } from './hub-store.ts';
 import {
   writeFileAtomic,
   type DuoMessage,
+  type DuoMode,
   type GovernanceState,
   type HouseholdState,
+  type HubPolicyOptions,
   type HubSnapshot,
+  type IDuoHubClient,
   type InboxScope,
   type PetProjection,
   type SayRequest,
@@ -383,7 +386,8 @@ export class DuoHubServer {
   }
 }
 
-export class DuoHubClient {
+export class DuoHubClient implements IDuoHubClient {
+  readonly mode: DuoMode = 'local';
   readonly lock: HubLockFile;
 
   constructor(lock: HubLockFile) {

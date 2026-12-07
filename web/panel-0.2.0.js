@@ -51,16 +51,18 @@ function buildDiagnostics(state) {
   const snap = state?.snapshot;
   const gov = snap?.governance;
   return [
-    `coopani-world-duo v${state?.version || '0.1.1'}`,
+    `coopani-world-duo v${state?.version || '0.2.0'}`,
+    `mode=${state?.mode || 'local'}`,
+    state?.mode === 'cloud' ? `cloudRoom=${state?.cloudRoom?.inviteCode ? `paired:${Number.isFinite(Number(state.cloudRoom.memberCount)) ? Number(state.cloudRoom.memberCount) : 1}/2` : 'none'}` : null,
     `petsOnline=${snap?.pets?.length ?? 0}`,
     `burst=${gov?.burstTurns ?? 0}/${gov?.maxBurstTurns ?? 4}`,
     `echoBlocked=${gov?.blockedEchoCount ?? 0} repeatBlocked=${gov?.blockedRepeatCount ?? 0} ttsDelayed=${gov?.ttsDelayedCount ?? 0}`,
     `tripPhase=${snap?.trip?.phase || 'none'}`,
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 function buildSuggestionTemplate(state, isZh) {
-  const ver = state?.version || '0.1.1';
+  const ver = state?.version || '0.2.0';
   if (isZh) {
     return [
       `【建议/反馈】双宠同居（coopani-world-duo）v${ver}`,
@@ -96,16 +98,39 @@ export default {
         let feedbackGen = 0;
         let refreshing = false;
         let pendingRefresh = false;
+        let urlDraft = '';
+        let codeDraft = '';
+        let urlDirty = false;
+        let codeDirty = false;
+        let actionBusy = false;
         const copyGenByKey = new Map();
 
-        function setFeedback(err, msg) {
+        function isEditingInput() {
+          const activeEl = doc.activeElement;
+          return Boolean(
+            activeEl && root.contains(activeEl) && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA')
+          );
+        }
+
+        function safeNum(v, fallback = 0) {
+          const n = Number(v);
+          return Number.isFinite(n) ? n : fallback;
+        }
+
+        function setActionButtonsDisabled(disabled) {
+          for (const b of root.querySelectorAll('button[data-action]')) {
+            b.disabled = Boolean(disabled);
+          }
+        }
+
+        function setFeedback(err, msg, area = 'cloud') {
           const gen = ++feedbackGen;
-          feedback = { err, msg };
+          feedback = { err, msg, area };
           ctx.timeout(() => {
             if (!ctx.signal.aborted && feedbackGen === gen && feedback) {
               feedback = null;
               lastKey = '';
-              render();
+              if (!isEditingInput()) render();
             }
           }, err ? 6000 : 3500);
         }
@@ -131,6 +156,12 @@ export default {
             : null;
           return JSON.stringify({
             version: next?.version,
+            enabled: next?.enabled,
+            mode: next?.mode,
+            wakeTier: next?.wakeTier,
+            cloudHubUrl: next?.cloudHubUrl,
+            cloudRoomCode: next?.cloudRoomCode,
+            cloudRoom: next?.cloudRoom,
             myPetId: next?.myPetId,
             myPetName: next?.myPetName,
             hubDir: next?.hubDir,
@@ -173,6 +204,11 @@ export default {
             return;
           }
 
+          const mode = state.mode === 'cloud' ? 'cloud' : 'local';
+          const isCloud = mode === 'cloud';
+          const cloudRoom = state.cloudRoom || null;
+          const effectiveUrl = urlDirty ? urlDraft : (state.cloudHubUrl || '');
+          const effectiveCode = codeDirty ? codeDraft : '';
           const snap = state.snapshot;
           const pets = snap?.pets || [];
           const me = pets.find((p) => p.petId === state.myPetId) || null;
@@ -181,17 +217,33 @@ export default {
           const gov = snap?.governance;
           const h = snap?.household;
           const trip = snap?.trip;
-          const remCooldown = Math.max(0, (gov?.cooldownUntilMs || 0) - Date.now());
+          const remCooldown = Math.max(0, (safeNum(gov?.cooldownUntilMs, 0)) - Date.now());
           const cooling = remCooldown > 0;
-          const myDaily = gov?.dailyCounts?.[state.myPetId] ?? 0;
-          const maxBurst = gov?.maxBurstTurns ?? 4;
+          const myDaily = safeNum(gov?.dailyCounts?.[state.myPetId], 0);
+          const maxBurst = safeNum(gov?.maxBurstTurns, 4);
 
-          const hubBadgeTone = errorMsg || state.hubError ? 'err' : snap ? 'ok' : 'off';
-          const hubBadgeText = errorMsg || state.hubError
-            ? (isZh ? 'Hub 异常' : 'Hub Error')
-            : snap
-              ? (peerOnline ? (isZh ? '双宠在线' : 'Paired') : (isZh ? '等待室友上线' : 'Waiting Roommate'))
-              : (isZh ? '未连接' : 'Disconnected');
+          const isEnabled = state.enabled !== false;
+          const activeWakeTier = me?.wakeTier || state.wakeTier || 'digest';
+          const ctrlDis = !isEnabled ? ' disabled' : '';
+
+          const hubBadgeTone = !isEnabled
+            ? 'off'
+            : (errorMsg || state.hubError)
+              ? 'err'
+              : (isCloud && !cloudRoom)
+                ? 'off'
+                : snap
+                  ? 'ok'
+                  : 'off';
+          const hubBadgeText = !isEnabled
+            ? (isZh ? '已禁用' : 'Disabled')
+            : (errorMsg || state.hubError)
+              ? (isZh ? 'Hub 异常' : 'Hub Error')
+              : (isCloud && !cloudRoom)
+                ? (isZh ? '待进云端房' : 'Need Room')
+                : snap
+                  ? (peerOnline ? (isZh ? '双宠在线' : 'Paired') : (isZh ? '等待室友上线' : 'Waiting Roommate'))
+                  : (isZh ? '未连接' : 'Disconnected');
 
           root.innerHTML = `
             <div class="duo-header">
@@ -199,14 +251,19 @@ export default {
                 <h2 class="duo-title">${isZh ? '双宠同居' : 'Duo Companion'}</h2>
                 <span class="duo-ver">v${esc(state.version)}</span>
                 <span class="duo-tag">${esc(state.myPetName)}</span>
+                <span class="duo-tag">${isCloud ? (isZh ? '云端模式' : 'Cloud') : (isZh ? '本机模式' : 'Local')}</span>
               </div>
               <span class="duo-pill duo-pill-${hubBadgeTone}">${esc(hubBadgeText)}</span>
             </div>
 
             <div class="duo-intro">
-              ${isZh
-                ? '<strong>这是干什么的：</strong>通过共享目录自动在本机拉起双宠 Hub（纯本地通讯，不联网），让同一台电脑上的两只桌宠实时感知彼此状态、进行防烧钱可控连麦、共管同居生活看板与五态结伴旅行。'
-                : '<strong>What this does:</strong> Launches a local-only Hub via a shared folder so two companions on this PC can sync status, chat under loop guards, inspect their shared household board, and track joint trips.'}
+              ${isCloud
+                ? (isZh
+                  ? '<strong>这是干什么的：</strong>通过云端双宠 Hub 与 8 位邀请码配对，让两台不同电脑上的桌宠跨网实时感知彼此状态、进行防烧钱可控连麦、共管同居生活看板与五态结伴旅行。'
+                  : '<strong>What this does:</strong> Connects two companions across different PCs via a cloud Duo Hub and 8-char invite code with loop-guarded chat, shared household board, and joint trips.')
+                : (isZh
+                  ? '<strong>这是干什么的：</strong>默认通过共享目录在本机拉起双宠 Hub（同台电脑纯本地通讯），也可随时在下方切到<strong>云端模式</strong>实现跨电脑联机。'
+                  : '<strong>What this does:</strong> Launches a local Hub via a shared folder for two companions on one PC, or switch to Cloud Mode below to pair across PCs.')}
             </div>
 
             ${(errorMsg || state.hubError) ? `
@@ -215,21 +272,66 @@ export default {
               </div>
             ` : ''}
 
+            <section class="duo-card">
+              <h3 class="duo-card-title">
+                <span>${isZh ? '联机模式与云端同居房间' : 'Connection Mode & Cloud Room'}</span>
+                <span class="duo-tag">${isCloud ? (cloudRoom ? `${esc(cloudRoom.inviteCode)} (${safeNum(cloudRoom.memberCount, pets.length)}/2)` : (isZh ? '未进房间' : 'No Room')) : (isZh ? '本机 SQLite' : 'Localhost')}</span>
+              </h3>
+              <div class="duo-mode-group">
+                <button type="button" class="duo-btn ${!isCloud ? 'is-active' : 'duo-btn-ghost'}" data-action="set-mode" data-mode="local"${ctrlDis}>${isZh ? '本机模式（同台电脑）' : 'Local Mode'}</button>
+                <button type="button" class="duo-btn ${isCloud ? 'is-active' : 'duo-btn-ghost'}" data-action="set-mode" data-mode="cloud"${ctrlDis}>${isZh ? '云端模式（跨电脑联机）' : 'Cloud Mode'}</button>
+              </div>
+              ${isCloud ? `
+                <p class="duo-section-desc">${isZh
+                  ? '双方先切到云端模式并指向同一 Hub 地址；由一方点「一键建房」，另一方输入 8 位邀请码即可跨电脑同居。'
+                  : 'Switch both companions to Cloud Mode pointing to the same Hub URL, then create a room or join with the 8-char invite code.'}</p>
+                <div class="duo-cloud-form">
+                  <input type="text" class="duo-input" data-role="cloud-url" value="${esc(effectiveUrl)}" placeholder="https://hub.cooppetsjourney.top"${ctrlDis} />
+                  <button type="button" class="duo-btn duo-btn-ghost" data-action="save-cloud-url"${ctrlDis}>${isZh ? '保存地址' : 'Save URL'}</button>
+                </div>
+                ${cloudRoom ? `
+                  <div class="duo-room-code-box">
+                    <div>
+                      <span class="duo-room-meta">${isZh ? '房间邀请码：' : 'Invite Code: '}</span>
+                      <code class="duo-room-code">${esc(cloudRoom.inviteCode)}</code>
+                      <span class="duo-room-meta"> · ${cloudRoom.role === 'owner' ? (isZh ? '房主' : 'Owner') : (isZh ? '室友' : 'Member')} · ${safeNum(cloudRoom.memberCount, pets.length)}/2</span>
+                    </div>
+                    <div class="duo-row">
+                      <button type="button" class="duo-btn duo-btn-ghost" data-action="copy-invite-code">${isZh ? '复制邀请码' : 'Copy Code'}</button>
+                      ${cloudRoom.role === 'owner' ? `<button type="button" class="duo-btn duo-btn-ghost" data-action="rotate-invite-code"${ctrlDis}>${isZh ? '刷新邀请码' : 'Rotate Code'}</button>` : ''}
+                      <button type="button" class="duo-btn duo-btn-warm" data-action="leave-cloud-room"${ctrlDis}>${isZh ? '离开房间' : 'Leave Room'}</button>
+                    </div>
+                  </div>
+                ` : `
+                  <div class="duo-cloud-form">
+                    <button type="button" class="duo-btn" data-action="create-cloud-room"${ctrlDis}>${isZh ? '一键建房（生成邀请码）' : 'Create Room'}</button>
+                    <input type="text" class="duo-input duo-input-code" data-role="join-code" maxlength="12" value="${esc(effectiveCode)}" placeholder="${isZh ? '输入 8 位邀请码' : 'Invite Code'}"${ctrlDis} />
+                    <button type="button" class="duo-btn duo-btn-ghost" data-action="join-cloud-room"${ctrlDis}>${isZh ? '输入邀请码加入' : 'Join Room'}</button>
+                  </div>
+                `}
+              ` : `
+                <p class="duo-section-desc">${isZh
+                  ? `当前使用本机共享目录：<code class="duo-inline-code">${esc(state.hubDir || '-')}</code>（同台电脑多开适用；跨电脑请切至「云端模式」）。`
+                  : `Using local shared dir: ${esc(state.hubDir || '-')}. Switch to Cloud Mode above for cross-PC pairing.`}</p>
+              `}
+              ${feedback && feedback.area === 'cloud' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
+            </section>
+
             <div class="duo-stats">
               <div class="duo-stat">
-                <div class="duo-stat-v">${gov ? `${gov.burstTurns}/${maxBurst}` : '-'}</div>
+                <div class="duo-stat-v">${gov ? `${safeNum(gov.burstTurns)}/${maxBurst}` : '-'}</div>
                 <div class="duo-stat-k">${isZh ? '连麦轮次熔断' : 'Burst Cap'}</div>
               </div>
               <div class="duo-stat">
-                <div class="duo-stat-v">${gov ? `${myDaily}/${gov.dailyChatCap}` : '-'}</div>
+                <div class="duo-stat-v">${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}</div>
                 <div class="duo-stat-k">${isZh ? '今日互聊额度' : 'Daily Quota'}</div>
               </div>
               <div class="duo-stat">
-                <div class="duo-stat-v">${h ? `${h.sharedSavings} 元` : '-'}</div>
+                <div class="duo-stat-v">${h ? (isZh ? `${safeNum(h.sharedSavings)} 元` : `${safeNum(h.sharedSavings)} CNY`) : '-'}</div>
                 <div class="duo-stat-k">${isZh ? '共同旅行基金' : 'Shared Fund'}</div>
               </div>
               <div class="duo-stat">
-                <div class="duo-stat-v">${gov ? `${gov.blockedEchoCount}/${gov.blockedRepeatCount}` : '0/0'}</div>
+                <div class="duo-stat-v">${gov ? `${safeNum(gov.blockedEchoCount)}/${safeNum(gov.blockedRepeatCount)}` : '0/0'}</div>
                 <div class="duo-stat-k">${isZh ? '已拦回声 / 复读' : 'Echo / Repeat'}</div>
               </div>
             </div>
@@ -243,15 +345,15 @@ export default {
               <section class="duo-card">
                 <h3 class="duo-card-title">
                   <span>${isZh ? '本宠投影' : 'This Companion'}</span>
-                  <span class="duo-tag">${esc(me?.wakeTier || 'digest')}</span>
+                  <span class="duo-tag">${esc(activeWakeTier)}</span>
                 </h3>
                 <p class="duo-section-desc">${isZh ? '用途：只读汇总本宠当前的模拟鱼生城、实时活动、环游进度与现金投影供室友感知。' : 'Read-only status projection shared with your roommate.'}</p>
                 ${me ? (isZh ? `
                   <p class="duo-muted">昵称：${esc(me.petName)} · 鱼生城：${esc(me.lifeCity || '未启用')} · 状态：${esc(me.activityLabel)}</p>
-                  <p class="duo-muted">环游：${esc(me.journeyCity || '在家')}（${esc(me.journeyPhase || '-')}）· 现金：${me.cash} 元</p>
+                  <p class="duo-muted">环游：${esc(me.journeyCity || '在家')}（${esc(me.journeyPhase || '-')}）· 现金：${safeNum(me.cash)} 元</p>
                 ` : `
                   <p class="duo-muted">Name: ${esc(me.petName)} · Life: ${esc(me.lifeCity || 'off')} · Activity: ${esc(me.activityLabel)}</p>
-                  <p class="duo-muted">Journey: ${esc(me.journeyCity || 'home')} (${esc(me.journeyPhase || '-')}) · Cash: ${me.cash}</p>
+                  <p class="duo-muted">Journey: ${esc(me.journeyCity || 'home')} (${esc(me.journeyPhase || '-')}) · Cash: ${safeNum(me.cash)} CNY</p>
                 `) : `<p class="duo-muted">${isZh ? '等待同步本宠投影…' : 'Waiting for local projection...'}</p>`}
               </section>
               <section class="duo-card">
@@ -266,7 +368,11 @@ export default {
                 ` : `
                   <p class="duo-muted">Name: ${esc(other.petName)} · Life: ${esc(other.lifeCity || 'off')} · Activity: ${esc(other.activityLabel)}</p>
                   <p class="duo-muted">Journey: ${esc(other.journeyCity || 'home')} (${esc(other.journeyPhase || '-')}) · ${peerOnline ? (other.isSleeping ? 'Sleeping' : 'Online') : 'Offline'}</p>
-                `) : `<p class="duo-muted">${isZh ? '暂无室友连入（在另一只桌宠启用并填相同 hubDir 即可配对）。' : 'No roommate detected yet. Enable on another companion with the same hubDir.'}</p>`}
+                `) : `<p class="duo-muted">${isCloud
+                  ? (cloudRoom
+                    ? (isZh ? '暂无室友连入（把上方邀请码发给另一只桌宠加入即可配对）。' : 'Waiting for roommate to join with the invite code above.')
+                    : (isZh ? '尚未加入云端同居房间（请先在上方一键建房或输入邀请码加入）。' : 'Not in a cloud room yet. Create or join a room above.'))
+                  : (isZh ? '暂无室友连入（在另一只桌宠启用并填相同 hubDir 即可配对）。' : 'No roommate detected yet. Enable on another companion with the same hubDir.')}</p>`}
               </section>
             </div>
 
@@ -280,11 +386,11 @@ export default {
                 : 'Controls how roommate messages wake this companion: full (immediate), digest (piggyback, low cost), quiet (inbox only), off (paused); Reset clears burst cooldown.'}</p>
               <div class="duo-row">
                 ${['full', 'digest', 'quiet', 'off'].map((t) => `
-                  <button type="button" class="duo-btn duo-btn-ghost${me?.wakeTier === t ? ' is-active' : ''}" data-action="wake-tier" data-tier="${t}">${t}</button>
+                  <button type="button" class="duo-btn duo-btn-ghost${activeWakeTier === t ? ' is-active' : ''}" data-action="wake-tier" data-tier="${t}"${ctrlDis}>${t}</button>
                 `).join('')}
-                <button type="button" class="duo-btn duo-btn-warm" data-action="reset-burst">${isZh ? '人类抛梗重置连麦' : 'Reset Burst'}</button>
+                <button type="button" class="duo-btn duo-btn-warm" data-action="reset-burst"${(!isEnabled || !snap) ? ' disabled' : ''}>${isZh ? '人类抛梗重置连麦' : 'Reset Burst'}</button>
               </div>
-              ${feedback ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
+              ${feedback && feedback.area === 'wake' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
             </section>
 
             <div class="duo-grid">
@@ -313,12 +419,12 @@ export default {
                   ? '只读看板：结伴提案、还价、锁定、赶路与结算由两只桌宠自主协商完成，想提议可直接和她聊。'
                   : 'Read-only five-phase joint trip monitor driven by the companions themselves.'}</p>
                 ${trip ? (isZh ? `
-                  <p class="duo-muted">目的地：<strong>${esc(trip.city)}</strong>（${trip.days} 天 · ${esc(trip.budgetSplit)} · 还价 ${trip.counterRounds}/${trip.maxCounterRounds}）</p>
-                  <p class="duo-muted">发车：${esc(trip.departureLocal || '商议中')} · 记账 ${trip.expenses.length} 笔</p>
+                  <p class="duo-muted">目的地：<strong>${esc(trip.city)}</strong>（${safeNum(trip.days)} 天 · ${esc(trip.budgetSplit)} · 还价 ${safeNum(trip.counterRounds)}/${safeNum(trip.maxCounterRounds)}）</p>
+                  <p class="duo-muted">发车：${esc(trip.departureLocal || '商议中')} · 记账 ${safeNum(trip.expenses?.length)} 笔</p>
                   ${trip.settlementSummary ? `<p class="duo-muted">结算：${esc(trip.settlementSummary)}</p>` : ''}
                 ` : `
-                  <p class="duo-muted">Destination: <strong>${esc(trip.city)}</strong> (${trip.days}d · ${esc(trip.budgetSplit)} · counter ${trip.counterRounds}/${trip.maxCounterRounds})</p>
-                  <p class="duo-muted">Departure: ${esc(trip.departureLocal || 'negotiating')} · Expenses: ${trip.expenses.length}</p>
+                  <p class="duo-muted">Destination: <strong>${esc(trip.city)}</strong> (${safeNum(trip.days)}d · ${esc(trip.budgetSplit)} · counter ${safeNum(trip.counterRounds)}/${safeNum(trip.maxCounterRounds)})</p>
+                  <p class="duo-muted">Departure: ${esc(trip.departureLocal || 'negotiating')} · Expenses: ${safeNum(trip.expenses?.length)}</p>
                   ${trip.settlementSummary ? `<p class="duo-muted">Settled: ${esc(trip.settlementSummary)}</p>` : ''}
                 `) : `<p class="duo-muted">${isZh ? '当前无进行中行程（可在对话里跟她商量一起出门玩）。' : 'No active joint trip.'}</p>`}
               </section>
@@ -332,7 +438,7 @@ export default {
                   <li>
                     <span class="duo-tag">${esc(m.role)}</span>
                     <span class="duo-tag">${esc(m.deliveredMode)}</span>
-                    <strong>${esc(m.originPetName)}</strong>（${isZh ? `第 ${m.burstTurn} 轮` : `turn ${m.burstTurn}`}${m.finalTurn ? ' · final' : ''}）：${esc(m.text)}
+                    <strong>${esc(m.originPetName)}</strong>（${isZh ? `第 ${safeNum(m.burstTurn)} 轮` : `turn ${safeNum(m.burstTurn)}`}${m.finalTurn ? ' · final' : ''}）：${esc(m.text)}
                   </li>
                 `).join('') || `<li class="duo-muted">${isZh ? '还没有联机对话记录。' : 'No messages yet.'}</li>`}
               </ul>
@@ -364,11 +470,11 @@ export default {
               <div class="duo-details-body">
                 <ul class="duo-list">
                   ${isZh ? `
-                    <li><strong>联机中枢</strong>：绿灯代表本机 Hub（SQLite WAL + SSE）运行正常；红灯表示目录不可写，请去设置检查 hubDir。</li>
+                    <li><strong>联机中枢</strong>：${isCloud ? '绿灯代表云端同居房间运行正常且已加入；灰灯表示尚未建房/入房，红灯表示 Hub 地址不可达或鉴权异常。' : '绿灯代表本机 Hub（SQLite WAL + SSE）运行正常；红灯表示目录不可写，请去设置检查 hubDir。'}</li>
                     <li><strong>室友投影</strong>：绿灯代表两只桌宠已连入同一 Hub 并同步生活/旅行镜像；灰灯表示室友不在线。</li>
                     <li><strong>熔断治理</strong>：绿灯代表防死循环与防复读保护生效中；灰灯代表刚满 ${maxBurst} 轮进入冷静期（不想等可点上方重置）。</li>
                   ` : `
-                    <li><strong>Local Hub</strong>: Green means SQLite WAL + SSE Hub is healthy; red means hubDir is unreadable/unwritable.</li>
+                    <li><strong>${isCloud ? 'Cloud Hub' : 'Local Hub'}</strong>: ${isCloud ? 'Green means the cloud room is connected; gray means no room created/joined yet; red means Hub unreachable or auth failed.' : 'Green means SQLite WAL + SSE Hub is healthy; red means hubDir is unreadable/unwritable.'}</li>
                     <li><strong>Roommate</strong>: Green means another companion synced within 60s; gray means waiting/offline.</li>
                     <li><strong>Loop Guard</strong>: Green means burst/repeat protection active; gray means cooldown active after ${maxBurst} turns.</li>
                   `}
@@ -390,8 +496,12 @@ export default {
             if (ctx.signal.aborted) return;
             const coolingNow = Boolean(next?.snapshot?.governance?.cooldownUntilMs > Date.now());
             const jsonKey = stableRenderKey(next, '', feedback, coolingNow);
+            if (!force && isEditingInput()) {
+              return;
+            }
             if (force || jsonKey !== lastKey || errorMsg !== '') {
               state = next;
+              if (!urlDirty) urlDraft = next?.cloudHubUrl || '';
               lastKey = jsonKey;
               errorMsg = '';
               render();
@@ -399,7 +509,7 @@ export default {
           } catch (err) {
             if (ctx.signal.aborted || err?.name === 'AbortError') return;
             errorMsg = err instanceof Error ? err.message : String(err);
-            render();
+            if (force || !isEditingInput()) render();
           } finally {
             refreshing = false;
             if (pendingRefresh && !ctx.signal.aborted) {
@@ -413,22 +523,109 @@ export default {
           if (e.target instanceof doc.defaultView.HTMLDetailsElement) detailsOpen = e.target.open;
         }, { capture: true, signal: ctx.signal });
 
+        root.addEventListener('input', (e) => {
+          const role = e.target?.getAttribute?.('data-role');
+          if (role === 'cloud-url') {
+            urlDraft = e.target.value;
+            urlDirty = true;
+          } else if (role === 'join-code') {
+            codeDraft = String(e.target.value || '').toUpperCase();
+            codeDirty = true;
+          }
+        }, { signal: ctx.signal });
+
         root.addEventListener('click', async (e) => {
           const btn = e.target?.closest?.('button[data-action]');
           if (!btn || ctx.signal.aborted) return;
           const action = btn.getAttribute('data-action');
+          const isCopyAction = action === 'copy-invite-code' || action === 'copy-diag' || action === 'copy-suggest' || action === 'copy-qq' || action === 'copy-email';
+          if (!isCopyAction) {
+            if (actionBusy) return;
+            actionBusy = true;
+            setActionButtonsDisabled(true);
+          }
+          const area = (action === 'wake-tier' || action === 'reset-burst') ? 'wake' : 'cloud';
           try {
-            if (action === 'wake-tier') {
+            if (action === 'set-mode') {
+              const nextMode = btn.getAttribute('data-mode');
+              await ctx.invoke('setMode', [nextMode]);
+              if (ctx.signal.aborted) return;
+              urlDirty = false;
+              codeDirty = false;
+              codeDraft = '';
+              setFeedback(false, isZh
+                ? (nextMode === 'cloud' ? '已切换到云端同居模式。' : '已切换到本机同居模式。')
+                : `Switched to ${nextMode} mode.`, 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'save-cloud-url') {
+              const inputEl = root.querySelector('[data-role="cloud-url"]');
+              const nextUrl = String(inputEl ? inputEl.value : urlDraft).trim();
+              const res = await ctx.invoke('setCloudHubUrl', [nextUrl]);
+              if (ctx.signal.aborted) return;
+              urlDirty = false;
+              urlDraft = res?.cloudHubUrl || nextUrl;
+              setFeedback(false, isZh ? `云端 Hub 地址已保存：${urlDraft}` : `Saved Cloud Hub URL: ${urlDraft}`, 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'create-cloud-room') {
+              const res = await ctx.invoke('createCloudRoom', []);
+              if (ctx.signal.aborted) return;
+              codeDirty = false;
+              codeDraft = '';
+              const code = res?.room?.inviteCode || '';
+              setFeedback(false, isZh ? `已创建云端同居房间，邀请码：${code}` : `Cloud room created: ${code}`, 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'join-cloud-room') {
+              const inputEl = root.querySelector('[data-role="join-code"]');
+              const code = String(inputEl ? inputEl.value : codeDraft).trim().toUpperCase();
+              if (!code) {
+                setFeedback(true, isZh ? '请先输入 8 位邀请码。' : 'Enter invite code first.', 'cloud');
+                lastKey = '';
+                render();
+                return;
+              }
+              await ctx.invoke('joinCloudRoom', [code]);
+              if (ctx.signal.aborted) return;
+              codeDirty = false;
+              codeDraft = '';
+              setFeedback(false, isZh ? `已加入云端同居房间 ${code}` : `Joined cloud room ${code}`, 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'leave-cloud-room') {
+              await ctx.invoke('leaveCloudRoom', []);
+              if (ctx.signal.aborted) return;
+              codeDirty = false;
+              codeDraft = '';
+              setFeedback(false, isZh ? '已离开当前云端房间。' : 'Left cloud room.', 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'rotate-invite-code') {
+              const res = await ctx.invoke('rotateInviteCode', []);
+              if (ctx.signal.aborted) return;
+              setFeedback(false, isZh ? `房间邀请码已刷新：${res?.inviteCode || ''}` : `Invite code rotated: ${res?.inviteCode || ''}`, 'cloud');
+              lastKey = '';
+              await refresh(true);
+            } else if (action === 'copy-invite-code') {
+              const code = state?.cloudRoom?.inviteCode || '';
+              if (code) {
+                const ok = await copyText(code, doc, root);
+                if (!ctx.signal.aborted) {
+                  flashBtn(btn, 'copy-invite-code', ok ? (isZh ? '已复制 ✓' : 'Copied ✓') : (isZh ? '复制失败' : 'Copy failed'), isZh ? '复制邀请码' : 'Copy Code');
+                }
+              }
+            } else if (action === 'wake-tier') {
               const tier = btn.getAttribute('data-tier');
               await ctx.invoke('setWakeTier', [tier]);
               if (ctx.signal.aborted) return;
-              setFeedback(false, isZh ? `唤醒档位已切换为 ${tier}` : `Wake tier set to ${tier}`);
+              setFeedback(false, isZh ? `唤醒档位已切换为 ${tier}` : `Wake tier set to ${tier}`, 'wake');
               lastKey = '';
               await refresh(true);
             } else if (action === 'reset-burst') {
               await ctx.invoke('resetBurst', []);
               if (ctx.signal.aborted) return;
-              setFeedback(false, isZh ? '已重置连麦熔断计数与冷静期。' : 'Burst counter & cooldown reset.');
+              setFeedback(false, isZh ? '已重置连麦熔断计数与冷静期。' : 'Burst counter & cooldown reset.', 'wake');
               lastKey = '';
               await refresh(true);
             } else if (action === 'copy-diag') {
@@ -454,9 +651,14 @@ export default {
             }
           } catch (err) {
             if (ctx.signal.aborted || err?.name === 'AbortError') return;
-            setFeedback(true, err instanceof Error ? err.message : String(err));
+            setFeedback(true, err instanceof Error ? err.message : String(err), area);
             lastKey = '';
             render();
+          } finally {
+            if (!isCopyAction) {
+              actionBusy = false;
+              if (!ctx.signal.aborted) setActionButtonsDisabled(false);
+            }
           }
         }, { signal: ctx.signal });
 
@@ -466,7 +668,7 @@ export default {
         }, 4000);
         ctx.interval(() => {
           const expired = updateCooldownBadge();
-          if (expired) {
+          if (expired && !isEditingInput()) {
             lastKey = '';
             void refresh(true);
           }

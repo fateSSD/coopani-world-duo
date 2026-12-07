@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 - 2026-12-07
+
+- Added Cloud Mode (`mode: 'cloud'`, `cloudHubUrl`, `cloudRoomCode`, `DEFAULT_CLOUD_HUB_URL = https://hub.cooppetsjourney.top`) with cross-PC room creation, 8-character invite code joining, owner invite code rotation, room leaving, idempotent device identity claiming (`coopanion-hub-auth.json`), and dual-perspective cloud diary sync.
+- Enforced SSRF / protocol / HTTP size guards (`normCloudHubUrl` rejecting private/metadata/non-HTTPS hosts except `localhost`/`127.0.0.1`; streaming 1MB response cap; 404/403 dissolved-room auto-recovery and `runExclusive` room-switch serialization).
+- Added WebUI `web/panel-0.2.0.{js,css}` supporting local/cloud mode toggle, Hub URL/code management, dark-mode WCAG AA semantic badge/button contrast, focus-visible rings, and responsive narrow-viewport forms.
+
 ## 0.1.1 - 2026-12-06
 
 - Added per-instance `instanceId` event isolation in `onEventsSettled` and pre-registered `full`-mode `deliveredIds` & `inFlightMessageIds` (by `eventId`) before `await host.pushEvent` to eliminate concurrent SSE/tick duplicate deliveries and synchronous-settle races.
