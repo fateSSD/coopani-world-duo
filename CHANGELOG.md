@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-12-13
+
+- Fixed roommate activity/work status projection and `atHome` expiration fallback so returning roommates can see what each other is currently doing instead of staying stuck on "not home".
+- Added `duo_household(action="join_work")` with a 60-minute cooldown so the other fish can chime in and help with an active roommate job/activity.
+- Upgraded WebUI panel assets to `web/panel-0.2.1.{js,css}`.
+
 ## 0.2.0 - 2026-12-07
 
 - Added Cloud Mode (`mode: 'cloud'`, `cloudHubUrl`, `cloudRoomCode`, `DEFAULT_CLOUD_HUB_URL = https://hub.cooppetsjourney.top`) with cross-PC room creation, 8-character invite code joining, owner invite code rotation, room leaving, idempotent device identity claiming (`coopanion-hub-auth.json`), and dual-perspective cloud diary sync.

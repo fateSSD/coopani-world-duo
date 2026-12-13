@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { formatPeerLiveStatus } from '../src/world.ts';
 import DUO_DEF, {
   charNgramJaccard,
   connectOrSpawnHub,
@@ -907,6 +908,143 @@ test('duo 0.1.1 regressions: tx, instanceId isolation, >8s TTS mutex, tiny fract
     }
   } finally {
     store?.close();
+    await wA?.stop().catch(() => {});
+    await wB?.stop().catch(() => {});
+    sb.cleanup();
+  }
+});
+
+test('roommate work projection, atHome expiration fallback, and duo_household join_work with 60m cooldown', async () => {
+  const sb = makeSandbox();
+  let wA = null;
+  let wB = null;
+  try {
+    const workUntilIso = new Date(Date.now() + 90 * 60_000).toISOString();
+    writeFileSync(
+      join(sb.dataA, 'life-public.json'),
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        town: { name: '兰州', weather: '晴' },
+        ledger: { cash: 600, ownCash: 400, allowanceCash: 200 },
+        vitals: { food: 80, energy: 75 },
+        activity: {
+          id: 'barista',
+          kind: 'work',
+          label: '咖啡馆拉花兼职',
+          until: workUntilIso,
+          occupiesPlace: true,
+          scene: '中山桥南岸咖啡馆',
+        },
+      }),
+      'utf8',
+    );
+    writeFileSync(
+      join(sb.dataB, 'life-public.json'),
+      JSON.stringify({
+        updatedAtMs: Date.now(),
+        town: { name: '兰州', weather: '晴' },
+        ledger: { cash: 500, ownCash: 300, allowanceCash: 200 },
+        vitals: { food: 85, energy: 80 },
+        activity: {
+          id: 'wash',
+          kind: 'act',
+          label: '洗澡',
+          until: new Date(Date.now() + 20 * 60_000).toISOString(),
+          occupiesPlace: true,
+          scene: '家里浴室',
+        },
+      }),
+      'utf8',
+    );
+
+    const hA = createFakeHost();
+    const hB = createFakeHost();
+    wA = new DuoWorld({
+      cfg: { ...DUO_DEFAULTS(), enabled: true, hubDir: sb.hubDir, petId: 'a-work', petName: '小金鱼', wakeTier: 'digest' },
+      dataDir: sb.dataA,
+      botDir: sb.botA,
+      packageDir: PKG_ROOT,
+      repoRoot: PKG_ROOT,
+      botName: '小金鱼',
+      pollMs: 2000,
+    });
+    wB = new DuoWorld({
+      cfg: { ...DUO_DEFAULTS(), enabled: true, hubDir: sb.hubDir, petId: 'b-home', petName: '克罗艾', wakeTier: 'digest' },
+      dataDir: sb.dataB,
+      botDir: sb.botB,
+      packageDir: PKG_ROOT,
+      repoRoot: PKG_ROOT,
+      botName: '克罗艾',
+      pollMs: 2000,
+    });
+    await wA.start(hA.host);
+    await wB.start(hB.host);
+
+    // 验证投影细化与 duo_status 展示
+    const statusB = await wB.tools().find((t) => t.name === 'duo_status').handler({});
+    assert.ok(statusB.text.includes('外出干活：咖啡馆拉花兼职 @ 中山桥南岸咖啡馆'));
+    assert.ok(statusB.text.includes('可去掺一脚'));
+
+    const statusA = await wA.tools().find((t) => t.name === 'duo_status').handler({});
+    assert.ok(statusA.text.includes('在家 · 洗澡（家里浴室）'));
+
+    // 收工过期兜底：即便 until 已过，formatPeerLiveStatus 立即回到在家待机，不卡死不在家
+    const expiredText = formatPeerLiveStatus(
+      {
+        petId: 'a-work',
+        petName: '小金鱼',
+        updatedAtMs: Date.now(),
+        updatedAtLocal: localIso(),
+        lifeCity: '兰州',
+        lifeWeather: '晴',
+        asleepUntil: '',
+        isSleeping: false,
+        cash: 600,
+        ownCash: 400,
+        allowanceCash: 200,
+        vitals: {},
+        activityLabel: '咖啡馆拉花兼职',
+        activityKind: 'work',
+        activityId: 'barista',
+        activityScene: '中山桥南岸咖啡馆',
+        activityUntil: new Date(Date.now() - 60_000).toISOString(),
+        atHome: false,
+        journeyPhase: '',
+        journeyCity: '',
+        journeyCityId: '',
+        hotelTier: '',
+        journeyOnWay: '',
+        journeySpent: 0,
+        pzDangerActive: false,
+        handoffQuietUntilMs: 0,
+        ttsSpeakingUntilMs: 0,
+        wakeTier: 'digest',
+      },
+      Date.now(),
+    );
+    assert.ok(expiredText.startsWith('在家 · 日常待机'));
+
+    // B 调 duo_household join_work 给外出干活的 A 掺一脚
+    const hhB = wB.tools().find((t) => t.name === 'duo_household');
+    const joinRes = await hhB.handler({ action: 'join_work', mode: 'bring_drink', note: '顺路带杯冰美式' });
+    assert.equal(Boolean(joinRes.failed), false);
+    assert.ok(joinRes.text.includes('顺路送了杯喝的'));
+
+    // A 收到 work_drop_in 通知（digest 模式进 deferred）
+    await wA.tick();
+    assert.ok(hA.deferred.some((d) => String(d.spec.render()).includes('咖啡馆拉花兼职')));
+
+    // 60 分钟冷却拦截：B 再去一次同一份活必须被拦
+    const dupJoin = await hhB.handler({ action: 'join_work', mode: 'help' });
+    assert.equal(dupJoin.failed, true);
+    assert.ok(dupJoin.text.includes('60 分钟内限一次'));
+
+    // A 去掺一脚 B（B 在家洗澡不是外出干活），应被拒绝
+    const hhA = wA.tools().find((t) => t.name === 'duo_household');
+    const badJoin = await hhA.handler({ action: 'join_work', mode: 'drop_by' });
+    assert.equal(badJoin.failed, true);
+    assert.ok(badJoin.text.includes('没有在外出干活'));
+  } finally {
     await wA?.stop().catch(() => {});
     await wB?.stop().catch(() => {});
     sb.cleanup();

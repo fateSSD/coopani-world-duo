@@ -51,11 +51,47 @@ const PKG_FILE = fileURLToPath(new URL('../package.json', import.meta.url));
 
 const PKG_VERSION: string = (() => {
   try {
-    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.2.0';
+    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.2.1';
   } catch {
-    return '0.2.0';
+    return '0.2.1';
   }
 })();
+
+const HOME_SCENE_RE = /家里|卧室|客厅|厨房|浴室|书房|阳台|自家|小书桌|餐桌|沙发/;
+
+export function formatPeerLiveStatus(pet: PetProjection, nowMs: number = Date.now()): string {
+  const untilMs = pet.activityUntil ? Date.parse(pet.activityUntil) : NaN;
+  const expired = Number.isFinite(untilMs) && untilMs <= nowMs;
+  const untilHM = Number.isFinite(untilMs) && !expired
+    ? (() => {
+        const d = new Date(untilMs);
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      })()
+    : '';
+  if (!expired && pet.activityKind === 'work') {
+    const label = pet.activityLabel || '外出干活';
+    const scene = pet.activityScene ? ` @ ${pet.activityScene}` : '';
+    const eta = untilHM ? `（预计 ${untilHM} 收工）` : '';
+    return `外出干活：${label}${scene}${eta} · 可去掺一脚`;
+  }
+  if (pet.journeyPhase === 'staying') {
+    return `外地旅居（${pet.journeyCity || '外地'}）`;
+  }
+  if (pet.journeyPhase === 'traveling') {
+    return `在途（${pet.journeyOnWay || pet.journeyCity || '路上'}）`;
+  }
+  if (!expired && pet.atHome === false) {
+    const label = pet.activityLabel || '出门逛逛';
+    const scene = pet.activityScene ? ` @ ${pet.activityScene}` : '';
+    return `外出中：${label}${scene}`;
+  }
+  if (pet.isSleeping || (!expired && pet.activityKind === 'sleep')) {
+    return '在家 · 睡眠中';
+  }
+  const label = expired ? '日常待机' : (pet.activityLabel || '日常待机');
+  const scene = !expired && pet.activityScene ? `（${pet.activityScene}）` : '';
+  return `在家 · ${label}${scene}`;
+}
 
 export interface DuoWorldOptions {
   cfg: DuoConfigSection;
@@ -255,6 +291,28 @@ export class DuoWorld implements World {
     const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
     const safeOptNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
+    const inTrip = jPhase === 'traveling' || jPhase === 'staying';
+    let activityKind: 'work' | 'act' | 'sleep' | 'idle' = 'idle';
+    let activityId = '';
+    let activityScene = '';
+    let activityUntil = '';
+    let atHome = !inTrip;
+
+    if (actActive && activityObj) {
+      activityKind = activityObj.kind === 'work' ? 'work' : 'act';
+      activityId = safeStr(activityObj.id, 64);
+      activityScene = safeStr(activityObj.scene, 80);
+      activityUntil = safeStr(activityObj.until, 48);
+      const isHomeScene = !activityScene || HOME_SCENE_RE.test(activityScene);
+      atHome = !inTrip && activityKind !== 'work' && !(activityObj.occupiesPlace === true && !isHomeScene);
+    } else if (isSleeping) {
+      activityKind = 'sleep';
+      activityId = 'sleep';
+      activityScene = inTrip ? (journeyCityName ? `${journeyCityName}住处` : '酒店') : '家里卧室';
+      activityUntil = safeStr(asleepUntil, 48);
+      atHome = !inTrip;
+    }
+
     return {
       petId: petId.slice(0, 64),
       petName: petName.trim().slice(0, 32) || 'Coopanion',
@@ -275,6 +333,11 @@ export class DuoWorld implements World {
         social: safeOptNum(vitalsRaw.social),
       },
       activityLabel: activityLabel.trim().slice(0, 80) || '日常待机',
+      activityKind,
+      activityId,
+      activityScene,
+      activityUntil,
+      atHome,
       journeyPhase: safeStr(jPhase, 32),
       journeyCity: journeyCityName.trim().slice(0, 48),
       journeyCityId: safeStr(jCity.id, 64),
@@ -781,7 +844,7 @@ export class DuoWorld implements World {
     const other = this.pickOtherPet(snap.pets, myId);
     const lines = [
       `[双宠状态续接] 当前共有 ${snap.pets.length} 只桌宠在线；同居城市：${snap.household.homeCity}，共同旅行基金：${snap.household.sharedSavings} 元。`,
-      other ? `室友「${other.petName}」近况：${other.activityLabel || '正常待机'}${other.journeyCity ? ` · 旅居 ${other.journeyCity}` : ''}。` : '',
+      other ? `室友「${other.petName}」近况：${formatPeerLiveStatus(other, Date.now())}。` : '',
       snap.trip ? `当前结伴行程：「${snap.trip.city}」阶段 ${snap.trip.phase}。` : '',
       '提示：如需给室友或用户发声，请记得使用发声/传话工具。',
     ].filter(Boolean);
@@ -1162,7 +1225,7 @@ export class DuoWorld implements World {
               `双宠 Hub 在线（${snap.hubUrl} · ${snap.tsLocal}）：`,
               `- 本宠：${me?.petName || this.resolvePetName()}（${myId} · wakeTier=${me?.wakeTier || 'digest'}）`,
               other
-                ? `- 室友：${other.petName}（${other.petId} · 状态=${other.activityLabel} · 鱼生城=${other.lifeCity || '未知'} · 旅行=${other.journeyCity || '在家'}(${other.journeyPhase || '-'}) · 唤醒=${other.wakeTier}${other.isSleeping ? ' · 睡眠中' : ''}）`
+                ? `- 室友：${other.petName}（${other.petId} · ${formatPeerLiveStatus(other, Date.now())} · 鱼生城=${other.lifeCity || '未知'} · 旅行=${other.journeyCity || '在家'}(${other.journeyPhase || '-'}) · 唤醒=${other.wakeTier}）`
                 : (isCloud
                     ? '- 室友：暂无另一只桌宠加入当前云端房间（把面板中的 8 位邀请码发给室友加入即可配对）。'
                     : '- 室友：尚未检测到另一只桌宠上线（请确认对方也启用了双宠同居并指向同一 hubDir）。'),
@@ -1380,7 +1443,7 @@ export class DuoWorld implements World {
             label: isZh ? '室友投影' : 'Roommate',
             state: 'online',
             hint: isZh
-              ? `室友「${other!.petName}」投影同步正常（${other!.activityLabel}${other!.journeyCity ? ` · ${other!.journeyCity}` : ''}）。`
+              ? `室友「${other!.petName}」投影同步正常（${formatPeerLiveStatus(other!, Date.now())}）。`
               : `Roommate "${other!.petName}" synced.`,
           };
 

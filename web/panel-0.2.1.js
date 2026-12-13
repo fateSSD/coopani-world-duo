@@ -47,11 +47,47 @@ function pickOtherPet(pets, myId) {
   return pets.find((p) => p.petId !== myId && now - p.updatedAtMs <= 60_000) || pets.find((p) => p.petId !== myId) || null;
 }
 
+function formatPeerLiveStatus(pet, isZh) {
+  if (!pet) return '-';
+  const nowMs = Date.now();
+  const untilMs = pet.activityUntil ? Date.parse(pet.activityUntil) : NaN;
+  const expired = Number.isFinite(untilMs) && untilMs <= nowMs;
+  const untilHM = Number.isFinite(untilMs) && !expired
+    ? (() => {
+        const d = new Date(untilMs);
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      })()
+    : '';
+  if (!expired && pet.activityKind === 'work') {
+    const label = pet.activityLabel || (isZh ? '外出干活' : 'Working');
+    const scene = pet.activityScene ? ` @ ${pet.activityScene}` : '';
+    const eta = untilHM ? (isZh ? `（预计 ${untilHM} 收工）` : ` (until ${untilHM})`) : '';
+    return isZh ? `外出干活：${label}${scene}${eta} · 可去掺一脚` : `Working: ${label}${scene}${eta}`;
+  }
+  if (pet.journeyPhase === 'staying') {
+    return isZh ? `外地旅居（${pet.journeyCity || '外地'}）` : `Traveling in ${pet.journeyCity || 'trip'}`;
+  }
+  if (pet.journeyPhase === 'traveling') {
+    return isZh ? `在途（${pet.journeyOnWay || pet.journeyCity || '路上'}）` : `In transit (${pet.journeyOnWay || pet.journeyCity || ''})`;
+  }
+  if (!expired && pet.atHome === false) {
+    const label = pet.activityLabel || (isZh ? '出门逛逛' : 'Out');
+    const scene = pet.activityScene ? ` @ ${pet.activityScene}` : '';
+    return isZh ? `外出中：${label}${scene}` : `Out: ${label}${scene}`;
+  }
+  if (pet.isSleeping || (!expired && pet.activityKind === 'sleep')) {
+    return isZh ? '在家 · 睡眠中' : 'At home · Sleeping';
+  }
+  const label = expired ? (isZh ? '日常待机' : 'Idle') : (pet.activityLabel || (isZh ? '日常待机' : 'Idle'));
+  const scene = !expired && pet.activityScene ? `（${pet.activityScene}）` : '';
+  return isZh ? `在家 · ${label}${scene}` : `At home · ${label}${scene}`;
+}
+
 function buildDiagnostics(state) {
   const snap = state?.snapshot;
   const gov = snap?.governance;
   return [
-    `coopani-world-duo v${state?.version || '0.2.0'}`,
+    `coopani-world-duo v${state?.version || '0.2.1'}`,
     `mode=${state?.mode || 'local'}`,
     state?.mode === 'cloud' ? `cloudRoom=${state?.cloudRoom?.inviteCode ? `paired:${Number.isFinite(Number(state.cloudRoom.memberCount)) ? Number(state.cloudRoom.memberCount) : 1}/2` : 'none'}` : null,
     `petsOnline=${snap?.pets?.length ?? 0}`,
@@ -62,7 +98,7 @@ function buildDiagnostics(state) {
 }
 
 function buildSuggestionTemplate(state, isZh) {
-  const ver = state?.version || '0.2.0';
+  const ver = state?.version || '0.2.1';
   if (isZh) {
     return [
       `【建议/反馈】双宠同居（coopani-world-duo）v${ver}`,
@@ -349,10 +385,10 @@ export default {
                 </h3>
                 <p class="duo-section-desc">${isZh ? '用途：只读汇总本宠当前的模拟鱼生城、实时活动、环游进度与现金投影供室友感知。' : 'Read-only status projection shared with your roommate.'}</p>
                 ${me ? (isZh ? `
-                  <p class="duo-muted">昵称：${esc(me.petName)} · 鱼生城：${esc(me.lifeCity || '未启用')} · 状态：${esc(me.activityLabel)}</p>
+                  <p class="duo-muted">昵称：${esc(me.petName)} · 鱼生城：${esc(me.lifeCity || '未启用')} · 状态：${esc(formatPeerLiveStatus(me, true))}</p>
                   <p class="duo-muted">环游：${esc(me.journeyCity || '在家')}（${esc(me.journeyPhase || '-')}）· 现金：${safeNum(me.cash)} 元</p>
                 ` : `
-                  <p class="duo-muted">Name: ${esc(me.petName)} · Life: ${esc(me.lifeCity || 'off')} · Activity: ${esc(me.activityLabel)}</p>
+                  <p class="duo-muted">Name: ${esc(me.petName)} · Life: ${esc(me.lifeCity || 'off')} · Status: ${esc(formatPeerLiveStatus(me, false))}</p>
                   <p class="duo-muted">Journey: ${esc(me.journeyCity || 'home')} (${esc(me.journeyPhase || '-')}) · Cash: ${safeNum(me.cash)} CNY</p>
                 `) : `<p class="duo-muted">${isZh ? '等待同步本宠投影…' : 'Waiting for local projection...'}</p>`}
               </section>
@@ -363,7 +399,7 @@ export default {
                 </h3>
                 <p class="duo-section-desc">${isZh ? '用途：只读显示同 Hub 另一只桌宠的近况与睡眠免打扰状态（睡眠期间会自动静默）。' : 'Read-only status & quiet-window projection of the other companion.'}</p>
                 ${other ? (isZh ? `
-                  <p class="duo-muted">昵称：${esc(other.petName)} · 鱼生城：${esc(other.lifeCity || '未启用')} · 状态：${esc(other.activityLabel)}</p>
+                  <p class="duo-muted">昵称：${esc(other.petName)} · 鱼生城：${esc(other.lifeCity || '未启用')} · 状态：${esc(formatPeerLiveStatus(other, true))}</p>
                   <p class="duo-muted">环游：${esc(other.journeyCity || '在家')}（${esc(other.journeyPhase || '-')}）· ${peerOnline ? (other.isSleeping ? '睡眠免打扰中' : '在线可互动') : '最近不在线'}</p>
                 ` : `
                   <p class="duo-muted">Name: ${esc(other.petName)} · Life: ${esc(other.lifeCity || 'off')} · Activity: ${esc(other.activityLabel)}</p>
@@ -407,6 +443,10 @@ export default {
                   : `Pantry: ${esc((h?.sharedPantry || []).map((p) => `${p.name}x${p.qty}`).join(', ') || 'empty')} · Last meal: ${esc(h?.lastMealTitle || 'none')}`}</p>
                 <ul class="duo-list">
                   ${(h?.fridgeNotes || []).slice(0, 4).map((n) => `<li><strong>${esc(n.authorPetName)}</strong>：${esc(n.text)} <span class="duo-muted">(${esc(n.createdAtLocal.slice(11, 16))})</span></li>`).join('') || `<li class="duo-muted">${isZh ? '冰箱上还没有便签。' : 'No fridge notes yet.'}</li>`}
+                </ul>
+                <p class="duo-muted" style="margin-top:8px;"><strong>${isZh ? '最近探班 / 掺一脚：' : 'Recent Work Drop-ins:'}</strong></p>
+                <ul class="duo-list">
+                  ${(h?.workVisits || []).slice(0, 4).map((v) => `<li><strong>${esc(v.visitorPetName)}</strong> → ${esc(v.hostPetName)}（${esc(v.workLabel)} @ ${esc(v.workScene)}）${v.note ? `：${esc(v.note)}` : ''} <span class="duo-muted">(${esc(String(v.createdAtLocal || '').slice(11, 16))})</span></li>`).join('') || `<li class="duo-muted">${isZh ? '暂无探班记录（室友外出干活时可用 join_work 去掺一脚）。' : 'No work drop-ins yet.'}</li>`}
                 </ul>
               </section>
 

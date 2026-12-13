@@ -794,6 +794,68 @@ export class DuoHubStore {
         note = `${cleanPetName}在冰箱贴留了一句话：「${text.slice(0, 60)}」`;
         break;
       }
+      case 'join_work': {
+        const pets = this.listPets();
+        const me = pets.find((x) => x.petId === cleanPetId);
+        const other = pets.find((x) => x.petId !== cleanPetId);
+        if (!other) throw new Error('当前还没有配对室友，没法去掺一脚。');
+        const untilMs = other.activityUntil ? Date.parse(other.activityUntil) : NaN;
+        const expired = Number.isFinite(untilMs) && untilMs <= ms;
+        if (other.activityKind !== 'work' || expired) {
+          throw new Error(
+            `室友「${other.petName}」此刻没有在外出干活（当前：${expired ? '已收工在家' : (other.activityLabel || '待机')}），去不了打工现场。`,
+          );
+        }
+        const meInTrip = me && (me.journeyPhase === 'traveling' || me.journeyPhase === 'staying');
+        if (meInTrip && me.journeyCity && me.journeyCity !== other.lifeCity) {
+          throw new Error(`你这会儿还在外地（${me.journeyCity}），赶不过去给「${other.petName}」掺一脚。`);
+        }
+        const workLabel = (other.activityLabel || '外出干活').trim();
+        const workScene = (other.activityScene || other.lifeCity || '工位').trim();
+        const visits = Array.isArray(h.workVisits) ? h.workVisits : [];
+        const hitRecent = visits.find((v) => (
+          v.visitorPetId === cleanPetId
+          && v.hostPetId === other.petId
+          && v.workLabel === workLabel
+          && ms - v.createdAtMs < 60 * 60_000
+        ));
+        if (hitRecent) {
+          throw new Error(`你刚刚才去给「${other.petName}」的「${workLabel}」掺过一脚，过一会儿再去吧（60 分钟内限一次）。`);
+        }
+        const rawMode = String(payload.mode || 'drop_by').trim();
+        const mode: 'drop_by' | 'help' | 'bring_drink' =
+          rawMode === 'help' ? 'help' : (rawMode === 'bring_drink' ? 'bring_drink' : 'drop_by');
+        const modeVerb = mode === 'help' ? '顺手搭了把手' : (mode === 'bring_drink' ? '顺路送了杯喝的' : '过去探了个班');
+        const rawNote = String(payload.note || '').trim().slice(0, 120);
+        h.workVisits = [
+          {
+            id: `wv-${ms}-${Math.random().toString(36).slice(2, 6)}`,
+            visitorPetId: cleanPetId,
+            visitorPetName: cleanPetName,
+            hostPetId: other.petId,
+            hostPetName: other.petName,
+            workLabel,
+            workScene,
+            mode,
+            note: rawNote,
+            createdAtMs: ms,
+            createdAtLocal: tsLocal,
+          },
+          ...visits,
+        ].slice(0, 12);
+        const noteSuffix = rawNote ? `（「${rawNote}」）` : '';
+        note = `${cleanPetName}去「${workScene}」给正在「${workLabel}」的${other.petName}${modeVerb}${noteSuffix}。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          targetPetId: other.petId,
+          text: `我路过${workScene}来给你「${workLabel}」${modeVerb}${noteSuffix}，别累着啦。`,
+          topic: 'work_drop_in',
+          kind: 'household',
+          milestoneTriggered: true,
+        };
+        break;
+      }
       default:
         throw new Error(`未知家庭操作: ${action}`);
     }

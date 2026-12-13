@@ -106,7 +106,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_household',
       description:
-        'Update shared household state in the Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, leave a fridge note, or update home city.',
+        'Update shared household state in the Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, leave a fridge note, drop by/help a roommate who is out working (join_work), or update home city.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -121,6 +121,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
               'toggle_chore',
               'leave_fridge_note',
               'set_home_city',
+              'join_work',
             ],
             description: 'Household action to execute.',
           },
@@ -133,6 +134,12 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           choreId: { type: 'string', description: 'Existing chore ID (for toggle_chore).' },
           text: { type: 'string', description: 'Fridge note text (for leave_fridge_note).' },
           city: { type: 'string', description: 'Shared home city name (for set_home_city).' },
+          mode: {
+            type: 'string',
+            enum: ['drop_by', 'help', 'bring_drink'],
+            description: 'Drop-in style when joining a working roommate (for join_work): drop_by / help / bring_drink.',
+          },
+          note: { type: 'string', description: 'Short message or gesture when dropping by roommate work (for join_work).' },
         },
       },
       tags: ['write', 'act'],

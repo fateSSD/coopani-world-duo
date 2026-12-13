@@ -43,6 +43,11 @@ export interface PetProjection {
     social?: number;
   };
   activityLabel: string;
+  activityKind?: 'work' | 'act' | 'sleep' | 'idle';
+  activityId?: string;
+  activityScene?: string;
+  activityUntil?: string;
+  atHome?: boolean;
   /** 环游世界只读投影 */
   journeyPhase: string;
   journeyCity: string;
@@ -84,6 +89,20 @@ export interface FridgeNote {
   createdAtLocal: string;
 }
 
+export interface WorkVisitRecord {
+  id: string;
+  visitorPetId: string;
+  visitorPetName: string;
+  hostPetId: string;
+  hostPetName: string;
+  workLabel: string;
+  workScene: string;
+  mode: 'drop_by' | 'help' | 'bring_drink';
+  note: string;
+  createdAtMs: number;
+  createdAtLocal: string;
+}
+
 export interface HouseholdState {
   homeCity: string;
   sharedSavings: number;
@@ -93,6 +112,7 @@ export interface HouseholdState {
   sharedPantry: PantryItem[];
   choreBoard: ChoreItem[];
   fridgeNotes: FridgeNote[];
+  workVisits?: WorkVisitRecord[];
   updatedAtMs: number;
   updatedAtLocal: string;
 }
