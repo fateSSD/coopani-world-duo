@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2 - 2026-12-15
+
+- Added human cohabitation group chat / broadcast via `human-say` with `@全员`/`@A`/`@B` targeting, voice-call circuit-breaker reset, and 180ms SSE stagger.
+- Added `human-feed` conversation stream and pet-side human event projection.
+- Upgraded WebUI console to `web/panel-0.2.2.js` for a dual-pet same-chat control panel.
+
 ## 0.2.1 - 2026-12-13
 
 - Fixed roommate activity/work status projection and `atHome` expiration fallback so returning roommates can see what each other is currently doing instead of staying stuck on "not home".
