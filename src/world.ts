@@ -706,6 +706,31 @@ export class DuoWorld implements World {
       : '';
     const roleDesc = msg.role === 'initiator' ? 'initiator（可开启话题细节）' : 'reactor（按自身性格接梗或吐槽）';
     const roleHint = `[轮值角色: ${roleDesc} | 主题: ${msg.topic} | 轮次: ${msg.burstTurn}]`;
+    // 人类主人发言：构造清晰环境事件（群聊 vs 单独），无视 digest 搭车档直接 urgent 唤醒，宠物可直接回复。
+    const isHuman = msg.originKind === 'human' || msg.originPetId === 'human';
+    const groupSay = isHuman && (!msg.targetPetId || msg.targetPetId === 'all');
+    const eventType = isHuman ? 'duo.human_say' : 'duo.message';
+    const eventSenderKey = isHuman ? 'duo:human' : `duo:${msg.originPetId}`;
+    const eventText = isHuman
+      ? `${groupSay ? '主人在双宠同居群对你们俩说' : '主人单独对你说'}：${msg.text}`
+      : `${msg.wrappedText}\n${roleHint}${finalHint}`;
+    const eventMeta = isHuman
+      ? {
+          instanceId: this.instanceId,
+          eventId: msg.eventId,
+          originKind: 'human' as const,
+          originPetId: msg.originPetId,
+          senderName: msg.originPetName,
+          targetPetId: msg.targetPetId,
+        }
+      : {
+          instanceId: this.instanceId,
+          eventId: msg.eventId,
+          originPetId: msg.originPetId,
+          burstTurn: msg.burstTurn,
+          finalTurn: msg.finalTurn,
+          role: msg.role,
+        };
 
     if (msg.deliveredMode === 'full') {
       this.deliveredIds.add(msg.eventId);
@@ -718,19 +743,12 @@ export class DuoWorld implements World {
       try {
         env = await this.host.pushEvent(
           {
-            type: 'duo.message',
+            type: eventType,
             source: this.id,
-            senderKey: `duo:${msg.originPetId}`,
+            senderKey: eventSenderKey,
             ts: msg.tsLocal,
-            text: `${msg.wrappedText}\n${roleHint}${finalHint}`,
-            meta: {
-              instanceId: this.instanceId,
-              eventId: msg.eventId,
-              originPetId: msg.originPetId,
-              burstTurn: msg.burstTurn,
-              finalTurn: msg.finalTurn,
-              role: msg.role,
-            },
+            text: eventText,
+            meta: eventMeta,
           },
           { trigger: 'debounce' },
         );
@@ -1786,6 +1804,27 @@ export class DuoWorld implements World {
           this.cfg.cloudRoomCode = rot.inviteCode;
           this.opts.persist?.({ cloudRoomCode: rot.inviteCode });
           return { ok: true, inviteCode: rot.inviteCode };
+        }
+
+        if (method === 'humanSay') {
+          const text = typeof argList[0] === 'string' ? argList[0].trim() : '';
+          if (!text) throw new Error('请先输入要发送的内容。');
+          if (text.length > 1000) throw new Error('单次发言不能超过 1000 字。');
+          const targetPetId = typeof argList[1] === 'string' && argList[1].trim() ? argList[1].trim() : 'all';
+          const senderName = typeof argList[2] === 'string' && argList[2].trim() ? argList[2].trim() : undefined;
+          const client = await this.ensureClientForTool();
+          if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          const res = await client.humanSay({ text, targetPetId, ...(senderName ? { senderName } : {}) });
+          // 让面板下一次刷新即可看到主人消息与双宠回复
+          await this.tick().catch(() => {});
+          return { ok: true, ...res };
+        }
+
+        if (method === 'humanFeed') {
+          const limit = typeof argList[0] === 'number' && Number.isFinite(argList[0]) ? Math.floor(argList[0]) : 100;
+          const client = await this.ensureClientForTool();
+          if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          return await client.humanFeed(limit);
         }
 
         if (method === 'setWakeTier') {

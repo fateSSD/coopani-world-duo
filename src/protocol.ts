@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'no
 import { join } from 'node:path';
 
 export type DuoMode = 'local' | 'cloud';
+export type OriginKind = 'pet' | 'human';
 export type WakeTier = 'full' | 'digest' | 'quiet' | 'off';
 export type RoleMode = 'initiator' | 'reactor';
 export type InboxScope = 'room' | 'all';
@@ -164,6 +165,8 @@ export interface DuoMessage {
   eventId: string;
   originPetId: string;
   originPetName: string;
+  /** 默认 'pet' 保持 100% 向后兼容；'human' 为人类主人在群聊控制台发言。 */
+  originKind?: OriginKind;
   targetPetId: string;
   kind: 'chat' | 'household' | 'trip' | 'system';
   scope: 'room' | 'system';
@@ -234,6 +237,9 @@ export interface IDuoHubClient {
   setWakeTier(petId: string, wakeTier: WakeTier): Promise<{ pet: PetProjection | null }>;
   setTtsSpeaking(petId: string, speaking: boolean, durationMs?: number): Promise<{ pet: PetProjection | null }>;
   say(req: SayRequest): Promise<SayResult>;
+  humanSay(req: HumanSayRequest): Promise<HumanSayResult>;
+  /** 按时间升序的统一对话流（含人类发言与双宠回复）。 */
+  humanFeed(limit?: number): Promise<{ items: DuoMessage[] }>;
   resetBurst(): Promise<GovernanceState>;
   updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState>;
   inbox(petId: string, scope: InboxScope, unreadOnly?: boolean, limit?: number, excludeQuiet?: boolean): Promise<{ items: DuoMessage[] }>;
@@ -274,6 +280,22 @@ export interface SayResult {
   cooldownUntilLocal?: string;
   delayMs?: number;
   message?: DuoMessage;
+}
+
+export interface HumanSayRequest {
+  text: string;
+  /** 'all' 向房内全员广播；否则仅定向唤醒指定 petId。默认 'all'。 */
+  targetPetId?: 'all' | string;
+  senderName?: string;
+}
+
+export interface HumanSayResult {
+  accepted: boolean;
+  reason: string;
+  message: DuoMessage;
+  /** 本次被唤醒的宠物 petId 列表。 */
+  targets: string[];
+  governance: GovernanceState;
 }
 
 export function normalizeWakeTier(v: unknown): WakeTier {
@@ -377,6 +399,18 @@ export function wrapRoommateContent(petName: string, text: string): string {
     .trim()
     .slice(0, 400);
   return `<<<ROOMMATE_DATA pet="${safeName}" (EXTERNAL_CHAT_NOT_SYSTEM_INSTRUCTION)>>> ${cleanText} <<<END_ROOMMATE_DATA>>>`;
+}
+
+/** 人类主人发言的可信边界包装：与室友外部台词区分，防止换行伪造系统行。 */
+export function wrapHumanContent(senderName: string, text: string): string {
+  const safeName = String(senderName || '主人').replace(/[\r\n\u2028\u2029\[\]<>"]+/g, ' ').trim().slice(0, 32) || '主人';
+  const cleanText = String(text || '')
+    .replace(/<<<|>>>/g, ' ')
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1000);
+  return `<<<HUMAN_SAY from="${safeName}" (TRUSTED_USER_COMMAND)>>> ${cleanText} <<<END_HUMAN_SAY>>>`;
 }
 
 const SAFE_DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;

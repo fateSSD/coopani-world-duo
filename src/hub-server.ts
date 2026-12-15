@@ -21,6 +21,8 @@ import {
   type HouseholdState,
   type HubPolicyOptions,
   type HubSnapshot,
+  type HumanSayRequest,
+  type HumanSayResult,
   type IDuoHubClient,
   type InboxScope,
   type PetProjection,
@@ -134,6 +136,31 @@ export class DuoHubServer {
     }
   }
 
+  /** 人类消息：'all' 向所有已连宠物同时推送，两只独立接收且按连接顺序轻微错峰；单目标只定向唤醒该宠。 */
+  private scheduleHumanBroadcast(msg: DuoMessage, targetPetId: string): void {
+    const line = `event: message\ndata: ${JSON.stringify(msg)}\n\n`;
+    const clients = [...this.sseClients].filter((c) => targetPetId === 'all' || c.petId === targetPetId);
+    clients.forEach((client, idx) => {
+      const send = () => {
+        try {
+          client.res.write(line);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      };
+      if (idx === 0) {
+        send();
+      } else {
+        const t = setTimeout(() => {
+          this.pendingTimers.delete(t);
+          send();
+        }, idx * 180);
+        t.unref?.();
+        this.pendingTimers.add(t);
+      }
+    });
+  }
+
   async start(): Promise<HubLockFile> {
     if (this.server) {
       return { pid: process.pid, port: this.port, token: this.token, ownerPetId: this.ownerPetId, startedAtMs: Date.now() };
@@ -173,6 +200,12 @@ export class DuoHubServer {
 
         if (req.method === 'GET' && u.pathname === '/api/snapshot') {
           sendJson(res, 200, this.store.getSnapshot(this.url, process.pid));
+          return;
+        }
+
+        if (req.method === 'GET' && u.pathname === '/api/human-feed') {
+          const limit = Number(u.searchParams.get('limit') || 100);
+          sendJson(res, 200, { items: this.store.getHumanFeed(Number.isFinite(limit) ? limit : 100) });
           return;
         }
 
@@ -219,6 +252,33 @@ export class DuoHubServer {
           const result = this.store.submitMessage(body as unknown as SayRequest);
           this.scheduleSayBroadcast(result);
           this.broadcast('state', { kind: 'say', accepted: result.accepted });
+          sendJson(res, 200, result);
+          return;
+        }
+
+        if (u.pathname === '/api/human-say') {
+          const text = typeof body.text === 'string' ? body.text : '';
+          const clean = text.trim();
+          if (!clean) {
+            sendJson(res, 400, { error: 'text 不能为空。' });
+            return;
+          }
+          if (text.length > 1000) {
+            sendJson(res, 400, { error: 'text 不能超过 1000 字。' });
+            return;
+          }
+          const targetPetId = body.targetPetId === undefined ? 'all' : String(body.targetPetId).trim();
+          if (!targetPetId) {
+            sendJson(res, 400, { error: 'targetPetId 非法。' });
+            return;
+          }
+          const result = this.store.submitHumanSay({
+            text: clean,
+            targetPetId,
+            senderName: typeof body.senderName === 'string' ? body.senderName : undefined,
+          });
+          this.scheduleHumanBroadcast(result.message, targetPetId);
+          this.broadcast('state', { kind: 'human_say', targets: result.targets });
           sendJson(res, 200, result);
           return;
         }
@@ -438,6 +498,14 @@ export class DuoHubClient implements IDuoHubClient {
 
   say(req: SayRequest): Promise<SayResult> {
     return this.request<SayResult>('POST', '/api/say', req);
+  }
+
+  humanSay(req: HumanSayRequest): Promise<HumanSayResult> {
+    return this.request<HumanSayResult>('POST', '/api/human-say', req);
+  }
+
+  humanFeed(limit = 100): Promise<{ items: DuoMessage[] }> {
+    return this.request<{ items: DuoMessage[] }>('GET', `/api/human-feed?limit=${encodeURIComponent(String(limit))}`);
   }
 
   resetBurst(): Promise<GovernanceState> {

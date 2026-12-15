@@ -10,6 +10,8 @@ import type {
   HouseholdState,
   HubPolicyOptions,
   HubSnapshot,
+  HumanSayRequest,
+  HumanSayResult,
   IDuoHubClient,
   InboxScope,
   PetProjection,
@@ -404,6 +406,19 @@ export class CloudDuoHubClient implements IDuoHubClient {
       token: this.token,
       body: req,
     });
+  }
+
+  humanSay(req: HumanSayRequest): Promise<HumanSayResult> {
+    return cloudFetch<HumanSayResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/human-say`, {
+      token: this.token,
+      body: req,
+    });
+  }
+
+  /** 云端无独立 feed 接口，复用房间信箱并反转成时间升序。 */
+  async humanFeed(limit = 100): Promise<{ items: DuoMessage[] }> {
+    const res = await this.inbox('', 'room', false, Math.min(50, Math.max(1, limit)));
+    return { items: [...res.items].reverse() };
   }
 
   resetBurst(): Promise<GovernanceState> {

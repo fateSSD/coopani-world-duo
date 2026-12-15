@@ -7,6 +7,7 @@ import {
   localDateKey,
   localIso,
   normalizeWakeTier,
+  wrapHumanContent,
   wrapRoommateContent,
   writeMergedTripDiaries,
   type DuoMessage,
@@ -14,6 +15,8 @@ import {
   type HouseholdState,
   type HubPolicyOptions,
   type HubSnapshot,
+  type HumanSayRequest,
+  type HumanSayResult,
   type InboxScope,
   type PetProjection,
   type RoleMode,
@@ -71,6 +74,7 @@ export class DuoHubStore {
           event_id TEXT NOT NULL UNIQUE,
           origin_pet_id TEXT NOT NULL,
           origin_pet_name TEXT NOT NULL,
+          origin_kind TEXT NOT NULL DEFAULT 'pet',
           target_pet_id TEXT NOT NULL,
           kind TEXT NOT NULL,
           scope TEXT NOT NULL,
@@ -91,10 +95,13 @@ export class DuoHubStore {
         CREATE INDEX IF NOT EXISTS idx_messages_target_id ON messages(target_pet_id, id DESC);
       `);
 
-      // 兼容既有数据库表幂等迁移 visible_after_ms
+      // 兼容既有数据库表幂等迁移 visible_after_ms / origin_kind
       const cols = this.db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
       if (!cols.some((c) => c.name === 'visible_after_ms')) {
         this.db.exec('ALTER TABLE messages ADD COLUMN visible_after_ms INTEGER NOT NULL DEFAULT 0;');
+      }
+      if (!cols.some((c) => c.name === 'origin_kind')) {
+        this.db.exec("ALTER TABLE messages ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'pet';");
       }
       // 清理历史上可能残留的 NULL pet_id 脏行
       this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
@@ -576,12 +583,117 @@ export class DuoHubStore {
     });
   }
 
+  /**
+   * 人类主人群聊/广播：落库 originKind='human' 消息并立即重置 burst/冷静期/发言权，
+   * deliveredMode 固定 full（urgent，无视 digest 搭车档）。'all' 落 target_pet_id='' 让两只都收到，
+   * 指定单宠只落其 petId，另一只仅能从对话流只读看到、不被强制唤醒。
+   */
+  submitHumanSay(req: HumanSayRequest, nowMs: number = Date.now()): HumanSayResult {
+    return this.withImmediateTx(() => {
+      const cleanText = String(req?.text ?? '').trim().slice(0, 1000);
+      if (!cleanText) throw new Error('主人发言文本不能为空。');
+      const rawTarget = String(req?.targetPetId || 'all').trim() || 'all';
+      const pets = this.listPets();
+      const targets = rawTarget === 'all' ? pets.map((p) => p.petId) : [rawTarget];
+      if (rawTarget !== 'all' && !pets.some((p) => p.petId === rawTarget)) {
+        throw new Error('targetPetId 不是房内有效宠物。');
+      }
+
+      const ms = Math.floor(nowMs);
+      const gov = this.getGovernance(ms);
+      gov.burstTurns = 0;
+      gov.burstTopic = '';
+      gov.cooldownUntilMs = 0;
+      gov.cooldownTopic = '';
+      gov.floorHolderPetId = '';
+      gov.floorExpiresAtMs = 0;
+      gov.lastMessageTsMs = ms;
+      this.setKv('governance', gov, ms);
+
+      const eventId = `duo-human-${ms}-${randomUUID().slice(0, 8)}`;
+      const tsLocal = localIso(ms);
+      const senderName = String(req?.senderName || '').trim().slice(0, 40) || '主人';
+      const wrappedText = wrapHumanContent(senderName, cleanText);
+      const targetForDb = rawTarget === 'all' ? '' : rawTarget;
+
+      const info = this.db
+        .prepare(`
+          INSERT INTO messages (
+            event_id, origin_pet_id, origin_pet_name, origin_kind, target_pet_id,
+            kind, scope, topic, role, text, wrapped_text,
+            burst_turn, final_turn, delivered_mode, read_by_json, hops, visible_after_ms, ts_ms, ts_local
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          eventId,
+          'human',
+          senderName,
+          'human',
+          targetForDb,
+          'chat',
+          'room',
+          'human_say',
+          'reactor',
+          cleanText,
+          wrappedText,
+          0,
+          0,
+          'full',
+          JSON.stringify(['human']),
+          0,
+          0,
+          ms,
+          tsLocal,
+        );
+
+      const message: DuoMessage = {
+        id: Number(info.lastInsertRowid),
+        eventId,
+        originPetId: 'human',
+        originPetName: senderName,
+        originKind: 'human',
+        targetPetId: targetForDb,
+        kind: 'chat',
+        scope: 'room',
+        topic: 'human_say',
+        role: 'reactor',
+        text: cleanText,
+        wrappedText,
+        burstTurn: 0,
+        finalTurn: false,
+        deliveredMode: 'full',
+        readByPetIds: ['human'],
+        hops: 0,
+        visibleAfterMs: 0,
+        tsMs: ms,
+        tsLocal,
+      };
+      return {
+        accepted: true,
+        reason: `主人已向 ${targets.length} 只宠物发言，连麦熔断已重置。`,
+        message,
+        targets,
+        governance: gov,
+      };
+    });
+  }
+
+  /** 统一对话流：按时间升序返回最近 limit 条（含人类发言与双宠回复）。 */
+  getHumanFeed(limit = 100): DuoMessage[] {
+    const safeLimit = Math.min(500, Math.max(1, Math.floor(Number(limit) || 100)));
+    const rows = this.db
+      .prepare('SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC')
+      .all(safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToMessage(r));
+  }
+
   private rowToMessage(r: Record<string, unknown>): DuoMessage {
     return {
       id: Number(r.id),
       eventId: String(r.event_id),
       originPetId: String(r.origin_pet_id),
       originPetName: String(r.origin_pet_name),
+      originKind: r.origin_kind === 'human' || String(r.origin_pet_id) === 'human' ? 'human' : 'pet',
       targetPetId: String(r.target_pet_id),
       kind: r.kind as DuoMessage['kind'],
       scope: r.scope as DuoMessage['scope'],
