@@ -24,7 +24,10 @@ import {
   type SayResult,
   type TripPhase,
   type TripState,
+  type TripDiscussionNote,
+  type TripRouteStop,
 } from './protocol.ts';
+import { normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ticket.ts';
 
 export type { HubPolicyOptions };
 
@@ -32,6 +35,30 @@ function assertNonEmptyPetId(petId: unknown, field = 'petId'): string {
   const s = typeof petId === 'string' ? petId.trim() : '';
   if (!s) throw new Error(`${field} 不能为空。`);
   return s;
+}
+
+function sanitizeProfileSummary(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const s = v.replace(/\s+/g, ' ').trim().slice(0, 200);
+  return s || undefined;
+}
+
+function sanitizeStringList(v: unknown, maxItems: number, maxLen: number, maxTotal: number): string[] {
+  if (!Array.isArray(v)) return [];
+  const out: string[] = [];
+  for (const raw of v) {
+    if (out.length >= maxItems) break;
+    if (typeof raw !== 'string') continue;
+    const s = raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+    if (!s || out.includes(s)) continue;
+    if (JSON.stringify([...out, s]).length > maxTotal) break;
+    out.push(s);
+  }
+  return out;
+}
+
+function cleanDiscussionText(v: unknown): string {
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
 }
 
 export class DuoHubStore {
@@ -237,14 +264,25 @@ export class DuoHubStore {
     const existingTts = existing && existing.ttsSpeakingUntilMs > nowMs ? existing.ttsSpeakingUntilMs : 0;
     const effectiveTtsUntil = Math.max(incomingTts, existingTts);
 
+    const { profileSummary: _ps, thoughts: _th, wishlist: _wl, plannedRoute: _pr, ...projBase } = proj as PetProjection & Record<string, unknown>;
+    const cleanProfile = sanitizeProfileSummary(proj.profileSummary);
+    const cleanThoughts = sanitizeStringList(proj.thoughts, 3, 80, 200);
+    const cleanWishlist = sanitizeStringList(proj.wishlist, 20, 40, 300);
+    const cleanRoute = sanitizePlannedRouteProjection(proj.plannedRoute);
     const normalized: PetProjection = {
-      ...proj,
+      ...(projBase as PetProjection),
       petId,
       petName: String(proj.petName || petId).trim(),
       wakeTier: normalizeWakeTier(proj.wakeTier),
       ttsSpeakingUntilMs: effectiveTtsUntil,
       updatedAtMs: nowMs,
       updatedAtLocal: proj.updatedAtLocal || localIso(nowMs),
+      ...(cleanProfile ? { profileSummary: cleanProfile } : {}),
+      ...(cleanThoughts.length ? { thoughts: cleanThoughts } : {}),
+      ...(cleanWishlist.length ? { wishlist: cleanWishlist } : {}),
+      ...(cleanRoute !== undefined
+        ? { plannedRoute: cleanRoute }
+        : (proj.plannedRoute === null ? { plannedRoute: null } : {})),
     };
     this.db
       .prepare('INSERT INTO pets (pet_id, json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(pet_id) DO UPDATE SET json=excluded.json, updated_at_ms=excluded.updated_at_ms')
@@ -995,22 +1033,66 @@ export class DuoHubStore {
   ): { trip: TripState | null; note: string; emitEvent?: SayRequest } {
     const cleanPetId = assertNonEmptyPetId(petId);
     const cleanPetName = String(petName || cleanPetId).trim();
-    const ms = Math.floor(nowMs);
+    const ms = Math.floor(Number.isFinite(nowMs) ? nowMs : Date.now());
+    return this.withImmediateTx(() => this.mutateTripInTx(cleanPetId, cleanPetName, action, payload, ms));
+  }
+
+  private mutateTripInTx(
+    cleanPetId: string,
+    cleanPetName: string,
+    action: string,
+    payload: Record<string, unknown>,
+    ms: number,
+  ): { trip: TripState | null; note: string; emitEvent?: SayRequest } {
     const tsLocal = localIso(ms);
     let trip = this.getTrip();
+    if (trip && !Number.isFinite(Number(trip.maxCounterRounds))) {
+      trip = { ...trip, maxCounterRounds: 6 };
+    }
+    if (trip && !Array.isArray(trip.discussionNotes)) trip = { ...trip, discussionNotes: [] };
     let note = '';
     let emitEvent: SayRequest | undefined;
 
+    const appendNote = (target: TripState): void => {
+      const text = cleanDiscussionText(payload.discussionNote);
+      const notes = Array.isArray(target.discussionNotes) ? [...target.discussionNotes] : [];
+      if (text) {
+        notes.push({
+          byPetId: cleanPetId,
+          byPetName: cleanPetName,
+          text,
+          atLocal: tsLocal,
+        });
+      }
+      target.discussionNotes = notes.slice(-50);
+    };
+
     switch (action) {
       case 'propose': {
-        if (trip && trip.phase !== 'SETTLED') {
+        if (trip && trip.phase !== 'SETTLED' && trip.phase !== 'CANCELLED') {
           throw new Error(`当前已有未结束的结伴行程「${trip.city}」（${trip.phase}），请先结算或 clear 后再发起新提案。`);
         }
-        const city = String(payload.city || '').trim();
+        let city = String(payload.city || '').trim();
+        let cityId = String(payload.cityId || city).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-');
+        let days = (() => {
+          const rawDays = Number(payload.days ?? 2);
+          return Number.isFinite(rawDays) ? Math.min(14, Math.max(1, Math.floor(rawDays))) : 2;
+        })();
+        const routeStops = normalizeRouteStops(payload.routeStops);
+        if (!city && routeStops?.length) {
+          city = routeStops[0].city;
+          cityId = routeStops[0].cityId;
+          days = routeStops[0].days;
+        }
         if (!city) throw new Error('提案城市不能为空。');
-        const cityId = String(payload.cityId || city).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-');
-        const rawDays = Number(payload.days ?? 2);
-        const days = Number.isFinite(rawDays) ? Math.min(14, Math.max(1, Math.floor(rawDays))) : 2;
+        let maxCounterRounds = 6;
+        if (payload.maxCounterRounds !== undefined) {
+          const m = Number(payload.maxCounterRounds);
+          if (!Number.isInteger(m) || m < 1 || m > 12) {
+            throw new Error('maxCounterRounds 必须为 1..12 的整数。');
+          }
+          maxCounterRounds = m;
+        }
         const budgetSplit =
           payload.budgetSplit === 'proposer_treat' || payload.budgetSplit === 'shared_fund'
             ? payload.budgetSplit
@@ -1026,7 +1108,7 @@ export class DuoHubStore {
           days,
           budgetSplit,
           counterRounds: 0,
-          maxCounterRounds: 2,
+          maxCounterRounds,
           transportMode,
           departureTsMs: 0,
           departureLocal: '',
@@ -1039,7 +1121,10 @@ export class DuoHubStore {
           mergedDiaryFile: '',
           updatedAtMs: ms,
           updatedAtLocal: tsLocal,
+          ...(routeStops ? { routeStops } : {}),
+          discussionNotes: [],
         };
+        appendNote(trip);
         note = `${cleanPetName}发起结伴出游提案：去「${city}」玩 ${days} 天（${transportMode} · ${budgetSplit}）。`;
         emitEvent = {
           originPetId: cleanPetId,
@@ -1058,25 +1143,35 @@ export class DuoHubStore {
         if (activePeersCounter.length >= 2 && latestOfferBy === cleanPetId) {
           throw new Error('不可连续对自己的方案还价，请等待室友还价或确认。');
         }
-        if (trip.counterRounds >= trip.maxCounterRounds) {
-          throw new Error(`已达到最多 ${trip.maxCounterRounds} 轮还价上限，请直接 accept 锁定或 clear 重来。`);
+        const maxRounds = Number.isInteger(Number(trip.maxCounterRounds)) ? Number(trip.maxCounterRounds) : 6;
+        trip.maxCounterRounds = maxRounds;
+        if (trip.counterRounds >= maxRounds) {
+          throw new Error(`已达到最多 ${maxRounds} 轮还价上限，请直接 accept 锁定或 clear 重来。`);
         }
+        const routeStops = normalizeRouteStops(payload.routeStops);
         trip.counterRounds += 1;
         trip.lastOfferByPetId = cleanPetId;
         if (payload.city) {
           trip.city = String(payload.city).trim();
           trip.cityId = String(payload.cityId || trip.city).trim().toLowerCase().replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, '-');
+        } else if (routeStops?.length) {
+          trip.city = routeStops[0].city;
+          trip.cityId = routeStops[0].cityId;
         }
         if (payload.days !== undefined) {
           const d = Number(payload.days);
           if (!Number.isFinite(d) || d < 1) throw new Error('天数必须为正整数。');
           trip.days = Math.min(14, Math.floor(d));
+        } else if (routeStops?.length) {
+          trip.days = routeStops[0].days;
         }
+        if (routeStops) trip.routeStops = routeStops;
         if (payload.budgetSplit === 'AA' || payload.budgetSplit === 'proposer_treat' || payload.budgetSplit === 'shared_fund') {
           trip.budgetSplit = payload.budgetSplit;
         }
         if (payload.transportMode) trip.transportMode = String(payload.transportMode).trim();
-        note = `${cleanPetName}提出第 ${trip.counterRounds}/${trip.maxCounterRounds} 轮还价调整：去「${trip.city}」${trip.days} 天（${trip.transportMode} · ${trip.budgetSplit}）。`;
+        appendNote(trip);
+        note = `${cleanPetName}提出第 ${trip.counterRounds}/${maxRounds} 轮还价调整：去「${trip.city}」${trip.days} 天（${trip.transportMode} · ${trip.budgetSplit}）。`;
         emitEvent = {
           originPetId: cleanPetId,
           originPetName: cleanPetName,
@@ -1087,7 +1182,25 @@ export class DuoHubStore {
         break;
       }
       case 'accept': {
-        if (!trip || trip.phase !== 'DRAFTING') throw new Error('当前没有处于 DRAFTING 的提案可确认。');
+        if (trip && trip.phase === 'LOCKED') {
+          if (!trip.agreementId) {
+            /* 老锁定档兼容：补确定性 agreementId/agreedAtMs/routeStops，视为老锁定幂等。 */
+            trip.agreementId = `agr-${trip.tripId}`;
+            trip.agreedAtMs = Number.isFinite(Number(trip.agreedAtMs)) ? Number(trip.agreedAtMs) : (trip.updatedAtMs || ms);
+            trip.acceptedByPetIds = Array.isArray(trip.acceptedByPetIds) && trip.acceptedByPetIds.length
+              ? trip.acceptedByPetIds
+              : [trip.proposerPetId];
+            if (!Array.isArray(trip.routeStops) || !trip.routeStops.length) {
+              trip.routeStops = [{ cityId: trip.cityId, city: trip.city, days: trip.days }];
+            }
+            this.setKv('trip', trip, ms);
+          }
+          return { trip, note: `结伴行程已锁定（幂等）：「${trip.city}」${trip.days} 天，约定编号 ${trip.agreementId}。` };
+        }
+        if (!trip) throw new Error('当前没有处于 DRAFTING 的提案可确认。');
+        if (trip.phase !== 'DRAFTING') {
+          throw new Error(`当前行程已进入后续阶段（${trip.phase}），不可再 accept 确认。`);
+        }
         const activePeers = this.listPets(120_000, ms);
         const lastOfferBy = trip.lastOfferByPetId || trip.proposerPetId;
         if (activePeers.length >= 2 && lastOfferBy === cleanPetId) {
@@ -1098,11 +1211,17 @@ export class DuoHubStore {
         const rawDur = payload.durationMin !== undefined ? Number(payload.durationMin) : 120;
         const travelMs = Math.max(30 * 60_000, (Number.isFinite(rawDur) ? rawDur : 120) * 60_000);
         trip.phase = 'LOCKED';
+        trip.agreementId = `agr-${trip.tripId}`;
+        trip.agreedAtMs = ms;
+        trip.acceptedByPetIds = [...new Set([...(trip.acceptedByPetIds ?? []), cleanPetId])];
+        if (!Array.isArray(trip.routeStops) || !trip.routeStops.length) {
+          trip.routeStops = [{ cityId: trip.cityId, city: trip.city, days: trip.days }];
+        }
         trip.departureTsMs = departAt;
         trip.departureLocal = localIso(departAt);
         trip.arrivalTsMs = departAt + travelMs;
         trip.arrivalLocal = localIso(departAt + travelMs);
-        note = `结伴行程已锁定（LOCKED）：「${trip.city}」${trip.days} 天，统一发车 ${trip.departureLocal}。`;
+        note = `结伴行程已锁定（LOCKED）：「${trip.city}」${trip.days} 天，统一发车 ${trip.departureLocal}（约定编号 ${trip.agreementId}）。`;
         emitEvent = {
           originPetId: cleanPetId,
           originPetName: cleanPetName,
@@ -1110,6 +1229,22 @@ export class DuoHubStore {
           topic: `trip:${trip.tripId}`,
           kind: 'trip',
           milestoneTriggered: true,
+        };
+        break;
+      }
+      case 'cancel': {
+        if (!trip || (trip.phase !== 'DRAFTING' && trip.phase !== 'LOCKED')) {
+          throw new Error(`只有 DRAFTING 或 LOCKED 状态的行程可以取消${trip ? `（当前 ${trip.phase}）` : ''}。`);
+        }
+        trip.phase = 'CANCELLED';
+        trip.cancelledAtMs = ms;
+        note = `${cleanPetName}取消了结伴行程「${trip.city}」（CANCELLED）。`;
+        emitEvent = {
+          originPetId: cleanPetId,
+          originPetName: cleanPetName,
+          text: `这趟去「${trip.city}」的约定先取消啦。`,
+          topic: `trip:${trip.tripId}`,
+          kind: 'trip',
         };
         break;
       }
@@ -1155,7 +1290,7 @@ export class DuoHubStore {
         break;
       }
       case 'add_expense': {
-        if (!trip || trip.phase === 'DRAFTING' || trip.phase === 'SETTLED') {
+        if (!trip || trip.phase === 'DRAFTING' || trip.phase === 'SETTLED' || trip.phase === 'CANCELLED') {
           throw new Error('仅锁定或进行中（LOCKED / IN_TRANSIT / EXPLORING）的行程可记账。');
         }
         const amount = Number(payload.amount);
@@ -1191,6 +1326,9 @@ export class DuoHubStore {
         if (trip.phase === 'DRAFTING') {
           throw new Error('尚在提案商议阶段（DRAFTING），请先由室友 accept 锁定后再结算或直接 clear。');
         }
+        if (trip.phase === 'CANCELLED') {
+          throw new Error('行程已取消（CANCELLED），不可结算，可直接 clear 归档。');
+        }
         if (trip.phase === 'SETTLED') {
           return { trip, note: `行程「${trip.city}」已完成过结算（幂等）：${trip.settlementSummary}` };
         }
@@ -1210,27 +1348,16 @@ export class DuoHubStore {
         };
 
         if (trip.budgetSplit === 'shared_fund' && total > 0) {
-          this.db.exec('BEGIN IMMEDIATE');
-          try {
-            const h = this.getHousehold();
-            const covered = Math.min(h.sharedSavings, total);
-            h.sharedSavings = Math.round((h.sharedSavings - covered) * 100) / 100;
-            h.updatedAtMs = ms;
-            h.updatedAtLocal = tsLocal;
-            this.setKv('household', h, ms);
-            const remainder = Math.round((total - covered) * 100) / 100;
-            summary = `总花销 ${total.toFixed(2)} 元（共同旅行基金扣减 ${covered.toFixed(2)} 元，余 ${remainder.toFixed(2)} 元）。`;
-            finalizeTrip();
-            this.setKv('trip', trip, ms);
-            this.db.exec('COMMIT');
-          } catch (err) {
-            try {
-              this.db.exec('ROLLBACK');
-            } catch {
-              // ignore
-            }
-            throw err;
-          }
+          const h = this.getHousehold();
+          const covered = Math.min(h.sharedSavings, total);
+          h.sharedSavings = Math.round((h.sharedSavings - covered) * 100) / 100;
+          h.updatedAtMs = ms;
+          h.updatedAtLocal = tsLocal;
+          this.setKv('household', h, ms);
+          const remainder = Math.round((total - covered) * 100) / 100;
+          summary = `总花销 ${total.toFixed(2)} 元（共同旅行基金扣减 ${covered.toFixed(2)} 元，余 ${remainder.toFixed(2)} 元）。`;
+          finalizeTrip();
+          this.setKv('trip', trip, ms);
           note = `行程「${trip.city}」已结算（SETTLED）：${summary}`;
           return { trip, note, emitEvent };
         }
@@ -1273,6 +1400,9 @@ export class DuoHubStore {
         break;
       }
       case 'clear': {
+        if (trip && trip.phase !== 'SETTLED' && trip.phase !== 'CANCELLED') {
+          throw new Error(`只有已结算（SETTLED）或已取消（CANCELLED）的行程才可以 clear（当前 ${trip.phase}）。`);
+        }
         this.db.prepare('DELETE FROM kv_state WHERE key = ?').run('trip');
         return { trip: null, note: '已归档清空当前行程槽位，可随时发起下一次出行提案。' };
       }

@@ -151,7 +151,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_trip',
       description:
-        'Manage the five-phase joint trip workflow (DRAFTING -> LOCKED -> IN_TRANSIT -> EXPLORING -> SETTLED): propose or counter-offer (max 2 counter rounds), accept to lock unified departure time, depart, transit banter, arrive, record AA expenses, write dual-perspective diary, or settle AA balance.',
+        'Manage the six-phase joint trip workflow (DRAFTING -> LOCKED -> IN_TRANSIT -> EXPLORING -> SETTLED, plus CANCELLED via cancel from DRAFTING/LOCKED): propose or counter-offer with optional routeStops/discussionNote (max 6 counter rounds by default, configurable 1-12 via maxCounterRounds), accept to lock unified departure time and deterministic agreementId, depart, transit banter, arrive, record AA expenses, write dual-perspective diary, settle AA balance, cancel, or clear settled/cancelled trip.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -169,6 +169,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
               'add_expense',
               'write_diary',
               'settle',
+              'cancel',
               'clear',
             ],
             description: 'Joint trip state machine action.',
@@ -186,12 +187,46 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           amount: { type: 'number', minimum: 0.01, description: 'Expense amount in CNY (for add_expense).' },
           note: { type: 'string', description: 'Expense note (for add_expense).' },
           text: { type: 'string', description: 'Diary text (for write_diary) or transit banter text.' },
+          routeStops: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 3,
+            description: 'Optional 1-3 stop route for propose/counter: [{ cityId, city, days, preferredSpots? }].',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['city', 'days'],
+              properties: {
+                cityId: { type: 'string', description: 'City identifier (normalized slug).' },
+                city: { type: 'string', description: 'City display name.' },
+                days: { type: 'integer', minimum: 1, maximum: 14, description: 'Days at this stop.' },
+                preferredSpots: {
+                  type: 'array',
+                  maxItems: 12,
+                  items: { type: 'string' },
+                  description: 'Optional preferred spots at this stop (<=12, each <=40 chars).',
+                },
+              },
+            },
+          },
+          discussionNote: { type: 'string', maxLength: 300, description: 'Optional discussion note for propose/counter (<=300 chars).' },
+          maxCounterRounds: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 12,
+            description: 'Counter-round cap for propose (1-12, defaults to 6).',
+          },
+          clientRequestId: {
+            type: 'string',
+            maxLength: 80,
+            description: 'Optional caller idempotency/trace id (<=80 chars), passed through unchanged.',
+          },
         },
       },
       tags: ['flow', 'write'],
       summary: {
-        zh: '推进五态结伴出行协议（提案还价、锁定时表、同路打卡、AA结算与双视角手账）。',
-        en: 'Advance the five-phase joint trip workflow, AA settlement, and merged diary.',
+        zh: '推进六态结伴出行协议（默认最多 6 轮还价、可取消、锁定时表、同路打卡、AA结算与双视角手账）。',
+        en: 'Advance the six-phase joint trip workflow (default max 6 counter rounds, cancel, AA settlement, merged diary).',
       },
     },
   ],

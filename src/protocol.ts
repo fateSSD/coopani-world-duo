@@ -6,7 +6,16 @@ export type OriginKind = 'pet' | 'human';
 export type WakeTier = 'full' | 'digest' | 'quiet' | 'off';
 export type RoleMode = 'initiator' | 'reactor';
 export type InboxScope = 'room' | 'all';
-export type TripPhase = 'DRAFTING' | 'LOCKED' | 'IN_TRANSIT' | 'EXPLORING' | 'SETTLED';
+export type TripPhase = 'DRAFTING' | 'LOCKED' | 'IN_TRANSIT' | 'EXPLORING' | 'SETTLED' | 'CANCELLED';
+
+/** 单 34：PetProjection 的行程草案公开投影。 */
+export interface PlannedRouteProjection {
+  toCity?: string;
+  toCityId?: string;
+  days?: number;
+  transportMode?: string;
+  userSpots?: string[];
+}
 
 export interface HubPolicyOptions {
   maxBurstTurns?: number;
@@ -61,6 +70,27 @@ export interface PetProjection {
   handoffQuietUntilMs: number;
   ttsSpeakingUntilMs: number;
   wakeTier: WakeTier;
+  /** 单 34：只读公开数据投影（Life/Journey → Duo）。 */
+  profileSummary?: string;
+  thoughts?: string[];
+  wishlist?: string[];
+  plannedRoute?: PlannedRouteProjection | null;
+}
+
+/** 单 34：协商路线站点。 */
+export interface TripRouteStop {
+  cityId: string;
+  city: string;
+  days: number;
+  preferredSpots?: string[];
+}
+
+/** 单 34：协商讨论记录。 */
+export interface TripDiscussionNote {
+  byPetId: string;
+  byPetName?: string;
+  text: string;
+  atLocal: string;
 }
 
 export interface PantryItem {
@@ -158,6 +188,62 @@ export interface TripState {
   mergedDiaryFile: string;
   updatedAtMs: number;
   updatedAtLocal: string;
+  /** 单 34：多站路线（1..3 站）、讨论记录与共同拍板字段。 */
+  routeStops?: TripRouteStop[];
+  discussionNotes?: TripDiscussionNote[];
+  agreementId?: string;
+  agreedAtMs?: number;
+  acceptedByPetIds?: string[];
+  appliedByPetIds?: string[];
+  cancelledAtMs?: number;
+}
+
+/** 单 34：桥接指令票（仅 Duo 写，Journey 只读）。 */
+export interface DuoAgreementTicketStop {
+  stopIndex: number;
+  cityId: string;
+  city: string;
+  days: number;
+  preferredSpots?: string[];
+}
+
+export interface DuoAgreementTicket {
+  agreementId: string;
+  tripId: string;
+  roomId?: string;
+  status: 'active' | 'cancelled';
+  routeStops: DuoAgreementTicketStop[];
+  transportMode: string;
+  budgetSplit: string;
+  withPetId: string;
+  withPetName: string;
+  withPetIds: string[];
+  withPetNames: string[];
+  agreedAtMs: number;
+}
+
+export interface DuoAgreementTicketFile {
+  schemaVersion: 1;
+  updatedAtMs: number;
+  agreements: DuoAgreementTicket[];
+}
+
+/** 单 34：桥接回执（仅 Journey 写，Duo 只读展示）。 */
+export interface DuoAgreementReceipt {
+  agreementId: string;
+  stopIndex: number;
+  status: 'applied' | 'rejected' | 'ignored';
+  code?: string;
+  reason?: string;
+  cityId?: string;
+  appliedAtMs: number;
+  worldAtMs: number;
+}
+
+export interface DuoAgreementReceiptFile {
+  schemaVersion: 1;
+  updatedAtMs: number;
+  receipts: DuoAgreementReceipt[];
 }
 
 export interface DuoMessage {

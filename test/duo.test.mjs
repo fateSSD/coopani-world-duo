@@ -327,14 +327,19 @@ test('household board and five-phase joint trip state machine + AA settle + merg
     store.mutateHousehold('chloe', '克罗艾', 'leave_fridge_note', { text: '锅里留了一碗汤。' }, now + 300);
     assert.equal(store.getHousehold().sharedSavings, 200);
 
-    // 五态旅行：DRAFTING + 最多 2 轮还价 -> LOCKED -> IN_TRANSIT -> EXPLORING -> AA 结算 + 合写日记
+    // 六态旅行：DRAFTING + 默认最多 6 轮还价 -> LOCKED -> IN_TRANSIT -> EXPLORING -> AA 结算 + 合写日记
     const p1 = store.mutateTrip('yinyu', '小银鱼', 'propose', { city: '成都', days: 3, budgetSplit: 'AA' }, now + 400);
     assert.equal(p1.trip?.phase, 'DRAFTING');
+    assert.equal(p1.trip?.maxCounterRounds, 6);
     store.mutateTrip('chloe', '克罗艾', 'counter', { city: '京都', days: 2 }, now + 500);
     store.mutateTrip('yinyu', '小银鱼', 'counter', { city: '京都', days: 3 }, now + 600);
+    store.mutateTrip('chloe', '克罗艾', 'counter', { days: 4 }, now + 650);
+    store.mutateTrip('yinyu', '小银鱼', 'counter', { days: 3 }, now + 670);
+    store.mutateTrip('chloe', '克罗艾', 'counter', { days: 4 }, now + 680);
+    store.mutateTrip('yinyu', '小银鱼', 'counter', { days: 3 }, now + 690);
     assert.throws(
       () => store.mutateTrip('chloe', '克罗艾', 'counter', { days: 4 }, now + 700),
-      /2 轮还价上限/,
+      /6 轮还价上限/,
     );
 
     const acc = store.mutateTrip('chloe', '克罗艾', 'accept', { durationMin: 90 }, now + 800);

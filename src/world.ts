@@ -45,6 +45,7 @@ import {
   type TripState,
 } from './protocol.ts';
 import { DUO_DESCRIBE_SPEC } from './tools.ts';
+import { sanitizePlannedRouteProjection, syncAgreedTripTicket } from './bridge-ticket.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('../ENV_PROMPT.md', import.meta.url));
 const PKG_FILE = fileURLToPath(new URL('../package.json', import.meta.url));
@@ -348,7 +349,76 @@ export class DuoWorld implements World {
       handoffQuietUntilMs: this.handoffQuietUntilMs,
       ttsSpeakingUntilMs: this.ttsActiveUntilMs > nowMs ? this.ttsActiveUntilMs : 0,
       wakeTier,
+      ...(() => {
+        const cleanList = (v: unknown, maxItems: number, maxLen: number, maxTotal: number): string[] => {
+          if (!Array.isArray(v)) return [];
+          const out: string[] = [];
+          for (const item of v) {
+            if (out.length >= maxItems) break;
+            if (typeof item !== 'string') continue;
+            const s = item.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+            if (!s || out.includes(s)) continue;
+            if (JSON.stringify([...out, s]).length > maxTotal) break;
+            out.push(s);
+          }
+          return out;
+        };
+        const lifeProfile = life?.profile && typeof life.profile === 'object' && !Array.isArray(life.profile)
+          ? (life.profile as Record<string, unknown>)
+          : null;
+        let profileSummary: string | undefined;
+        if (lifeProfile) {
+          const parts: string[] = [];
+          const bot = typeof lifeProfile.botName === 'string' ? lifeProfile.botName.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+          const home = typeof lifeProfile.homeCity === 'string' ? lifeProfile.homeCity.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+          if (bot) parts.push(bot);
+          if (home) parts.push(`住在${home}`);
+          if (Array.isArray(lifeProfile.traits)) {
+            const traits = cleanList(lifeProfile.traits, 6, 40, 160);
+            if (traits.length) parts.push(traits.join('、'));
+          }
+          const joined = parts.join(' · ').replace(/\s+/g, ' ').trim().slice(0, 200);
+          if (joined) profileSummary = joined;
+        }
+        const thoughts = cleanList(life?.thoughts, 3, 80, 200);
+        const wishlist = cleanList(journey?.wishlist, 20, 40, 300);
+        const plannedRoute = sanitizePlannedRouteProjection(journey?.plannedRoute);
+        return {
+          ...(profileSummary ? { profileSummary } : {}),
+          ...(thoughts.length ? { thoughts } : {}),
+          ...(wishlist.length ? { wishlist } : {}),
+          ...(plannedRoute !== undefined
+            ? { plannedRoute }
+            : (journey && journey.plannedRoute === null ? { plannedRoute: null } : {})),
+        };
+      })(),
     };
+  }
+
+  /** 单 34：把当前 LOCKED/CANCELLED 的 TripState 同步进共享 dataDir 的指令票（Duo 唯一写入者）。 */
+  private syncAgreedTicketFrom(
+    trip: TripState | null | undefined,
+    opts: { roomId?: string; pets?: Array<{ petId: string; petName: string }> } = {},
+  ): void {
+    try {
+      const t = trip === undefined ? (this.lastSnapshot?.trip ?? null) : trip;
+      const pets = opts.pets ?? (this.lastSnapshot?.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName }));
+      const logger = (this.log ?? this.host?.log) as { warn?: (m: string) => void } | undefined;
+      syncAgreedTripTicket(
+        this.opts.dataDir,
+        {
+          trip: t,
+          myPetId: this.resolvePetId(),
+          ...(opts.roomId ? { roomId: opts.roomId } : {}),
+          pets,
+          nowMs: Date.now(),
+        },
+        logger,
+      );
+    } catch (err) {
+      const logger = (this.log ?? this.host?.log) as { warn?: (m: string) => void } | undefined;
+      logger?.warn?.(`指令票同步异常：${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private withdrawInFlightEvents(): void {
@@ -1009,6 +1079,10 @@ export class DuoWorld implements World {
         }
         this.resetCloudBackoff();
         this.syncCloudDiaries(pull.snapshot.trip);
+        this.syncAgreedTicketFrom(pull.snapshot.trip, {
+          roomId: pull.room?.roomId ?? this.cloudRoom?.roomId,
+          pets: (pull.snapshot.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName })),
+        });
         const sorted = [...(pull.unreadItems ?? [])].sort((a, b) => a.id - b.id);
         for (const m of sorted) {
           await this.handleIncomingMessage(m);
@@ -1093,6 +1167,9 @@ export class DuoWorld implements World {
       const snap = await client.snapshot();
       this.lastSnapshot = snap;
       this.lastHubError = '';
+      this.syncAgreedTicketFrom(snap.trip, {
+        pets: (snap.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName })),
+      });
 
       const inbox = await client.inbox(proj.petId, 'room', true, 10, true);
       const sorted = [...inbox.items].sort((a, b) => a.id - b.id);
@@ -1385,6 +1462,7 @@ export class DuoWorld implements World {
               (args ?? {}) as Record<string, unknown>,
             );
             this.syncCloudDiaries(res.trip);
+            this.syncAgreedTicketFrom(res.trip, this.cloudRoom ? { roomId: this.cloudRoom.roomId } : {});
             const warn =
               res.sayResult && !res.sayResult.accepted ? `（注：室友唤醒未推送，原因：${res.sayResult.reason}）` : '';
             return { text: `${res.note}${warn}` };

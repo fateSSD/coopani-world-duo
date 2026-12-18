@@ -418,7 +418,7 @@ test('cloud duo: P1 security & failure-atomicity guards (SSRF/HTTP URL, path tra
       arrivalLocal: '2026-12-07 12:00',
       departureTsMs: Date.parse('2026-12-07T09:00:00+08:00'),
       counterRounds: 0,
-      maxCounterRounds: 2,
+      maxCounterRounds: 6,
       expenses: [],
       diaries: [{ petId: 'p1', petName: '克罗艾', dateKey: '../../evil', atLocal: '2026-12-07 18:00', text: '安全测试' }],
       settlementSummary: '',
