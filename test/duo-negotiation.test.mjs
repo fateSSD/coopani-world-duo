@@ -414,6 +414,119 @@ test('duo_trip 新参数/describe 同步；桥接指令票生成/取消/原子�
   }
 });
 
+test('回执读写 round-trip 保留 worldAtMs（缺失/非法回退 0）', () => {
+  const b = makeBase();
+  try {
+    const dataDir = join(b.base, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(join(dataDir, 'duo-agreed-trip-receipts.json'), JSON.stringify({
+      schemaVersion: 1,
+      updatedAtMs: 1,
+      receipts: [
+        { agreementId: 'agr-a', stopIndex: 0, status: 'applied', cityId: 'chengdu', appliedAtMs: 123.9, worldAtMs: 456.9 },
+        { agreementId: 'agr-b', stopIndex: 0, status: 'applied', appliedAtMs: 123 },
+        { agreementId: 'agr-c', stopIndex: 0, status: 'applied', appliedAtMs: 123, worldAtMs: 'not-a-number' },
+      ],
+    }), 'utf8');
+    const parsed = readDuoAgreementReceiptFile(dataDir);
+    assert.equal(parsed.receipts.length, 3);
+    assert.equal(parsed.receipts[0].appliedAtMs, 123);
+    assert.equal(parsed.receipts[0].worldAtMs, 456);
+    assert.equal(parsed.receipts[1].worldAtMs, 0);
+    assert.equal(parsed.receipts[2].worldAtMs, 0);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test('50 条上限淘汰：多站约定仅在全部站点有回执或出现非 applied 回执时才算 terminal', () => {
+  const oldTrip = {
+    tripId: 'trip-old',
+    phase: 'LOCKED',
+    agreementId: 'agr-old',
+    proposerPetId: 'me',
+    acceptedByPetIds: ['you'],
+    city: '成都',
+    cityId: 'chengdu',
+    days: 2,
+    budgetSplit: 'AA',
+    counterRounds: 0,
+    maxCounterRounds: 6,
+    transportMode: '高铁',
+    departureTsMs: 0,
+    departureLocal: '',
+    arrivalTsMs: 0,
+    arrivalLocal: '',
+    lastTransitBanterMs: 0,
+    expenses: [],
+    settlementSummary: '',
+    diaries: [],
+    mergedDiaryFile: '',
+    updatedAtMs: 1,
+    updatedAtLocal: '',
+    routeStops: [
+      { cityId: 'chengdu', city: '成都', days: 1 },
+      { cityId: 'xian', city: '西安', days: 1 },
+    ],
+    agreedAtMs: 1,
+  };
+  const runCase = (receipts) => {
+    const b = makeBase();
+    try {
+      const dataDir = join(b.base, 'data');
+      mkdirSync(dataDir, { recursive: true });
+      const agreements = Array.from({ length: 50 }, (_, i) => ({
+        agreementId: `agr-new-${i}`,
+        tripId: `trip-new-${i}`,
+        status: 'active',
+        routeStops: [{ stopIndex: 0, cityId: 'chongqing', city: '重庆', days: 1 }],
+        transportMode: '高铁',
+        budgetSplit: 'AA',
+        withPetId: 'you',
+        withPetName: '你',
+        withPetIds: ['you'],
+        withPetNames: ['你'],
+        agreedAtMs: 1000 + i,
+      }));
+      writeFileSync(join(dataDir, 'duo-agreed-trip.json'), JSON.stringify({ schemaVersion: 1, updatedAtMs: 1, agreements }), 'utf8');
+      const allReceipts = [
+        ...Array.from({ length: 50 }, (_, i) => ({ agreementId: `agr-new-${i}`, stopIndex: 0, status: 'applied' })),
+        ...receipts,
+      ];
+      writeFileSync(join(dataDir, 'duo-agreed-trip-receipts.json'), JSON.stringify({
+        schemaVersion: 1,
+        updatedAtMs: 1,
+        receipts: allReceipts,
+      }), 'utf8');
+      assert.equal(syncAgreedTripTicket(dataDir, { trip: oldTrip, myPetId: 'me', nowMs: 2000 }), true);
+      const kept = readAgreedTripTicketFile(dataDir).agreements.map((a) => a.agreementId);
+      assert.equal(kept.length, 50);
+      return kept;
+    } finally {
+      b.cleanup();
+    }
+  };
+
+  // 2 站只回执 stopIndex 0：未终结，优先保留，淘汰最老的已终结条目
+  const partial = runCase([{ agreementId: 'agr-old', stopIndex: 0, status: 'applied' }]);
+  assert.ok(partial.includes('agr-old'));
+  assert.ok(!partial.includes('agr-new-0'));
+
+  // 全部站点均有回执：终结，被淘汰
+  const allApplied = runCase([
+    { agreementId: 'agr-old', stopIndex: 0, status: 'applied' },
+    { agreementId: 'agr-old', stopIndex: 1, status: 'applied' },
+  ]);
+  assert.ok(!allApplied.includes('agr-old'));
+
+  // 出现非 applied 回执：终结，被淘汰
+  const anyRejected = runCase([
+    { agreementId: 'agr-old', stopIndex: 0, status: 'applied' },
+    { agreementId: 'agr-old', stopIndex: 1, status: 'rejected' },
+  ]);
+  assert.ok(!anyRejected.includes('agr-old'));
+});
+
 test('本机 Duo 读取共享 dataDir 的 life/journey public 映射 PetProjection 新字段；缺失/坏 JSON 不影响其余投影', async () => {
   const b = makeBase();
   const dataA = join(b.base, 'A', 'data');

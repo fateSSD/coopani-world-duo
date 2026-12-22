@@ -2,9 +2,22 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   writeFileAtomic,
+  type DuoAgreementReceipt,
+  type DuoAgreementReceiptFile,
+  type DuoAgreementTicket,
+  type DuoAgreementTicketFile,
+  type DuoAgreementTicketStop,
   type PlannedRouteProjection,
   type TripRouteStop,
   type TripState,
+} from './protocol.ts';
+
+export type {
+  DuoAgreementReceipt,
+  DuoAgreementReceiptFile,
+  DuoAgreementTicket,
+  DuoAgreementTicketFile,
+  DuoAgreementTicketStop,
 } from './protocol.ts';
 
 /* ------------------------------------------------------------------ */
@@ -16,52 +29,6 @@ export const AGREED_TRIP_RECEIPTS_FILE = 'duo-agreed-trip-receipts.json';
 
 export interface BridgeLog {
   warn?: (msg: string) => void;
-}
-
-export interface DuoAgreementTicketStop {
-  stopIndex: number;
-  cityId: string;
-  city: string;
-  days: number;
-  preferredSpots?: string[];
-}
-
-export interface DuoAgreementTicket {
-  agreementId: string;
-  tripId: string;
-  roomId?: string;
-  status: 'active' | 'cancelled';
-  routeStops: DuoAgreementTicketStop[];
-  transportMode: string;
-  budgetSplit: string;
-  withPetId: string;
-  withPetName: string;
-  withPetIds: string[];
-  withPetNames: string[];
-  agreedAtMs: number;
-}
-
-export interface DuoAgreementTicketFile {
-  schemaVersion: 1;
-  updatedAtMs: number;
-  agreements: DuoAgreementTicket[];
-}
-
-export interface DuoAgreementReceipt {
-  agreementId: string;
-  stopIndex: number;
-  status: 'applied' | 'rejected' | 'ignored';
-  code?: string;
-  reason?: string;
-  cityId?: string;
-  appliedAtMs: number;
-  worldAtMs: number;
-}
-
-export interface DuoAgreementReceiptFile {
-  schemaVersion: 1;
-  updatedAtMs: number;
-  receipts: DuoAgreementReceipt[];
 }
 
 function clip(v: unknown, max: number): string {
@@ -236,6 +203,7 @@ export function readDuoAgreementReceiptFile(dataDir: string, log?: BridgeLog): D
         ...(clip(o.reason, 300) ? { reason: clip(o.reason, 300) } : {}),
         ...(clip(o.cityId, 64) ? { cityId: clip(o.cityId, 64) } : {}),
         appliedAtMs: Number.isFinite(Number(o.appliedAtMs)) ? Math.floor(Number(o.appliedAtMs)) : 0,
+        worldAtMs: Number.isFinite(Number(o.worldAtMs)) ? Math.floor(Number(o.worldAtMs)) : 0,
       });
     }
     return {
@@ -323,8 +291,20 @@ export function syncAgreedTripTicket(
       });
     }
     const terminal = new Set<string>();
+    const receiptsByAgreement = new Map<string, DuoAgreementReceipt[]>();
     const receiptsFile = readDuoAgreementReceiptFile(dataDir, log);
-    for (const r of receiptsFile?.receipts ?? []) terminal.add(r.agreementId);
+    for (const r of receiptsFile?.receipts ?? []) {
+      const list = receiptsByAgreement.get(r.agreementId);
+      if (list) list.push(r);
+      else receiptsByAgreement.set(r.agreementId, [r]);
+    }
+    for (const a of byId.values()) {
+      const rs = receiptsByAgreement.get(a.agreementId) ?? [];
+      const rejected = rs.some((r) => r.status !== 'applied');
+      const allStopsCovered = a.routeStops.length > 0
+        && a.routeStops.every((s) => rs.some((r) => r.stopIndex === s.stopIndex));
+      if (rejected || allStopsCovered) terminal.add(a.agreementId);
+    }
     const all = [...byId.values()];
     all.sort((a, b) => {
       const at = terminal.has(a.agreementId) ? 1 : 0;
