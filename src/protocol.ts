@@ -39,6 +39,10 @@ export interface PetProjection {
   updatedAtLocal: string;
   /** 模拟鱼生只读投影 */
   lifeCity: string;
+  /** 合租契约补充：真实城市 id、住处档位与公共四区家具投影（由本实例 life-public.json 读取，禁止工具参数伪造）。 */
+  townId?: string;
+  homeTier?: string;
+  publicDecor?: Array<{ id: string; room: string; slot?: string; name?: string }>;
   lifeWeather: string;
   asleepUntil: string;
   isSleeping: boolean;
@@ -297,6 +301,7 @@ export interface HubSnapshot {
   pets: PetProjection[];
   household: HouseholdState;
   trip: TripState | null;
+  sharedLease?: import('./shared-lease.ts').SharedLeaseSnapshot | null;
   governance: GovernanceState;
   recentMessages: DuoMessage[];
   tsMs: number;
@@ -342,6 +347,14 @@ export interface IDuoHubClient {
     action: string,
     payload: Record<string, unknown>,
   ): Promise<{ trip: TripState | null; note: string; sayResult?: SayResult | null }>;
+  getLease?(): Promise<import('./shared-lease.ts').SharedLeaseSnapshot>;
+  mutateLease?(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; sharedLease: import('./shared-lease.ts').SharedLeaseSnapshot; note: string; refundA?: number; refundB?: number; ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }>;
+  syncLease?(payload: Record<string, unknown>): Promise<{ ok: boolean; sharedLease: import('./shared-lease.ts').SharedLeaseSnapshot; ticket: import('./shared-lease.ts').DuoSharedLeaseTicket | null; note?: string }>;
 }
 
 export interface SayRequest {

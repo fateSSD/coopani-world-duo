@@ -28,6 +28,7 @@ import {
   type TripRouteStop,
 } from './protocol.ts';
 import { normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ticket.ts';
+import { SharedLeaseEngine, SHARED_LEASE_ONLINE_WINDOW_MS, type SharedLeaseSnapshot } from './shared-lease.ts';
 
 export type { HubPolicyOptions };
 
@@ -66,6 +67,7 @@ export class DuoHubStore {
   readonly dbPath: string;
   readonly diariesDir: string;
   private readonly db: DatabaseSync;
+  readonly leaseEngine: SharedLeaseEngine;
   private policy: Required<HubPolicyOptions>;
   private closed = false;
 
@@ -133,6 +135,7 @@ export class DuoHubStore {
       // 清理历史上可能残留的 NULL pet_id 脏行
       this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
 
+      this.leaseEngine = new SharedLeaseEngine(this.db, (pid) => this.getPet(pid));
       this.ensureDefaults();
     } catch (err) {
       try {
@@ -1418,6 +1421,104 @@ export class DuoHubStore {
     return { trip, note, emitEvent };
   }
 
+  getLeaseSnapshot(nowMs = Date.now()): SharedLeaseSnapshot {
+    return this.leaseEngine.getSnapshot(nowMs);
+  }
+
+  syncLeaseFromInstance(petId: string, body: Record<string, unknown>): {
+    ok: boolean;
+    sharedLease: SharedLeaseSnapshot;
+    ticket: import('./shared-lease.ts').DuoSharedLeaseTicket | null;
+    note: string;
+  } {
+    const cleanPetId = assertNonEmptyPetId(petId, 'petId');
+    return this.withImmediateTx(() => {
+      const nowMs = Number.isFinite(Number(body.nowMs)) ? Number(body.nowMs) : Date.now();
+      this.leaseEngine.ingestInstanceSync({
+        petId: cleanPetId,
+        leaseReceipts: body.leaseReceipts,
+        transferReceipts: body.transferReceipts,
+        rentShortfallRequests: body.rentShortfallRequests,
+        publicDecor: body.publicDecor,
+        heartbeatAtMs: Number(body.heartbeatAtMs) || nowMs,
+        nowMs,
+      });
+      return {
+        ok: true,
+        sharedLease: this.leaseEngine.getSnapshot(nowMs),
+        ticket: this.leaseEngine.buildTicketForPet(cleanPetId, nowMs),
+        note: '已同步合租回执与票据。',
+      };
+    });
+  }
+
+  mutateLease(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown> = {},
+    nowMs = Date.now(),
+  ): { ok: boolean; sharedLease: SharedLeaseSnapshot; note: string; refundA?: number; refundB?: number; ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null } {
+    const cleanPetId = assertNonEmptyPetId(petId, 'petId');
+    const cleanPetName = String(petName || cleanPetId).trim() || cleanPetId;
+    return this.withImmediateTx(() => {
+      // 注意：ownCash 与在线状态只认 Hub pets 表真实投影（engine.peerLookup），绝不读取 payload.ownCash / online 参数！
+      const pets = this.listPets();
+      const partnerId = typeof payload.partnerPetId === 'string' && payload.partnerPetId.trim()
+        ? payload.partnerPetId.trim()
+        : (pets.find((p) => p.petId !== cleanPetId)?.petId ?? '');
+      const act = String(action || '').trim().toLowerCase();
+      let out: { ok: boolean; note: string; refundA?: number; refundB?: number } = { ok: false, note: `未知合租操作：${act}` };
+
+      if (act === 'propose') {
+        const r = this.leaseEngine.propose({
+          petId: cleanPetId,
+          petName: cleanPetName,
+          partnerPetId: partnerId,
+          ...(payload.homeTier !== undefined ? { homeTier: String(payload.homeTier) } : {}),
+          ...(payload.townName !== undefined ? { townName: String(payload.townName) } : {}),
+          ...(payload.townId !== undefined ? { townId: String(payload.townId) } : {}),
+          ...(payload.street !== undefined ? { street: String(payload.street) } : {}),
+          ...(payload.rentMult !== undefined ? { rentMult: Number(payload.rentMult) } : {}),
+          ...(payload.splitRatio !== undefined ? { splitRatio: Number(payload.splitRatio) } : {}),
+          ...(payload.allowRentAdvance !== undefined ? { allowRentAdvance: Boolean(payload.allowRentAdvance) } : {}),
+          ...(payload.note !== undefined ? { note: String(payload.note) } : {}),
+          ...(payload.upgradeFromLeaseId !== undefined ? { upgradeFromLeaseId: String(payload.upgradeFromLeaseId) } : {}),
+          nowMs,
+        });
+        out = { ok: r.ok, note: r.note };
+      } else if (act === 'counter') {
+        const r = this.leaseEngine.counter({
+          petId: cleanPetId,
+          ...(payload.splitRatio !== undefined ? { splitRatio: Number(payload.splitRatio) } : {}),
+          ...(payload.homeTier !== undefined ? { homeTier: String(payload.homeTier) } : {}),
+          ...(payload.townName !== undefined ? { townName: String(payload.townName) } : {}),
+          ...(payload.rentMult !== undefined ? { rentMult: Number(payload.rentMult) } : {}),
+          ...(payload.note !== undefined ? { note: String(payload.note) } : {}),
+          nowMs,
+        });
+        out = { ok: r.ok, note: r.note };
+      } else if (act === 'accept') {
+        const r = this.leaseEngine.accept({ petId: cleanPetId, nowMs });
+        out = { ok: r.ok, note: r.note };
+      } else if (act === 'cancel') {
+        const r = this.leaseEngine.cancel({ petId: cleanPetId, nowMs });
+        out = { ok: r.ok, note: r.note };
+      } else if (act === 'dissolve') {
+        const r = this.leaseEngine.dissolve({ petId: cleanPetId, reason: typeof payload.reason === 'string' ? payload.reason : undefined, nowMs });
+        out = { ok: r.ok, note: r.note, refundA: r.refundA, refundB: r.refundB };
+      } else if (act === 'repay_advance' || act === 'repay') {
+        const amt = payload.amount !== undefined ? Number(payload.amount) : Number(payload.amountYuan);
+        const r = this.leaseEngine.repayAdvance({ petId: cleanPetId, amountYuan: amt, nowMs });
+        out = { ok: r.ok, note: r.note };
+      }
+
+      const snap = this.leaseEngine.getSnapshot(nowMs);
+      const ticket = this.leaseEngine.buildTicketForPet(cleanPetId, nowMs);
+      return { ...out, sharedLease: snap, ticket };
+    });
+  }
+
   getSnapshot(hubUrl: string, hubPid: number): HubSnapshot {
     const now = Date.now();
     const rows = this.db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT 20').all() as Array<Record<string, unknown>>;
@@ -1427,6 +1528,7 @@ export class DuoHubStore {
       pets: this.listPets(),
       household: this.getHousehold(),
       trip: this.getTrip(),
+      sharedLease: this.getLeaseSnapshot(now),
       governance: this.getGovernance(now),
       recentMessages: rows.map((r) => this.rowToMessage(r)),
       tsMs: now,

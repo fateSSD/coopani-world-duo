@@ -31,6 +31,7 @@ import {
   type DuoConfigSection,
 } from './config.ts';
 import { connectOrSpawnHub, type DuoHubClient, type DuoHubServer } from './hub-server.ts';
+import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile } from './shared-lease.ts';
 import {
   localIso,
   normalizeWakeTier,
@@ -125,6 +126,17 @@ function readJsonWithMtime(filePath: string): { data: Record<string, unknown>; m
     return { data: JSON.parse(raw) as Record<string, unknown>, mtimeMs: st.mtimeMs };
   } catch {
     return null;
+  }
+}
+
+function ticketOwnerTagFromTicketFile(dataDir: string): string {
+  try {
+    const p = join(dataDir, 'duo-shared-lease.json');
+    if (!existsSync(p)) return '';
+    const raw = JSON.parse(readFileSync(p, 'utf8')) as { selfPetId?: string };
+    return typeof raw?.selfPetId === 'string' ? raw.selfPetId : '';
+  } catch {
+    return '';
   }
 }
 
@@ -320,6 +332,9 @@ export class DuoWorld implements World {
       updatedAtMs: nowMs,
       updatedAtLocal: localIso(nowMs),
       lifeCity: safeStr(town.name, 32),
+      townId: safeStr(town.id, 64),
+      homeTier: safeStr((life?.home as Record<string, unknown> | undefined)?.tier, 32),
+      publicDecor: Array.isArray(life?.publicDecor) ? (life.publicDecor as Array<{ id: string; room: string; slot?: string; name?: string }>) : [],
       lifeWeather: safeStr(town.weather, 32),
       asleepUntil: asleepUntil.slice(0, 48),
       isSleeping,
@@ -1170,6 +1185,7 @@ export class DuoWorld implements World {
       this.syncAgreedTicketFrom(snap.trip, {
         pets: (snap.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName })),
       });
+      await this.pumpLeaseFromHub(client).catch(() => {});
 
       const inbox = await client.inbox(proj.petId, 'room', true, 10, true);
       const sorted = [...inbox.items].sort((a, b) => a.id - b.id);
@@ -1471,7 +1487,77 @@ export class DuoWorld implements World {
           }
         },
       },
+      {
+        ...specMap.get('duo_lease')!,
+        handler: async (args): Promise<ToolOutcome> => {
+          const action = typeof args?.action === 'string' ? args.action.trim() : '';
+          if (!action) return { text: '合租操作失败：必须指定 action（status / propose / counter / accept / cancel / dissolve / repay_advance）。', failed: true };
+          if (this.resolveMode() === 'cloud') {
+            return {
+              text: '双宠真·合租（押金锁定、房租平分、互相垫付）当前仅支持本机同机同居 Hub（mode="local"）；云端跨设备房间模式暂未接入合租账本，本次未执行任何扣款。如两台桌宠在同一台电脑上，请把 duo 的模式切回 local 并填写同一个 hubDir。',
+              failed: true,
+            };
+          }
+          const client = await this.ensureClientForTool();
+          if (!client || typeof client.mutateLease !== 'function') {
+            return {
+              text: this.lastHubError ? `双宠本机 Hub 暂未连上：${this.lastHubError}` : '当前仅本机 Hub 客户端支持合租协议（请先启用双宠同居并连接同一个 hubDir）。',
+              failed: true,
+            };
+          }
+          try {
+            if (action === 'status') {
+              const snap = await client.getLease();
+              await this.pumpLeaseFromHub(client).catch(() => {});
+              if (!snap?.lease) return { text: '当前暂无合租合约。可用 duo_lease(action="propose", homeTier="old", splitRatio=0.5) 向室友发起合租提案。' };
+              const l = snap.lease;
+              const openDebts = (snap.debts || []).filter((d) => d.status === 'OPEN').map((d) => `${d.debtorPetId} 欠 ${d.creditorPetId} ¥${(d.remainingCents / 100).toFixed(2)}`).join('；') || '无未还欠款';
+              return {
+                text: `合租状态：${l.status} · ${l.townName}（${l.homeTier}，月租全额 ¥${l.fullMonthly}，分摊比例 ${(l.proposerRatio * 100).toFixed(0)}%/${(l.partnerRatio * 100).toFixed(0)}%，押金实收 A ¥${(l.proposerPaidCents / 100).toFixed(0)} / B ¥${(l.partnerPaidCents / 100).toFixed(0)}；欠款：${openDebts}）。${l.status === 'DRAFTING' ? '下一步：对方可用 duo_lease(action="counter", splitRatio=...) 还价（最多3轮）或 duo_lease(action="accept") 同意。' : l.status === 'LOCKING' ? '下一步：双方 life 正自动扣缴 ownCash 押金并回执，双回执齐全自动转 ACTIVE。' : ''}`,
+              };
+            }
+            const res = await client.mutateLease(
+              this.resolvePetId(),
+              this.resolvePetName(),
+              action,
+              (args ?? {}) as Record<string, unknown>,
+            );
+            if (res.ticket) {
+              try { writeDuoSharedLeaseTicket(this.opts.dataDir, res.ticket); } catch { /* ignore */ }
+            } else {
+              await this.pumpLeaseFromHub(client).catch(() => {});
+            }
+            return { text: res.note, failed: !res.ok };
+          } catch (err) {
+            return { text: `合租操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
+          }
+        },
+      },
     ];
+  }
+
+  /** 把本实例 life 写入的合租回执上报本机 Hub，并把本机视角最新票据原子写回 dataDir/duo-shared-lease.json。 */
+  private async pumpLeaseFromHub(client: unknown): Promise<void> {
+    const c = client as { syncLease?: (p: Record<string, unknown>) => Promise<{ ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }> } | null;
+    if (!c || typeof c.syncLease !== 'function' || !this.opts.dataDir || this.resolveMode() !== 'local') return;
+    const myDuoPetId = this.resolvePetId();
+    const rc = readLocalLeaseReceiptFile(this.opts.dataDir);
+    // 仅当回执文件归属本实例票据的 selfPetId 时采信其回执数组（防旧残留文件串号），公共家具始终取本实例实时 life-public.json
+    const ownPetTag = ticketOwnerTagFromTicketFile(this.opts.dataDir);
+    const rcTrusted = Boolean(rc && (rc.petId === myDuoPetId || (ownPetTag && rc.petId === ownPetTag)));
+    const lifePub = readJsonSafe(join(this.opts.dataDir, 'life-public.json'));
+    const pubDecor = (rcTrusted && Array.isArray(rc?.publicDecor)) ? rc.publicDecor : (Array.isArray(lifePub?.publicDecor) ? lifePub.publicDecor : []);
+    const res = await c.syncLease({
+      petId: myDuoPetId,
+      leaseReceipts: rcTrusted && Array.isArray(rc?.leaseReceipts) ? rc!.leaseReceipts : [],
+      transferReceipts: rcTrusted && Array.isArray(rc?.transferReceipts) ? rc!.transferReceipts : [],
+      rentShortfallRequests: rcTrusted && Array.isArray(rc?.rentShortfallRequests) ? rc!.rentShortfallRequests : [],
+      publicDecor: pubDecor,
+      heartbeatAtMs: Date.now(),
+    });
+    if (res?.ticket) {
+      writeDuoSharedLeaseTicket(this.opts.dataDir, res.ticket);
+    }
   }
 
   private buildLamps(isZh: boolean): WorldLamp[] {
@@ -1882,6 +1968,19 @@ export class DuoWorld implements World {
           this.cfg.cloudRoomCode = rot.inviteCode;
           this.opts.persist?.({ cloudRoomCode: rot.inviteCode });
           return { ok: true, inviteCode: rot.inviteCode };
+        }
+
+        if (method === 'dissolveSharedLease') {
+          const client = await this.ensureClientForTool();
+          if (!client || typeof client.mutateLease !== 'function') {
+            throw new Error(this.lastHubError || '双宠 Hub 未连接或不支持合租操作');
+          }
+          const reason = typeof argList[0] === 'string' ? argList[0].trim() : '面板二次确认申请退租';
+          const res = await client.mutateLease(this.resolvePetId(), this.resolvePetName(), 'dissolve', { reason });
+          if ((res as { ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }).ticket) {
+            writeDuoSharedLeaseTicket(this.opts.dataDir, (res as { ticket: import('./shared-lease.ts').DuoSharedLeaseTicket }).ticket);
+          }
+          return res;
         }
 
         if (method === 'humanSay') {

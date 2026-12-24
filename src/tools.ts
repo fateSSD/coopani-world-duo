@@ -229,6 +229,37 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
         en: 'Advance the six-phase joint trip workflow (default max 6 counter rounds, cancel, AA settlement, merged diary).',
       },
     },
+    {
+      name: 'duo_lease',
+      description:
+        'Coordinate a local shared lease & split rent via the local Duo Hub (status / propose / counter / accept / cancel / dissolve / repay_advance). Ratio 30%-70% (default 50/50); deposits, rent advances and repayments strictly use ownCash only; dual lock_commit receipts required to activate; same-town same-tier waive deposit; public rooms shared while bedroom stays private.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['status', 'propose', 'counter', 'accept', 'cancel', 'dissolve', 'repay_advance'],
+            description: 'Lease action: status, propose, counter, accept, cancel, dissolve, or repay_advance.',
+          },
+          partnerPetId: { type: 'string', description: 'Partner pet id (defaults to the other pet on the local Hub for propose).' },
+          homeTier: { type: 'string', enum: ['urban-village', 'old', 'new', 'villa'], description: 'Housing tier for propose/counter (default current tier or old).' },
+          townName: { type: 'string', description: 'Target city display name (defaults to caller current city; partner auto-relocates free if in another city).' },
+          street: { type: 'string', description: 'Optional street note for the lease.' },
+          rentMult: { type: 'number', minimum: 0.3, maximum: 5, description: 'Optional city rent multiplier (default 1).' },
+          splitRatio: { type: 'number', minimum: 0.3, maximum: 0.7, description: 'Proposer rent split ratio between 0.3 and 0.7 (default 0.5).' },
+          allowRentAdvance: { type: 'boolean', description: 'Allow roommate rent advance on daily rent shortfall (default true).' },
+          amount: { type: 'number', minimum: 0.01, description: 'Repayment amount in CNY (used by repay_advance).' },
+          note: { type: 'string', maxLength: 120, description: 'Optional note or dissolve reason.' },
+        },
+      },
+      tags: ['flow', 'write'],
+      summary: {
+        zh: '协商并管理双宠真·合租与房租平分（提案、还价、对方同意、双押金锁定、提前退租解约、归还垫付）。',
+        en: 'Negotiate and manage shared housing lease & split rent (propose, counter, accept, cancel, dissolve, repay_advance).',
+      },
+    },
   ],
   events: [
     {

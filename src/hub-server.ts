@@ -209,6 +209,13 @@ export class DuoHubServer {
           return;
         }
 
+        if (req.method === 'GET' && (u.pathname === '/api/lease' || u.pathname === '/v1/lease')) {
+          const snap = this.store.getLeaseSnapshot();
+          const qPet = u.searchParams.get('petId') || '';
+          sendJson(res, 200, { ...snap, ticket: qPet ? this.store.leaseEngine.buildTicketForPet(qPet) : null });
+          return;
+        }
+
         if (req.method !== 'POST') {
           sendJson(res, 404, { error: 'Not found' });
           return;
@@ -347,6 +354,40 @@ export class DuoHubServer {
           }
           this.broadcast('state', { kind: 'trip' });
           sendJson(res, 200, { ...resT, sayResult });
+          return;
+        }
+
+        if (u.pathname === '/api/lease/sync' || u.pathname === '/v1/lease/sync') {
+          const resL = this.store.syncLeaseFromInstance(String(body.petId || ''), body);
+          this.broadcast('lease_updated', resL.sharedLease);
+          sendJson(res, 200, resL);
+          return;
+        }
+
+        const leaseActionMap: Record<string, string> = {
+          '/api/lease': String(body.action || ''),
+          '/v1/lease/propose': 'propose',
+          '/v1/lease/counter': 'counter',
+          '/v1/lease/accept': 'accept',
+          '/v1/lease/cancel': 'cancel',
+          '/v1/lease/dissolve': 'dissolve',
+          '/v1/lease/repay': 'repay_advance',
+          '/v1/lease/repay_advance': 'repay_advance',
+        };
+        if (u.pathname in leaseActionMap) {
+          const act = leaseActionMap[u.pathname];
+          const payload = (body.payload && typeof body.payload === 'object'
+            ? (body.payload as Record<string, unknown>)
+            : body) as Record<string, unknown>;
+          const resL = this.store.mutateLease(
+            String(body.petId || ''),
+            String(body.petName || '桌宠'),
+            act,
+            payload,
+          );
+          this.broadcast('lease_updated', resL.sharedLease);
+          this.broadcast('state', { kind: 'lease' });
+          sendJson(res, resL.ok ? 200 : 400, resL);
           return;
         }
 
@@ -540,6 +581,23 @@ export class DuoHubClient implements IDuoHubClient {
     payload: Record<string, unknown>,
   ): Promise<{ trip: TripState | null; note: string; sayResult?: SayResult | null }> {
     return this.request('POST', '/api/trip', { petId, petName, action, payload });
+  }
+
+  getLease(): Promise<import('./shared-lease.ts').SharedLeaseSnapshot> {
+    return this.request('GET', '/api/lease');
+  }
+
+  mutateLease(
+    petId: string,
+    petName: string,
+    action: string,
+    payload: Record<string, unknown>,
+  ): Promise<{ ok: boolean; sharedLease: import('./shared-lease.ts').SharedLeaseSnapshot; note: string; refundA?: number; refundB?: number; ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }> {
+    return this.request('POST', '/api/lease', { petId, petName, action, payload });
+  }
+
+  syncLease(payload: Record<string, unknown>): Promise<{ ok: boolean; sharedLease: import('./shared-lease.ts').SharedLeaseSnapshot; ticket: import('./shared-lease.ts').DuoSharedLeaseTicket | null; note?: string }> {
+    return this.request('POST', '/api/lease/sync', payload);
   }
 }
 
