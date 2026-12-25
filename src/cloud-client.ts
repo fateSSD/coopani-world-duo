@@ -5,6 +5,11 @@ import { normCloudHubUrl } from './config.ts';
 import type {
   CloudRoomInfo,
   DuoMessage,
+  DigestQueryOptions,
+  DigestListResult,
+  DigestSaveRequest,
+  DigestSaveResult,
+  DuoDigest,
   DuoMode,
   GovernanceState,
   HouseholdState,
@@ -421,10 +426,37 @@ export class CloudDuoHubClient implements IDuoHubClient {
     return { items: [...res.items].reverse() };
   }
 
-  resetBurst(): Promise<GovernanceState> {
-    return cloudFetch<GovernanceState>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/governance/reset`, {
+  resetBurst(opts: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' } = {}): Promise<GovernanceState & { digest?: DuoDigest | null }> {
+    return cloudFetch<GovernanceState & { digest?: DuoDigest | null }>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/governance/reset`, {
       token: this.token,
-      body: {},
+      body: opts,
+    });
+  }
+
+  listDigests(opts: DigestQueryOptions = {}): Promise<DigestListResult> {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts)) {
+      if (v !== undefined) q.set(k, String(v));
+    }
+    return cloudFetch<DigestListResult>(this.url, 'GET', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests?${q.toString()}`, {
+      token: this.token,
+    });
+  }
+
+  /** 云端按 Bearer 识别宠物身份，仅转发纪要正文字段。 */
+  saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult> {
+    const { title, summary, rawExcerpt, topic, tags, digestKey, participants } = req;
+    return cloudFetch<DigestSaveResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests`, {
+      token: this.token,
+      body: {
+        title,
+        summary,
+        ...(rawExcerpt !== undefined ? { rawExcerpt } : {}),
+        ...(topic !== undefined ? { topic } : {}),
+        ...(tags !== undefined ? { tags } : {}),
+        ...(digestKey !== undefined ? { digestKey } : {}),
+        ...(participants !== undefined ? { participants } : {}),
+      },
     });
   }
 
@@ -454,7 +486,7 @@ export class CloudDuoHubClient implements IDuoHubClient {
     petName: string,
     action: string,
     payload: Record<string, unknown>,
-  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }> {
+  ): Promise<import('./hub-store.ts').HouseholdMutationResult> {
     return cloudFetch(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/household`, {
       token: this.token,
       body: { petName, action, payload },

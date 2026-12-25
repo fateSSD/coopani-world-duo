@@ -3,14 +3,21 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  buildAutoDigestDraft,
   charNgramJaccard,
-  localDateKey,
-  localIso,
-  normalizeWakeTier,
-  wrapHumanContent,
-  wrapRoommateContent,
-  writeMergedTripDiaries,
+  clipChars,
+  DIGEST_DAILY_CAP,
+  type DigestQueryOptions,
+  type DigestListResult,
+  type DigestReason,
+  type DigestSaveRequest,
+  type DigestSaveResult,
+  type DuoDigest,
   type DuoMessage,
+  type FridgeNote,
+  FRIDGE_DAILY_CAP,
+  FRIDGE_MAX_ACTIVE,
+  FRIDGE_TEXT_MAX,
   type GovernanceState,
   type HouseholdState,
   type HubPolicyOptions,
@@ -18,6 +25,16 @@ import {
   type HumanSayRequest,
   type HumanSayResult,
   type InboxScope,
+  localDateKey,
+  localIso,
+  normalizeWakeTier,
+  pruneExpiredFridgeNotes,
+  sanitizeDigestExcerpt,
+  sanitizeFridgeText,
+  topicZhLabel,
+  wrapHumanContent,
+  wrapRoommateContent,
+  writeMergedTripDiaries,
   type PetProjection,
   type RoleMode,
   type SayRequest,
@@ -31,6 +48,17 @@ import { normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ti
 import { SharedLeaseEngine, SHARED_LEASE_ONLINE_WINDOW_MS, type SharedLeaseSnapshot } from './shared-lease.ts';
 
 export type { HubPolicyOptions };
+
+export interface HouseholdMutationResult {
+  household: HouseholdState;
+  note: string;
+  emitEvent?: SayRequest;
+  fridgeNote?: FridgeNote | null;
+  wasTruncated?: boolean;
+  removedNote?: FridgeNote | null;
+  autoArchived?: boolean;
+  readByPetIds?: string[];
+}
 
 function assertNonEmptyPetId(petId: unknown, field = 'petId'): string {
   const s = typeof petId === 'string' ? petId.trim() : '';
@@ -70,6 +98,18 @@ export class DuoHubStore {
   readonly leaseEngine: SharedLeaseEngine;
   private policy: Required<HubPolicyOptions>;
   private closed = false;
+  /** 已检测到本机时钟回拨的实例（仅存 Hub 内存，不落共享库）。 */
+  private readonly clockFrozenPets = new Set<string>();
+
+  /** 回拨冻结期间不做过期清理、冷却自动清零与日额跨日重置。 */
+  setClockRollbackFrozen(petId: string, frozen: boolean): void {
+    if (frozen) this.clockFrozenPets.add(petId);
+    else this.clockFrozenPets.delete(petId);
+  }
+
+  private get clockFrozen(): boolean {
+    return this.clockFrozenPets.size > 0;
+  }
 
   constructor(hubDir: string, policy: HubPolicyOptions = {}) {
     this.hubDir = hubDir;
@@ -122,6 +162,28 @@ export class DuoHubStore {
         );
         CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_messages_target_id ON messages(target_pet_id, id DESC);
+        CREATE TABLE IF NOT EXISTS duo_digests (
+          id                INTEGER PRIMARY KEY AUTOINCREMENT,
+          digest_key        TEXT NOT NULL UNIQUE,
+          source            TEXT NOT NULL CHECK (source IN ('auto', 'pet')),
+          author_pet_id     TEXT NOT NULL DEFAULT '',
+          author_pet_name   TEXT NOT NULL DEFAULT '',
+          topic             TEXT NOT NULL DEFAULT 'daily',
+          title             TEXT NOT NULL,
+          summary           TEXT NOT NULL,
+          raw_excerpt       TEXT NOT NULL DEFAULT '',
+          participants_json TEXT NOT NULL DEFAULT '[]',
+          tags_json         TEXT NOT NULL DEFAULT '[]',
+          turn_count        INTEGER NOT NULL DEFAULT 0,
+          first_msg_id      INTEGER NOT NULL DEFAULT 0,
+          last_msg_id       INTEGER NOT NULL DEFAULT 0,
+          started_at_ms     INTEGER NOT NULL DEFAULT 0,
+          ended_at_ms       INTEGER NOT NULL DEFAULT 0,
+          created_at_ms     INTEGER NOT NULL,
+          created_at_local  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_duo_digests_created ON duo_digests(created_at_ms DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_duo_digests_source ON duo_digests(source, created_at_ms DESC);
       `);
 
       // 兼容既有数据库表幂等迁移 visible_after_ms / origin_kind
@@ -310,13 +372,20 @@ export class DuoHubStore {
     const gov = this.getKv<GovernanceState>('governance')!;
     const today = localDateKey(nowMs);
     let dirty = false;
-    if (gov.dailyDate !== today) {
-      gov.dailyDate = today;
-      gov.dailyCounts = {};
+    // 自然跨日才重置日额；本机时钟回拨冻结期间禁止跨日重置（防把时钟拨回昨天无限刷日额）
+    if (!this.clockFrozen && (gov.dailyDate !== today || gov.digestDailyDate !== today)) {
+      if (gov.dailyDate !== today) {
+        gov.dailyDate = today;
+        gov.dailyCounts = {};
+      }
+      if (gov.digestDailyDate !== today) {
+        gov.digestDailyDate = today;
+        gov.digestDailyCounts = {};
+      }
       dirty = true;
     }
     // 冷却期一旦自然到期，立刻自动清零 burstTurns，解决 burstCooldownMin<10 分钟时的二次死锁
-    if (gov.cooldownUntilMs > 0 && gov.cooldownUntilMs <= nowMs) {
+    if (!this.clockFrozen && gov.cooldownUntilMs > 0 && gov.cooldownUntilMs <= nowMs) {
       gov.cooldownUntilMs = 0;
       gov.cooldownTopic = '';
       gov.burstTurns = 0;
@@ -358,16 +427,200 @@ export class DuoHubStore {
     return pet;
   }
 
-  resetBurstCooldown(nowMs: number = Date.now()): GovernanceState {
+  resetBurstCooldown(
+    nowMs: number = Date.now(),
+    opts: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' } = {},
+  ): GovernanceState & { digest?: DuoDigest | null } {
+    return this.withImmediateTx(() => {
+      const gov = this.getGovernance(nowMs);
+      // 先收束本轮再清零冷却，避免 2-3 轮的连麦永远等不到纪要
+      const digest = opts.saveDigest === false ? null : this.tryAutoDigestBurstInTx(opts.reason === 'manual_close' ? 'manual_close' : 'human_reset', undefined, nowMs, gov);
+      gov.burstTurns = 0;
+      gov.burstTopic = '';
+      gov.cooldownUntilMs = 0;
+      gov.cooldownTopic = '';
+      gov.floorHolderPetId = '';
+      gov.floorExpiresAtMs = 0;
+      this.setKv('governance', gov, nowMs);
+      return digest ? { ...gov, digest } : gov;
+    });
+  }
+
+  /**
+   * 自动收束（0 LLM 纯规则）：把 lastDigestMsgId 之后的连麦收束为一条 source='auto' 纪要，
+   * 有效轮次 < 2 不生成；human_reset / manual_close 时仍推进游标。须在事务内调用。
+   */
+  tryAutoDigestBurstInTx(reason: DigestReason, topicHint: string | undefined, ms: number, gov: GovernanceState = this.getGovernance(ms)): DuoDigest | null {
+    const since = gov.lastDigestMsgId ?? 0;
+    const rows = this.db
+      .prepare("SELECT id, origin_pet_id, origin_pet_name, origin_kind, topic, text, ts_ms FROM messages WHERE scope = 'room' AND id > ? ORDER BY id ASC LIMIT 24")
+      .all(since) as Array<{ id: number; origin_pet_id: string; origin_pet_name: string; origin_kind?: string; topic: string; text: string; ts_ms: number }>;
+    const { draft, lastMsgId } = buildAutoDigestDraft(
+      rows.map((r) => ({
+        id: Number(r.id),
+        originPetId: String(r.origin_pet_id),
+        originPetName: String(r.origin_pet_name),
+        originKind: r.origin_kind === 'human' ? 'human' : 'pet',
+        topic: String(r.topic),
+        text: String(r.text),
+        tsMs: Number(r.ts_ms),
+      })),
+      { reason, topicHint, nowMs: ms },
+    );
+    if (!draft) {
+      if (lastMsgId > since && (reason === 'human_reset' || reason === 'manual_close')) {
+        gov.lastDigestMsgId = lastMsgId;
+        this.setKv('governance', gov, ms);
+      }
+      return null;
+    }
+    const inserted = this.db
+      .prepare(`
+        INSERT INTO duo_digests (
+          digest_key, source, author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
+          participants_json, tags_json, turn_count, first_msg_id, last_msg_id,
+          started_at_ms, ended_at_ms, created_at_ms, created_at_local
+        ) VALUES (?, 'auto', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(digest_key) DO NOTHING RETURNING id
+      `)
+      .get(
+        draft.digestKey, draft.topic, draft.title, draft.summary, draft.rawExcerpt,
+        JSON.stringify(draft.participants), JSON.stringify(draft.tags), draft.turnCount,
+        draft.firstMsgId, draft.lastMsgId, draft.startedAtMs, draft.endedAtMs, draft.createdAtMs, draft.createdAtLocal,
+      ) as { id?: number } | undefined;
+    gov.lastDigestMsgId = draft.lastMsgId;
+    this.setKv('governance', gov, ms);
+    return inserted ? { ...draft, id: Number(inserted.id) } : null;
+  }
+
+  /** 每 tick 静默检查：连麦 >= 2 轮且已静默 10 分钟则懒触发收束并归零 burstTurns。 */
+  tickSilenceCheck(nowMs: number = Date.now()): DuoDigest | null {
+    if (this.clockFrozen) return null;
     const gov = this.getGovernance(nowMs);
-    gov.burstTurns = 0;
-    gov.burstTopic = '';
-    gov.cooldownUntilMs = 0;
-    gov.cooldownTopic = '';
-    gov.floorHolderPetId = '';
-    gov.floorExpiresAtMs = 0;
-    this.setKv('governance', gov, nowMs);
-    return gov;
+    if (gov.burstTurns < 2 || gov.lastMessageTsMs <= 0 || nowMs - gov.lastMessageTsMs <= 10 * 60_000) return null;
+    return this.withImmediateTx(() => {
+      const cur = this.getGovernance(nowMs);
+      const digest = this.tryAutoDigestBurstInTx('silence_timeout', cur.burstTopic, nowMs, cur);
+      cur.burstTurns = 0;
+      cur.burstTopic = '';
+      this.setKv('governance', cur, nowMs);
+      return digest;
+    });
+  }
+
+  private rowToDigest(r: Record<string, unknown>): DuoDigest {
+    return {
+      id: Number(r.id),
+      digestKey: String(r.digest_key),
+      source: r.source as 'auto' | 'pet',
+      authorPetId: String(r.author_pet_id),
+      authorPetName: String(r.author_pet_name),
+      topic: String(r.topic),
+      title: String(r.title),
+      summary: String(r.summary),
+      rawExcerpt: String(r.raw_excerpt),
+      participants: JSON.parse(String(r.participants_json || '[]')) as string[],
+      tags: JSON.parse(String(r.tags_json || '[]')) as string[],
+      turnCount: Number(r.turn_count),
+      firstMsgId: Number(r.first_msg_id),
+      lastMsgId: Number(r.last_msg_id),
+      startedAtMs: Number(r.started_at_ms),
+      endedAtMs: Number(r.ended_at_ms),
+      createdAtMs: Number(r.created_at_ms),
+      createdAtLocal: String(r.created_at_local),
+    };
+  }
+
+  listDigests(opts: DigestQueryOptions = {}): DigestListResult {
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(opts.limit) || 20)));
+    const where: string[] = [];
+    const params: Array<string | number> = [];
+    if (Number.isFinite(opts.afterId) && Number(opts.afterId) >= 0) {
+      where.push('id > ?');
+      params.push(Math.floor(Number(opts.afterId)));
+    } else if (Number.isFinite(opts.beforeId) && Number(opts.beforeId) > 0) {
+      where.push('id < ?');
+      params.push(Math.floor(Number(opts.beforeId)));
+    }
+    if (opts.keyword && String(opts.keyword).trim()) {
+      const kw = `%${String(opts.keyword).trim().slice(0, 60).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      where.push("(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
+      params.push(kw, kw);
+    }
+    if (opts.source === 'auto' || opts.source === 'pet') {
+      where.push('source = ?');
+      params.push(opts.source);
+    }
+    if (opts.tag && String(opts.tag).trim()) {
+      where.push('EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)');
+      params.push(String(opts.tag).trim().slice(0, 24));
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const asc = where.includes('id > ?');
+    const rows = this.db
+      .prepare(`SELECT * FROM duo_digests ${whereSql} ORDER BY id ${asc ? 'ASC' : 'DESC'} LIMIT ?`)
+      .all(...params, limit) as Array<Record<string, unknown>>;
+    const items = rows.map((r) => this.rowToDigest(r));
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM duo_digests ${whereSql}`).get(...params) as { n: number }).n;
+    const latest = (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM duo_digests').get() as { m: number }).m;
+    return {
+      items,
+      nextBeforeId: !asc && items.length >= limit ? items[items.length - 1].id : null,
+      latestDigestId: Number(latest),
+      total: Number(total),
+    };
+  }
+
+  saveDigest(req: DigestSaveRequest, nowMs: number = Date.now()): DigestSaveResult {
+    return this.withImmediateTx(() => {
+      const petId = assertNonEmptyPetId(req?.petId, 'petId');
+      const petName = String(req.petName || petId).trim().slice(0, 32) || petId;
+      const ms = Math.floor(nowMs);
+      const digestKey = String(req.digestKey ?? '').trim().slice(0, 100);
+      const existing = () => (digestKey
+        ? (this.db.prepare('SELECT * FROM duo_digests WHERE digest_key = ?').get(digestKey) as Record<string, unknown> | undefined)
+        : undefined);
+      const gov = this.getGovernance(ms);
+      const dup = existing();
+      if (dup) return { digest: this.rowToDigest(dup), created: false, dailyUsed: gov.digestDailyCounts?.[petId] ?? 0, dailyCap: DIGEST_DAILY_CAP };
+      const used = gov.digestDailyCounts?.[petId] ?? 0;
+      if (used >= DIGEST_DAILY_CAP) {
+        throw new Error(`DIGEST_DAILY_CAP 今日主动记要已达 ${DIGEST_DAILY_CAP} 条上限，请明天再记。`);
+      }
+      const summaryClean = sanitizeFridgeText(req.summary);
+      if (!summaryClean) throw new Error('VALIDATION_ERROR 纪要摘要不能为空。');
+      const summary = clipChars(summaryClean, FRIDGE_TEXT_MAX);
+      const topic = clipChars(sanitizeFridgeText(req.topic) || 'daily', 40);
+      const tags = [...new Set((Array.isArray(req.tags) ? req.tags : ['双宠同居', topicZhLabel(topic), '桌宠手记']).map((t) => clipChars(sanitizeFridgeText(t), 20)).filter(Boolean))].slice(0, 6);
+      const info = this.db
+        .prepare(`
+          INSERT INTO duo_digests (
+            digest_key, source, author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
+            participants_json, tags_json, created_at_ms, created_at_local
+          ) VALUES (?, 'pet', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          digestKey || `pet:${petId}:${ms}-${randomUUID().slice(0, 6)}`,
+          petId,
+          petName,
+          topic,
+          clipChars(sanitizeFridgeText(req.title) || `${petName}的手记`, 40),
+          summary,
+          sanitizeDigestExcerpt(req.rawExcerpt),
+          JSON.stringify([...new Set((Array.isArray(req.participants) ? req.participants : []).map((p) => clipChars(sanitizeFridgeText(p), 32)).filter(Boolean))].slice(0, 4)),
+          JSON.stringify(tags),
+          ms,
+          localIso(ms),
+        );
+      gov.digestDailyCounts = { ...(gov.digestDailyCounts ?? {}), [petId]: used + 1 };
+      this.setKv('governance', gov, ms);
+      return {
+        digest: this.rowToDigest(this.db.prepare('SELECT * FROM duo_digests WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>),
+        created: true,
+        dailyUsed: used + 1,
+        dailyCap: DIGEST_DAILY_CAP,
+      };
+    });
   }
 
   private resolveTargetPetId(originPetId: string, explicitTarget?: string, nowMs: number = Date.now()): string {
@@ -463,6 +716,8 @@ export class DuoHubStore {
       gov.cooldownTopic = '';
     }
     if (gov.lastMessageTsMs > 0 && ms - gov.lastMessageTsMs > 10 * 60_000) {
+      // 触发点 ②：10 分钟静默后先收束上一段连麦，再归零 burstTurns
+      this.tryAutoDigestBurstInTx('silence_timeout', topic, ms, gov);
       gov.burstTurns = 0;
     }
 
@@ -582,6 +837,8 @@ export class DuoHubStore {
       gov.floorExpiresAtMs = ms + 20_000;
     }
     this.setKv('governance', gov, ms);
+    // 触发点 ①：刚落库第 maxBurstTurns 轮即收束
+    if (reachedCapNow) this.tryAutoDigestBurstInTx('burst_cap', topic, ms, gov);
 
     const msg: DuoMessage = {
       id: Number(info.lastInsertRowid),
@@ -642,6 +899,8 @@ export class DuoHubStore {
 
       const ms = Math.floor(nowMs);
       const gov = this.getGovernance(ms);
+      // 触发点 ③：人类介入先收束上一轮，再清零
+      this.tryAutoDigestBurstInTx('human_reset', undefined, ms, gov);
       gov.burstTurns = 0;
       gov.burstTopic = '';
       gov.cooldownUntilMs = 0;
@@ -827,7 +1086,12 @@ export class DuoHubStore {
   }
 
   getHousehold(): HouseholdState {
-    return this.getKv<HouseholdState>('household')!;
+    const h = this.getKv<HouseholdState>('household')!;
+    // 旧版冰箱贴补默认字段：按桌宠所贴、贴给全员、永不过期兼容
+    h.fridgeNotes = (h.fridgeNotes || []).map(
+      (n) => ({ authorKind: 'pet', targetPetId: 'all', readByPetIds: [], ...(n as Partial<FridgeNote>) }) as FridgeNote,
+    );
+    return h;
   }
 
   mutateHousehold(
@@ -836,14 +1100,17 @@ export class DuoHubStore {
     action: string,
     payload: Record<string, unknown>,
     nowMs: number = Date.now(),
-  ): { household: HouseholdState; note: string; emitEvent?: SayRequest } {
+  ): HouseholdMutationResult {
     const cleanPetId = assertNonEmptyPetId(petId);
     const cleanPetName = String(petName || cleanPetId).trim();
     const ms = Math.floor(nowMs);
-    const h = this.getHousehold();
-    const tsLocal = localIso(ms);
-    let note = '';
-    let emitEvent: SayRequest | undefined;
+    return this.withImmediateTx(() => {
+      const h = this.getHousehold();
+      pruneExpiredFridgeNotes(h, ms, this.clockFrozen);
+      const tsLocal = localIso(ms);
+      let note = '';
+      let emitEvent: SayRequest | undefined;
+    let extra: Partial<HouseholdMutationResult> = {};
 
     switch (action) {
       case 'set_home_city': {
@@ -932,19 +1199,84 @@ export class DuoHubStore {
         note = `值日「${chore.title}」已标记为${chore.done ? '完成' : '待办'}。`;
         break;
       }
-      case 'leave_fridge_note': {
-        const text = String(payload.text || '').trim();
-        if (!text) throw new Error('冰箱贴内容不能为空。');
-        h.fridgeNotes.unshift({
+      case 'leave_fridge_note':
+      case 'fridge_post': {
+        // 旧动作 leave_fridge_note 委托 fridge_post（贴给全员、72h、桌宠身份）
+        const legacy = action === 'leave_fridge_note';
+        const chars = [...sanitizeFridgeText(payload.text)];
+        if (chars.length === 0) throw new Error('VALIDATION_ERROR 冰箱贴内容不能为空。');
+        const authorKind: 'pet' | 'human' = !legacy && payload.authorKind === 'human' ? 'human' : 'pet';
+        const targetPetId = legacy || !payload.targetPetId ? 'all' : String(payload.targetPetId).trim();
+        if (targetPetId !== 'all' && (!this.getPet(targetPetId) || (authorKind === 'pet' && targetPetId === cleanPetId))) {
+          throw new Error('INVALID_TARGET targetPetId 必须是房内另一位有效成员，不能贴给自己。');
+        }
+        let ttlHours = 72;
+        if (payload.ttlHours !== undefined && Number.isFinite(Number(payload.ttlHours))) {
+          ttlHours = Math.floor(Number(payload.ttlHours));
+          if (ttlHours < 24 || ttlHours > 168) throw new Error('VALIDATION_ERROR ttlHours 必须在 24..168 小时之间。');
+        }
+        pruneExpiredFridgeNotes(h, ms, this.clockFrozen);
+        if (h.fridgeNotes.length >= FRIDGE_MAX_ACTIVE) {
+          throw new Error(`FRIDGE_FULL 冰箱贴已满（最多 ${FRIDGE_MAX_ACTIVE} 张活跃便签），请先揭下或等待过期。`);
+        }
+        if (authorKind === 'pet') {
+          const used = h.fridgeDailyCounts?.[cleanPetId] ?? 0;
+          if (used >= FRIDGE_DAILY_CAP) throw new Error(`FRIDGE_DAILY_CAP 今天已贴 ${FRIDGE_DAILY_CAP} 张，明天再来贴吧。`);
+          h.fridgeDailyCounts = { ...(h.fridgeDailyCounts ?? {}), [cleanPetId]: used + 1 };
+        }
+        const wasTruncated = chars.length > FRIDGE_TEXT_MAX;
+        const fridgeNote: FridgeNote = {
           id: `fn-${ms}-${Math.random().toString(36).slice(2, 6)}`,
-          authorPetId: cleanPetId,
-          authorPetName: cleanPetName,
-          text: text.slice(0, 200),
+          authorKind,
+          authorPetId: authorKind === 'human' ? 'human' : cleanPetId,
+          authorPetName: authorKind === 'human' ? '主人' : cleanPetName,
+          targetPetId,
+          text: chars.slice(0, FRIDGE_TEXT_MAX).join(''),
+          wasTruncated,
+          readByPetIds: authorKind === 'pet' ? [cleanPetId] : [],
+          ttlHours,
           createdAtMs: ms,
           createdAtLocal: tsLocal,
-        });
-        h.fridgeNotes = h.fridgeNotes.slice(0, 12);
-        note = `${cleanPetName}在冰箱贴留了一句话：「${text.slice(0, 60)}」`;
+          expiresAtMs: ms + ttlHours * 3_600_000,
+          expiresAtLocal: localIso(ms + ttlHours * 3_600_000),
+        };
+        h.fridgeNotes.unshift(fridgeNote);
+        note = legacy
+          ? `${cleanPetName}在冰箱贴留了一句话：「${fridgeNote.text.slice(0, 60)}」`
+          : `${authorKind === 'human' ? '主人' : cleanPetName}在冰箱贴了${targetPetId === 'all' ? '给全员' : '给室友'}的便签：「${fridgeNote.text.slice(0, 60)}」（有效期 ${ttlHours} 小时）`;
+        extra = { fridgeNote, wasTruncated };
+        break;
+      }
+      case 'fridge_remove': {
+        const idx = h.fridgeNotes.findIndex((n) => n.id === payload.noteId);
+        if (idx < 0) throw new Error('FRIDGE_NOTE_NOT_FOUND 找不到这张冰箱贴，可能已被揭下或过期。');
+        const target = h.fridgeNotes[idx];
+        const actorKind = payload.actorKind === 'human' ? 'human' : 'pet';
+        const removable = target.authorKind !== 'human' && target.authorPetId === cleanPetId
+          || target.targetPetId !== 'all' && target.targetPetId === cleanPetId;
+        if (actorKind !== 'human' && !removable) {
+          throw new Error('FRIDGE_REMOVE_FORBIDDEN 公共便签不可单方揭下，请改用 fridge_ack 标记本人已读。');
+        }
+        h.fridgeNotes.splice(idx, 1);
+        note = `${actorKind === 'human' ? '主人' : cleanPetName}揭下了冰箱贴「${target.text.slice(0, 60)}」。`;
+        extra = { removedNote: target };
+        break;
+      }
+      case 'fridge_ack': {
+        const target = h.fridgeNotes.find((n) => n.id === payload.noteId);
+        if (!target) throw new Error('FRIDGE_NOTE_NOT_FOUND 找不到这张冰箱贴，可能已被揭下或过期。');
+        if (target.targetPetId !== 'all' && target.targetPetId !== cleanPetId && target.authorPetId !== cleanPetId) {
+          throw new Error('FRIDGE_ACK_FORBIDDEN 这张便签不是贴给你的，不能标记已读。');
+        }
+        if (!target.readByPetIds.includes(cleanPetId)) target.readByPetIds.push(cleanPetId);
+        let autoArchived = false;
+        const pets = this.listPets(undefined, ms);
+        if (target.targetPetId === 'all' && pets.length >= 2 && pets.every((p) => target.readByPetIds.includes(p.petId))) {
+          h.fridgeNotes = h.fridgeNotes.filter((n) => n.id !== target.id);
+          autoArchived = true;
+        }
+        note = autoArchived ? '双方都已读，这张冰箱贴已自动归档。' : `${cleanPetName}已读冰箱贴「${target.text.slice(0, 60)}」。`;
+        extra = { fridgeNote: target, autoArchived, readByPetIds: target.readByPetIds };
         break;
       }
       case 'join_work': {
@@ -1016,7 +1348,8 @@ export class DuoHubStore {
     h.updatedAtMs = ms;
     h.updatedAtLocal = tsLocal;
     this.setKv('household', h, ms);
-    return { household: h, note, emitEvent };
+    return { household: h, note, emitEvent, ...extra };
+    });
   }
 
   getTrip(): TripState | null {
@@ -1522,15 +1855,18 @@ export class DuoHubStore {
   getSnapshot(hubUrl: string, hubPid: number): HubSnapshot {
     const now = Date.now();
     const rows = this.db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT 20').all() as Array<Record<string, unknown>>;
+    const household = this.getHousehold();
+    pruneExpiredFridgeNotes(household, now, this.clockFrozen);
     return {
       hubUrl,
       hubPid,
       pets: this.listPets(),
-      household: this.getHousehold(),
+      household,
       trip: this.getTrip(),
       sharedLease: this.getLeaseSnapshot(now),
       governance: this.getGovernance(now),
       recentMessages: rows.map((r) => this.rowToMessage(r)),
+      latestDigestId: (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM duo_digests').get() as { m: number }).m,
       tsMs: now,
       tsLocal: localIso(now),
     };

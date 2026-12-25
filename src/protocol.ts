@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type DuoMode = 'local' | 'cloud';
@@ -117,11 +117,42 @@ export interface ChoreItem {
 
 export interface FridgeNote {
   id: string;
+  /** 旧数据缺省按 'pet' 解析。 */
+  authorKind: 'pet' | 'human';
+  /** 人类贴签填 'human'，桌宠贴签填 petId。 */
   authorPetId: string;
   authorPetName: string;
+  /** 'all' 或指定成员 petId（旧数据缺省视作 'all'）。 */
+  targetPetId: string;
+  /** 清洗后 <= 120 字。 */
   text: string;
+  wasTruncated?: boolean;
+  /** 已 ack 成员 petId 列表（桌宠作者创建时自动含自身）。 */
+  readByPetIds: string[];
+  /** 24..168，默认 72；旧数据缺省表示永不过期。 */
+  ttlHours?: number;
   createdAtMs: number;
   createdAtLocal: string;
+  /** 旧数据无此字段按永不过期兼容。 */
+  expiresAtMs?: number;
+  expiresAtLocal?: string;
+}
+
+export interface HouseholdState {
+  homeCity: string;
+  sharedSavings: number;
+  lastMealByPetId: string;
+  lastMealTitle: string;
+  lastMealAtLocal: string;
+  sharedPantry: PantryItem[];
+  choreBoard: ChoreItem[];
+  fridgeNotes: FridgeNote[];
+  workVisits?: WorkVisitRecord[];
+  /** 单宠每日贴签限额（仅统计 authorKind === 'pet'）。 */
+  fridgeDailyDate?: string;
+  fridgeDailyCounts?: Record<string, number>;
+  updatedAtMs: number;
+  updatedAtLocal: string;
 }
 
 export interface WorkVisitRecord {
@@ -291,7 +322,98 @@ export interface GovernanceState {
   blockedEchoCount: number;
   blockedRepeatCount: number;
   ttsDelayedCount: number;
+  /** 最近一次已被收束进纪要的最大 messages.id。 */
+  lastDigestMsgId?: number;
+  /** 单宠每日主动记要次数（上限 6/日）。 */
+  digestDailyDate?: string;
+  digestDailyCounts?: Record<string, number>;
 }
+
+export interface DuoDigest {
+  id: number;
+  digestKey: string;
+  source: 'auto' | 'pet';
+  authorPetId: string;
+  authorPetName: string;
+  topic: string;
+  title: string;
+  summary: string;
+  rawExcerpt: string;
+  participants: string[];
+  tags: string[];
+  turnCount: number;
+  firstMsgId: number;
+  lastMsgId: number;
+  startedAtMs: number;
+  endedAtMs: number;
+  createdAtMs: number;
+  createdAtLocal: string;
+}
+
+export type DigestReason = 'burst_cap' | 'silence_timeout' | 'human_reset' | 'manual_close';
+
+export interface DigestQueryOptions {
+  limit?: number;
+  beforeId?: number;
+  afterId?: number;
+  keyword?: string;
+  source?: 'all' | 'auto' | 'pet';
+  tag?: string;
+}
+
+export interface DigestListResult {
+  items: DuoDigest[];
+  nextBeforeId: number | null;
+  latestDigestId: number;
+  total: number;
+}
+
+export interface DigestSaveRequest {
+  petId: string;
+  petName: string;
+  title?: string;
+  summary: string;
+  rawExcerpt?: string;
+  topic?: string;
+  tags?: string[];
+  digestKey?: string;
+  participants?: string[];
+}
+
+export interface DigestSaveResult {
+  digest: DuoDigest;
+  created: boolean;
+  dailyUsed: number;
+  dailyCap: number;
+}
+
+export interface ClockRollbackAlert {
+  active: boolean;
+  detectedAtMs: number;
+  prevAtMs: number;
+  observedAtMs: number;
+  deltaMs: number;
+}
+
+/** 实例私有运行时元数据（<dataDir>/duo-runtime-meta.json，绝不写入共享 Hub 或云端）。 */
+export interface DuoRuntimeMeta {
+  schemaVersion: 1;
+  last_tick_at_ms: number;
+  clock_rollback_alert: ClockRollbackAlert | null;
+  /** FIFO 上限 500，防重复追加 duo-digest.jsonl。 */
+  syncedDigestKeys: string[];
+  lastSyncedDigestId: number;
+  /** 防重复推同一批未读冰箱贴快照。 */
+  lastFridgeUnreadSig: string;
+}
+
+export const FRIDGE_TEXT_MAX = 120;
+export const FRIDGE_MAX_ACTIVE = 8;
+export const FRIDGE_DAILY_CAP = 5;
+export const DIGEST_DAILY_CAP = 6;
+export const DIGEST_SYNCED_KEYS_MAX = 500;
+/** 时钟回拨容差：倒退超过 60 秒才判定回拨。 */
+export const CLOCK_ROLLBACK_TOLERANCE_MS = 60_000;
 
 export interface HubSnapshot {
   hubUrl: string;
@@ -304,6 +426,8 @@ export interface HubSnapshot {
   sharedLease?: import('./shared-lease.ts').SharedLeaseSnapshot | null;
   governance: GovernanceState;
   recentMessages: DuoMessage[];
+  /** 轻量整数：最新纪要 id，供客户端增量拉取（不把纪要正文塞进快照）。 */
+  latestDigestId?: number;
   tsMs: number;
   tsLocal: string;
 }
@@ -331,7 +455,10 @@ export interface IDuoHubClient {
   humanSay(req: HumanSayRequest): Promise<HumanSayResult>;
   /** 按时间升序的统一对话流（含人类发言与双宠回复）。 */
   humanFeed(limit?: number): Promise<{ items: DuoMessage[] }>;
-  resetBurst(): Promise<GovernanceState>;
+  /** 清空连麦熔断与冷却；缺省先把本轮收束为纪要（saveDigest: false 可跳过）。 */
+  resetBurst(opts?: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' }): Promise<GovernanceState & { digest?: DuoDigest | null }>;
+  listDigests(opts?: DigestQueryOptions): Promise<DigestListResult>;
+  saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult>;
   updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState>;
   inbox(petId: string, scope: InboxScope, unreadOnly?: boolean, limit?: number, excludeQuiet?: boolean): Promise<{ items: DuoMessage[] }>;
   markReadByIds(petId: string, messageIds: readonly number[]): Promise<{ updated: number }>;
@@ -340,7 +467,16 @@ export interface IDuoHubClient {
     petName: string,
     action: string,
     payload: Record<string, unknown>,
-  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }>;
+  ): Promise<{
+    household: HouseholdState;
+    note: string;
+    sayResult?: SayResult | null;
+    fridgeNote?: FridgeNote | null;
+    wasTruncated?: boolean;
+    removedNote?: FridgeNote | null;
+    autoArchived?: boolean;
+    readByPetIds?: string[];
+  }>;
   mutateTrip(
     petId: string,
     petName: string,
@@ -557,4 +693,229 @@ export function writeMergedTripDiaries(diariesDir: string, trip: TripState, targ
     lastFilePath = filePath;
   }
   return lastFilePath;
+}
+
+/** 冰箱贴/纪要防注入清洗：去 <<< >>> 与控制字符，压成单行。 */
+export function sanitizeFridgeText(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/<<<|>>>/g, ' ')
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** 纪要摘录清洗：保留换行分隔，每行单独清洗，<= 550 字。 */
+export function sanitizeDigestExcerpt(raw: unknown): string {
+  return String(raw ?? '')
+    .split(/\r?\n/)
+    .map((line) => sanitizeFridgeText(line))
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 550);
+}
+
+export function clipChars(s: string, max: number): string {
+  const arr = [...s];
+  return arr.length > max ? arr.slice(0, max).join('') : s;
+}
+
+const TOPIC_ZH_LABELS: Record<string, string> = {
+  daily: '日常',
+  chat: '闲聊',
+  meal_ready: '开饭',
+  work_drop_in: '探班',
+  trip: '结伴出行',
+  human_say: '主人发话',
+};
+
+export function topicZhLabel(topic: string): string {
+  const head = String(topic || 'daily').trim().split(':')[0] || 'daily';
+  return TOPIC_ZH_LABELS[head] ?? clipChars(head, 16);
+}
+
+export function isExpiredFridgeNote(n: FridgeNote, nowMs: number): boolean {
+  return typeof n.expiresAtMs === 'number' && n.expiresAtMs > 0 && n.expiresAtMs <= nowMs;
+}
+
+/** 面向 myId 且尚未读的有效便签（不含自己贴的；兼容旧数据缺省字段）。 */
+export function isUnreadFridgeNote(n: FridgeNote, myId: string, nowMs: number): boolean {
+  return (
+    !isExpiredFridgeNote(n, nowMs)
+    && (n.targetPetId === 'all' || n.targetPetId === myId)
+    && !(n.authorKind !== 'human' && n.authorPetId === myId)
+    && !(n.readByPetIds || []).includes(myId)
+  );
+}
+
+/** 读写 household 前清理过期便签并按自然日重置贴签日额；回拨冻结时两者都不动。 */
+export function pruneExpiredFridgeNotes(h: HouseholdState, nowMs: number, frozen = false): boolean {
+  if (frozen) return false;
+  let changed = false;
+  const today = localDateKey(nowMs);
+  if (h.fridgeDailyDate !== today) {
+    h.fridgeDailyDate = today;
+    h.fridgeDailyCounts = {};
+    changed = true;
+  }
+  if (h.fridgeNotes.some((n) => isExpiredFridgeNote(n, nowMs))) {
+    h.fridgeNotes = h.fridgeNotes.filter((n) => !isExpiredFridgeNote(n, nowMs));
+    changed = true;
+  }
+  return changed;
+}
+
+export interface DigestSourceMessage {
+  id: number;
+  originPetId: string;
+  originPetName: string;
+  originKind?: OriginKind;
+  topic: string;
+  text: string;
+  tsMs: number;
+}
+
+/** 自动收束纯规则（0 LLM）：有效轮次 < 2 不出纪要。 */
+export function buildAutoDigestDraft(
+  msgs: readonly DigestSourceMessage[],
+  opts: { reason: DigestReason; topicHint?: string; nowMs: number },
+): { draft: Omit<DuoDigest, 'id'> | null; lastMsgId: number } {
+  // 静默/重置触发时只取尾部连续连麦段（相邻间隔 <= 10 分钟）
+  let window = msgs;
+  if (opts.reason !== 'burst_cap') {
+    let start = msgs.length;
+    while (start > 0 && (start === msgs.length || msgs[start].tsMs - msgs[start - 1].tsMs <= 10 * 60_000)) start -= 1;
+    window = msgs.slice(start);
+  }
+  const valid: DigestSourceMessage[] = [];
+  let prev: DigestSourceMessage | undefined;
+  for (const m of window) {
+    if (!m.text.trim()) continue;
+    if (prev && prev.originPetId === m.originPetId && charNgramJaccard(m.text, prev.text) > 0.65) continue;
+    valid.push(m);
+    prev = m;
+  }
+  const lastSeen = window[window.length - 1];
+  const lastMsgId = lastSeen ? lastSeen.id : 0;
+  if (valid.length < 2) return { draft: null, lastMsgId };
+
+  const first = valid[0];
+  const last = valid[valid.length - 1];
+  const topic = first.topic || opts.topicHint || 'daily';
+  const participants = [...new Set(valid.map((m) => m.originPetName).filter(Boolean))];
+  const hhmm = (ms: number) => {
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const topicLabel = topicZhLabel(topic);
+  const hasHuman = valid.some((m) => m.originKind === 'human' || m.originPetId === 'human');
+  return {
+    lastMsgId: last.id,
+    draft: {
+      digestKey: `auto:${topic}:${first.id}-${last.id}`,
+      source: 'auto',
+      authorPetId: '',
+      authorPetName: '',
+      topic,
+      title: clipChars(`${participants.slice(0, 2).join('与')}·${topicLabel}`, 40),
+      summary: clipChars(
+        `[${hhmm(first.tsMs)}-${hhmm(last.tsMs)}·${valid.length}轮] ${first.originPetName}「${clipChars(first.text, 36)}」→ ${last.originPetName}「${clipChars(last.text, 36)}」`,
+        FRIDGE_TEXT_MAX,
+      ),
+      rawExcerpt: clipChars(
+        valid.map((m) => `${m.originPetName}：${clipChars(sanitizeFridgeText(m.text), 100)}`).join('\n'),
+        550,
+      ),
+      participants,
+      tags: [...new Set(['双宠同居', topicLabel, '自动收束', ...(hasHuman ? ['主人参与'] : [])])].slice(0, 6),
+      turnCount: valid.length,
+      firstMsgId: first.id,
+      lastMsgId: last.id,
+      startedAtMs: first.tsMs,
+      endedAtMs: last.tsMs,
+      createdAtMs: opts.nowMs,
+      createdAtLocal: localIso(opts.nowMs),
+    },
+  };
+}
+
+export const DUO_RUNTIME_META_FILE = 'duo-runtime-meta.json';
+export const DUO_DIGEST_INBOX_FILE = 'duo-digest.jsonl';
+
+export function loadDuoRuntimeMeta(dataDir: string): DuoRuntimeMeta {
+  const base: DuoRuntimeMeta = {
+    schemaVersion: 1,
+    last_tick_at_ms: 0,
+    clock_rollback_alert: null,
+    syncedDigestKeys: [],
+    lastSyncedDigestId: 0,
+    lastFridgeUnreadSig: '',
+  };
+  try {
+    const raw = JSON.parse(readFileSync(join(dataDir, DUO_RUNTIME_META_FILE), 'utf8')) as Partial<DuoRuntimeMeta> | null;
+    if (!raw || typeof raw !== 'object') return base;
+    return {
+      ...base,
+      ...raw,
+      clock_rollback_alert: raw.clock_rollback_alert && typeof raw.clock_rollback_alert === 'object' ? raw.clock_rollback_alert : null,
+      syncedDigestKeys: Array.isArray(raw.syncedDigestKeys) ? raw.syncedDigestKeys.filter((k) => typeof k === 'string') : [],
+    };
+  } catch {
+    return base;
+  }
+}
+
+export function saveDuoRuntimeMeta(dataDir: string, meta: DuoRuntimeMeta): void {
+  mkdirSync(dataDir, { recursive: true });
+  writeFileAtomic(join(dataDir, DUO_RUNTIME_META_FILE), JSON.stringify(meta, null, 2));
+}
+
+/** 与 keepsake-memory ingestOpenJsonlInbox 对齐的单行记录（sourceKey = digestKey 保证幂等）。 */
+export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown> {
+  const fallbackTag = d.source === 'auto' ? '自动收束' : '桌宠手记';
+  const tags = [...new Set(d.tags.length ? d.tags : ['双宠同居', topicZhLabel(d.topic), fallbackTag])]
+    .map((t) => clipChars(sanitizeFridgeText(t), 20))
+    .filter(Boolean)
+    .slice(0, 6);
+  const rec: Record<string, unknown> = {
+    sourceWorld: 'duo-digest',
+    kind: 'episodic',
+    summary: clipChars(sanitizeFridgeText(d.title ? `${d.title}：${d.summary}` : d.summary), FRIDGE_TEXT_MAX),
+    rawQuote: sanitizeDigestExcerpt(d.rawExcerpt),
+    tags,
+    importance: d.source === 'auto' ? 5 : 6,
+    tsMs: d.createdAtMs,
+    sourceKey: d.digestKey,
+  };
+  // 单行 UTF-8 严格 <= 2KB：超限时对半削减摘录
+  while (rec.rawQuote && Buffer.byteLength(JSON.stringify(rec), 'utf8') > 2048) {
+    rec.rawQuote = String(rec.rawQuote).slice(0, Math.floor(String(rec.rawQuote).length / 2));
+  }
+  return rec;
+}
+
+const isSymlink = (p: string): boolean => {
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * 各实例只向自己私有的 <dataDir>/keepsake-inbox/duo-digest.jsonl 整行追加（单次 appendFileSync，
+ * 绝不全量重写，避免破坏 keepsake-memory 的 byte offset 游标）；目录或文件是符号链接时拒绝写入。
+ */
+export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDigest[]): number {
+  const inboxDir = join(dataDir, 'keepsake-inbox');
+  const fp = join(inboxDir, DUO_DIGEST_INBOX_FILE);
+  if (isSymlink(dataDir) || isSymlink(inboxDir) || isSymlink(fp)) {
+    throw new Error('keepsake-inbox 或 duo-digest.jsonl 是符号链接，已拒绝写入。');
+  }
+  mkdirSync(inboxDir, { recursive: true });
+  let written = 0;
+  for (const d of digests) {
+    appendFileSync(fp, `${JSON.stringify(buildDuoDigestInboxRecord(d))}\n`, 'utf8');
+    written += 1;
+  }
+  return written;
 }

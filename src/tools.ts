@@ -106,7 +106,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_household',
       description:
-        'Update shared household state in the Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, leave a fridge note, drop by/help a roommate who is out working (join_work), or update home city.',
+        'Update shared household state in the Hub: add ingredients to shared pantry, cook a meal (emits meal_ready event), deposit shared travel savings, toggle chores, drop by/help a roommate who is out working (join_work), or update home city. Fridge notes belong to the duo_fridge tool; leave_fridge_note is kept only for backward compatibility.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -260,6 +260,115 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
         en: 'Negotiate and manage shared housing lease & split rent (propose, counter, accept, cancel, dissolve, repay_advance).',
       },
     },
+    {
+      name: 'duo_fridge',
+      description:
+        'Manage living-room fridge notes shared with the roommate and owner (post, list, remove, ack). Notes are sanitized and capped at 120 chars (TTL 24-168h, default 72h; max 8 active notes; max 5 posts per pet per day). For notes targeting "all", a non-author companion must use action="ack" instead of action="remove"; once both companions acknowledge, the note archives automatically.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['post', 'list', 'remove', 'ack'],
+            description: 'Fridge note action: post, list, remove, or ack.',
+          },
+          text: {
+            type: 'string',
+            description: 'Note content for action="post" (max 120 chars; longer text is truncated with wasTruncated=true).',
+          },
+          targetPetId: {
+            type: 'string',
+            description: 'Target recipient for action="post": "all" (default) or the roommate petId.',
+          },
+          ttlHours: {
+            type: 'integer',
+            minimum: 24,
+            maximum: 168,
+            description: 'Expiry window in hours for action="post" (24-168, default 72).',
+          },
+          noteId: {
+            type: 'string',
+            description: 'Target fridge note ID for action="remove" or action="ack".',
+          },
+        },
+      },
+      tags: ['write', 'read', 'act'],
+      summary: {
+        zh: '管理客厅冰箱贴异步留言（贴便签、查看、标已读与按权限揭下）。',
+        en: 'Post, list, acknowledge, or remove shared living-room fridge notes.',
+      },
+    },
+    {
+      name: 'duo_digest',
+      description:
+        'Save or browse duo shared-life digests (save, list). Meaningful banter highlights can be saved manually (max 6 per pet per day, deduplicated by digestKey) alongside automatic Hub digests triggered on burst cap, silence, or round reset. Saved digests also append to local keepsake-inbox/duo-digest.jsonl.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['action'],
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['save', 'list'],
+            description: 'Digest action: save a new digest or list recent digests.',
+          },
+          title: {
+            type: 'string',
+            maxLength: 40,
+            description: 'Optional short title for action="save" (<=40 chars).',
+          },
+          summary: {
+            type: 'string',
+            maxLength: 180,
+            description: 'Concise digest summary for action="save" (stored <=120 chars).',
+          },
+          rawExcerpt: {
+            type: 'string',
+            maxLength: 550,
+            description: 'Optional brief dialogue excerpt for action="save" (<=550 chars).',
+          },
+          topic: {
+            type: 'string',
+            maxLength: 40,
+            description: 'Optional topic label (default "daily").',
+          },
+          tags: {
+            type: 'array',
+            maxItems: 6,
+            items: { type: 'string', maxLength: 20 },
+            description: 'Optional tags (<=6 items, each <=20 chars).',
+          },
+          digestKey: {
+            type: 'string',
+            maxLength: 100,
+            description: 'Optional idempotency key to avoid duplicate saves.',
+          },
+          keyword: {
+            type: 'string',
+            maxLength: 60,
+            description: 'Optional search keyword for action="list".',
+          },
+          source: {
+            type: 'string',
+            enum: ['all', 'auto', 'pet'],
+            description: 'Optional source filter for action="list" (default "all").',
+          },
+          limit: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 30,
+            description: 'Maximum digests to return for action="list" (1-30, default 10).',
+          },
+        },
+      },
+      tags: ['write', 'read'],
+      summary: {
+        zh: '保存或查阅双宠同居纪要（并自动同步至开放手账收件箱）。',
+        en: 'Save or list duo shared-life digests synced to keepsake-inbox.',
+      },
+    },
   ],
   events: [
     {
@@ -267,6 +376,22 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
       description: {
         zh: '收到室友通过 Hub（本机或云端房间）发来的消息、开饭提醒或结伴行程通知；按 wakeTier 自动分派实时唤醒或 piggyback 搭车投递。',
         en: 'Incoming roommate message, meal notice, or trip notification delivered by the Hub.',
+      },
+      trigger: 'piggyback',
+    },
+    {
+      type: 'duo.human_say',
+      description: {
+        zh: '主人在双宠同居群聊控制台发话（群聊广播或单独对你）；无视 digest 搭车档实时唤醒，可直接回复。',
+        en: 'Owner speaking in the duo chat console (group broadcast or direct); delivered immediately regardless of wake tier.',
+      },
+      trigger: 'debounce',
+    },
+    {
+      type: 'duo.fridge_note',
+      description: {
+        zh: '客厅冰箱贴动态：有待读的新便签，或室友已读/揭下了你留的便签；离线或低唤醒档时搭车顺口提。',
+        en: 'Fridge note activity: unread notes addressed to this companion, or a roommate acknowledging/removing a note this companion left.',
       },
       trigger: 'piggyback',
     },

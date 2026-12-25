@@ -33,12 +33,21 @@ import {
 import { connectOrSpawnHub, type DuoHubClient, type DuoHubServer } from './hub-server.ts';
 import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile } from './shared-lease.ts';
 import {
+  appendDuoDigestInbox,
+  CLOCK_ROLLBACK_TOLERANCE_MS,
+  DIGEST_SYNCED_KEYS_MAX,
+  isUnreadFridgeNote,
+  loadDuoRuntimeMeta,
   localIso,
   normalizeWakeTier,
+  saveDuoRuntimeMeta,
+  wrapHumanContent,
+  wrapRoommateContent,
   writeMergedTripDiaries,
   type CloudRoomInfo,
   type DuoMessage,
   type DuoMode,
+  type DuoRuntimeMeta,
   type HubSnapshot,
   type IDuoHubClient,
   type InboxScope,
@@ -188,12 +197,182 @@ export class DuoWorld implements World {
   private lastPolicySig = '';
   private syncedDiarySig = '';
   private stopped = false;
+  /** 实例私有运行时元数据：时钟回拨高水位、纪要同步游标、未读冰箱贴指纹。 */
+  private readonly runtimeMeta: DuoRuntimeMeta;
+  private runtimeMetaSavedAtMs = 0;
+  private freezeAnnounced = false;
+  private fridgePrimed = false;
+  private fridgePushGen = 0;
+  private fridgePendingSig = '';
+  /** 我所贴便签的已读指纹，用于发现室友已读/揭下。 */
+  private readonly myFridgeNotes = new Map<string, { sig: string; expiresAtMs?: number; text: string }>();
+  private readonly fridgeSelfActed = new Set<string>();
 
   constructor(opts: DuoWorldOptions) {
     this.opts = opts;
     this.cfg = opts.cfg ?? DUO_DEFAULTS();
     this.explicitPollMs = typeof opts.pollMs === 'number' && Number.isFinite(opts.pollMs);
     this.pollMs = Math.max(1000, opts.pollMs ?? 5000);
+    this.runtimeMeta = loadDuoRuntimeMeta(opts.dataDir);
+  }
+
+  /**
+   * 本机时钟回拨保护（纯实例私有，绝不写共享 Hub 库或云端）：倒退超过 60 秒即激活告警并冻结
+   * 自动过期/冷却清零/日额重置，期间绝不下调高水位；时间自然追平或人工确认后解除。
+   */
+  private checkClockRollback(nowMs: number): void {
+    const meta = this.runtimeMeta;
+    if (meta.clock_rollback_alert && nowMs >= meta.last_tick_at_ms) meta.clock_rollback_alert = null;
+    if (meta.last_tick_at_ms > 0 && nowMs < meta.last_tick_at_ms - CLOCK_ROLLBACK_TOLERANCE_MS) {
+      if (!meta.clock_rollback_alert) {
+        this.log?.warn(`双宠同居检测到系统时钟回拨约 ${Math.round((meta.last_tick_at_ms - nowMs) / 1000)} 秒，已冻结自动过期、冷却清零与日额重置，直到时间追平或人工确认。`);
+      }
+      meta.clock_rollback_alert = {
+        active: true,
+        detectedAtMs: meta.clock_rollback_alert?.detectedAtMs ?? nowMs,
+        prevAtMs: meta.last_tick_at_ms,
+        observedAtMs: nowMs,
+        deltaMs: meta.last_tick_at_ms - nowMs,
+      };
+      this.saveRuntimeMeta(nowMs, true);
+      return;
+    }
+    if (nowMs > meta.last_tick_at_ms) meta.last_tick_at_ms = nowMs;
+    this.saveRuntimeMeta(nowMs);
+  }
+
+  private saveRuntimeMeta(nowMs: number, force = false): void {
+    // 高水位每分钟才落盘一次，避免每 tick 写盘
+    if (!force && nowMs - this.runtimeMetaSavedAtMs < 60_000) return;
+    this.runtimeMetaSavedAtMs = nowMs;
+    try {
+      saveDuoRuntimeMeta(this.opts.dataDir, this.runtimeMeta);
+    } catch {
+      // ignore transient disk errors
+    }
+  }
+
+  /** 人工确认时间已校准：对齐高水位并原子落盘解除冻结。 */
+  private clearClockRollbackAlert(): void {
+    const nowMs = Date.now();
+    this.runtimeMeta.last_tick_at_ms = nowMs;
+    this.runtimeMeta.clock_rollback_alert = null;
+    this.saveRuntimeMeta(nowMs, true);
+  }
+
+  /** 把本实例的回拨冻结态告知本机 Hub（仅 Hub 内存，不落共享库）。 */
+  private async syncFreezeToHub(client: DuoHubClient): Promise<void> {
+    const frozen = Boolean(this.runtimeMeta.clock_rollback_alert);
+    if (frozen === this.freezeAnnounced) return;
+    await client.setClockRollbackFrozen(this.resolvePetId(), frozen);
+    this.freezeAnnounced = frozen;
+  }
+
+  /** 增量拉取新纪要，整行追加到本实例私有的 keepsake-inbox/duo-digest.jsonl（零 EventBus）。 */
+  private async syncDigestsToInbox(client: IDuoHubClient): Promise<void> {
+    const meta = this.runtimeMeta;
+    if ((this.lastSnapshot?.latestDigestId ?? 0) <= meta.lastSyncedDigestId) return;
+    const res = await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 20 });
+    const synced = new Set(meta.syncedDigestKeys);
+    appendDuoDigestInbox(this.opts.dataDir, res.items.filter((d) => !synced.has(d.digestKey)));
+    // FIFO 环缓冲：新键在前，最多保留 500 条
+    meta.syncedDigestKeys = [...new Set([...res.items.map((d) => d.digestKey), ...meta.syncedDigestKeys])].slice(0, DIGEST_SYNCED_KEYS_MAX);
+    meta.lastSyncedDigestId = res.items.length ? res.items[res.items.length - 1].id : res.latestDigestId;
+    this.saveRuntimeMeta(Date.now(), true);
+  }
+
+  /** 冰箱贴两条搭车通知：待读便签快照（投递时二次校验）与室友已读/揭下动态。 */
+  private pushFridgeSignals(snap: HubSnapshot): void {
+    if (!this.host || this.stopped) return;
+    const myId = this.resolvePetId();
+    const nowMs = Date.now();
+    const notes = snap.household?.fridgeNotes ?? [];
+    const unread = notes.filter((n) => isUnreadFridgeNote(n, myId, nowMs));
+    const sig = unread.map((n) => n.id).sort().join(',');
+    const me = snap.pets.find((p) => p.petId === myId);
+    // 刚上线首拍 / 睡眠免打扰 / 非 full 档搭车；在线清醒且 full 档有新贴入才即时投递
+    const piggyback = !this.fridgePrimed || !me || me.isSleeping || nowMs < me.handoffQuietUntilMs
+      || normalizeWakeTier(this.cfg.wakeTier) !== 'full';
+    this.fridgePrimed = true;
+    if (unread.length > 0 && sig !== this.runtimeMeta.lastFridgeUnreadSig && sig !== this.fridgePendingSig) {
+      const token = ++this.fridgePushGen;
+      this.fridgePendingSig = sig;
+      this.host.pushDeferred(
+        {
+          type: 'duo.fridge_note',
+          senderKey: 'duo:fridge:unread_snapshot',
+          meta: { instanceId: this.instanceId, kind: 'fridge_unread' },
+          render: () => {
+            // 同批更新的快照只投递最新一张
+            if (token !== this.fridgePushGen || this.stopped) return null;
+            // 二次校验：投递时重算有效未读，归零则不落库不投递
+            const list = (this.lastSnapshot?.household?.fridgeNotes ?? [])
+              .filter((n) => isUnreadFridgeNote(n, myId, Date.now()));
+            if (list.length === 0) {
+              this.fridgePendingSig = '';
+              return null;
+            }
+            this.fridgePendingSig = '';
+            this.runtimeMeta.lastFridgeUnreadSig = list.map((n) => n.id).sort().join(',');
+            this.saveRuntimeMeta(Date.now(), true);
+            const lines = list.map((n) => {
+              const from = n.authorKind === 'human' ? `主人「${n.authorPetName}」` : `室友「${n.authorPetName}」`;
+              const left = n.expiresAtMs ? `（剩约 ${Math.ceil((n.expiresAtMs - Date.now()) / 3_600_000)} 小时）` : '';
+              const body = n.authorKind === 'human'
+                ? wrapHumanContent(n.authorPetName, n.text)
+                : wrapRoommateContent(n.authorPetName, n.text);
+              return `- [${n.id}] ${from}贴给${n.targetPetId === 'all' ? '全员' : '你'}：${body}${left}`;
+            });
+            return [
+              `[冰箱贴] 客厅冰箱上有 ${list.length} 张待读便签：`,
+              ...lines,
+              '提示：贴给全员的公共便签不可单方揭下，请调用 duo_fridge(action="ack") 标记已读；只有本人所贴或单定向给自己的便签才能 remove。',
+            ].join('\n');
+          },
+        },
+        { trigger: piggyback ? 'piggyback' : 'debounce' },
+      );
+    }
+
+    // 室友已读 / 揭下我所贴的便签：单句观察搭车告知
+    const seen = new Set<string>();
+    let line = '';
+    for (const n of notes) {
+      if (n.authorKind === 'human' || n.authorPetId !== myId) continue;
+      const readSig = (n.readByPetIds || []).join(',');
+      const prev = this.myFridgeNotes.get(n.id);
+      if (prev && prev.sig !== readSig) {
+        const readers = (n.readByPetIds || [])
+          .filter((id) => id !== myId)
+          .map((id) => snap.pets.find((p) => p.petId === id)?.petName || '室友');
+        line = `[冰箱贴动态] 室友${readers.join('、')}已读了你留的便签（${n.text.slice(0, 20)}）。`;
+      }
+      this.myFridgeNotes.set(n.id, { sig: readSig, expiresAtMs: n.expiresAtMs, text: n.text });
+      seen.add(n.id);
+      if (line) break;
+    }
+    if (!line) {
+      for (const [id, prev] of this.myFridgeNotes) {
+        if (seen.has(id)) continue;
+        this.myFridgeNotes.delete(id);
+        if (this.fridgeSelfActed.delete(id)) continue;
+        if (!(prev.expiresAtMs && prev.expiresAtMs <= nowMs)) {
+          line = `[冰箱贴动态] 你留的便签（${prev.text.slice(0, 20)}）已不在冰箱上（双方已读自动归档，或被主人/室友揭下）。`;
+          break;
+        }
+      }
+    }
+    if (line) {
+      this.host.pushDeferred(
+        {
+          type: 'duo.fridge_note',
+          senderKey: 'duo:fridge:ack',
+          meta: { instanceId: this.instanceId, kind: 'fridge_ack' },
+          render: () => line,
+        },
+        { trigger: 'piggyback' },
+      );
+    }
   }
 
   private resolveMode(): DuoMode {
@@ -522,6 +701,11 @@ export class DuoWorld implements World {
     this.lastPolicySig = '';
     this.lastSyncedPetId = '';
     this.syncedDiarySig = '';
+    this.freezeAnnounced = false;
+    this.fridgePrimed = false;
+    this.fridgePendingSig = '';
+    this.myFridgeNotes.clear();
+    this.fridgeSelfActed.clear();
     this.clearDeliveryQueues();
     this.resetCloudBackoff();
     this.failedJoinCode = '';
@@ -756,6 +940,13 @@ export class DuoWorld implements World {
                 try {
                   const msg = JSON.parse(raw) as DuoMessage;
                   await this.handleIncomingMessage(msg, true);
+                } catch {
+                  // ignore malformed sse frame
+                }
+              } else if (currentEvent === 'state' && raw) {
+                // 冰箱贴变动（贴上/已读/揭下）立即刷新一次快照，让未读与动态及时被感知
+                try {
+                  if ((JSON.parse(raw) as { kind?: string }).kind === 'fridge') void this.tick().catch(() => {});
                 } catch {
                   // ignore malformed sse frame
                 }
@@ -1062,6 +1253,7 @@ export class DuoWorld implements World {
     if (this.stopped || !this.cfg.enabled || !this.host || gen !== this.runGen) return;
     const nowMs = Date.now();
     this.lastTickAt = nowMs;
+    this.checkClockRollback(nowMs);
 
     if (this.resolveMode() === 'cloud') {
       if (nowMs < this.cloudBackoffUntilMs) return;
@@ -1086,6 +1278,8 @@ export class DuoWorld implements World {
         this.lastSnapshot = pull.snapshot;
         this.lastPolicySig = policySig;
         this.lastSyncedPetId = proj.petId;
+        await this.syncDigestsToInbox(cloudClient).catch(() => {});
+        this.pushFridgeSignals(pull.snapshot);
         const cfgCode = this.resolveCloudRoomCode();
         if (pull.room && cfgCode && pull.room.inviteCode !== cfgCode) {
           this.lastHubError = `本宠当前仍在云端房间 ${pull.room.inviteCode}，如需改加 ${cfgCode} 请先在面板退出当前房间。`;
@@ -1161,6 +1355,8 @@ export class DuoWorld implements World {
         await client.removePet(this.lastSyncedPetId).catch(() => {});
       }
 
+      // 先把回拨冻结态告知 Hub，再同步/取快照，确保 Hub 本轮不做过期清理与日额重置
+      await this.syncFreezeToHub(client).catch(() => {});
       try {
         await client.syncPet(proj);
         this.lastSyncedPetId = proj.petId;
@@ -1182,6 +1378,8 @@ export class DuoWorld implements World {
       const snap = await client.snapshot();
       this.lastSnapshot = snap;
       this.lastHubError = '';
+      await this.syncDigestsToInbox(client).catch(() => {});
+      this.pushFridgeSignals(snap);
       this.syncAgreedTicketFrom(snap.trip, {
         pets: (snap.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName })),
       });
@@ -1432,6 +1630,8 @@ export class DuoWorld implements World {
         handler: async (args): Promise<ToolOutcome> => {
           const action = typeof args?.action === 'string' ? args.action.trim() : '';
           if (!action) return { text: '家庭操作失败：必须指定 action。', failed: true };
+          // 冰箱贴新动作只走 duo_fridge（那里硬编码桌宠身份），防止经此入口伪造 authorKind=human
+          if (/^fridge_/.test(action)) return { text: '冰箱贴请使用 duo_fridge 工具（post / list / remove / ack）。', failed: true };
           const client = await this.ensureClientForTool();
           if (!client) {
             return {
@@ -1530,6 +1730,121 @@ export class DuoWorld implements World {
             return { text: res.note, failed: !res.ok };
           } catch (err) {
             return { text: `合租操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
+          }
+        },
+      },
+      {
+        ...specMap.get('duo_fridge')!,
+        handler: async (args): Promise<ToolOutcome> => {
+          const action = typeof args?.action === 'string' ? args.action.trim() : '';
+          const client = await this.ensureClientForTool();
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在面板创建房间或用 8 位邀请码加入。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || '请检查配置。'}`,
+              failed: true,
+            };
+          }
+          const myId = this.resolvePetId();
+          try {
+            if (action === 'list') {
+              const snap = await client.snapshot();
+              this.lastSnapshot = snap;
+              const nowMs = Date.now();
+              const visible = (snap.household?.fridgeNotes ?? []).filter((n) => !(n.expiresAtMs && n.expiresAtMs <= nowMs));
+              if (visible.length === 0) return { text: '冰箱上现在没有便签。' };
+              const lines = visible.map((n) => {
+                const mine = n.authorKind !== 'human' && n.authorPetId === myId;
+                const readers = (n.readByPetIds || []).map((id) => snap.pets.find((p) => p.petId === id)?.petName || id);
+                return `- [${n.id}] ${n.authorKind === 'human' ? '主人' : `室友「${n.authorPetName}」`}贴给${n.targetPetId === 'all' ? '全员' : (mine ? '室友' : '你')}${mine ? '（你贴的）' : ''}：${n.text}（已读：${readers.length ? readers.join('、') : '暂无'}）`;
+              });
+              return { text: `冰箱贴（共 ${visible.length} 张）：\n${lines.join('\n')}` };
+            }
+            const petName = this.resolvePetName();
+            if (action === 'post') {
+              // authorKind 固定 pet：模型传入的任何 authorKind 都不采信，防伪造主人留言
+              const res = await client.mutateHousehold(myId, petName, 'fridge_post', {
+                text: args?.text,
+                targetPetId: typeof args?.targetPetId === 'string' ? args.targetPetId.trim() : undefined,
+                ttlHours: typeof args?.ttlHours === 'number' ? args.ttlHours : undefined,
+                authorKind: 'pet',
+              });
+              return { text: `${res.note}${res.wasTruncated ? '（超过 120 字，已截断）' : ''}` };
+            }
+            const noteId = typeof args?.noteId === 'string' ? args.noteId.trim() : '';
+            if (!noteId) return { text: `冰箱贴操作失败：${action} 需要提供 noteId。`, failed: true };
+            if (action === 'ack') {
+              const res = await client.mutateHousehold(myId, petName, 'fridge_ack', { noteId });
+              return { text: `${res.note}${res.autoArchived ? '（双方都已读，已自动归档）' : ''}` };
+            }
+            if (action === 'remove') {
+              // actorKind 固定 pet：仅本人所贴或单定向给自己的便签可揭下
+              const res = await client.mutateHousehold(myId, petName, 'fridge_remove', { noteId, actorKind: 'pet' });
+              this.fridgeSelfActed.add(noteId);
+              return { text: res.note };
+            }
+            return { text: '冰箱贴操作失败：action 必须是 post / list / remove / ack。', failed: true };
+          } catch (err) {
+            return { text: `冰箱贴操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
+          }
+        },
+      },
+      {
+        ...specMap.get('duo_digest')!,
+        handler: async (args): Promise<ToolOutcome> => {
+          const action = typeof args?.action === 'string' ? args.action.trim() : '';
+          const client = await this.ensureClientForTool();
+          if (!client) {
+            return {
+              text: this.resolveMode() === 'cloud' && !this.lastHubError
+                ? '云端同居尚未加入房间：请先在面板创建房间或用 8 位邀请码加入。'
+                : `双宠 Hub 暂未连上：${this.lastHubError || '请检查配置。'}`,
+              failed: true,
+            };
+          }
+          try {
+            if (action === 'list') {
+              const res = await client.listDigests({
+                keyword: typeof args?.keyword === 'string' ? args.keyword.trim() : undefined,
+                source: args?.source === 'auto' || args?.source === 'pet' ? args.source : undefined,
+                limit: typeof args?.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : undefined,
+              });
+              if (res.items.length === 0) return { text: '暂时没有符合条件的同居纪要。' };
+              const lines = res.items.map(
+                (d) => `- [${d.createdAtLocal.slice(0, 16).replace('T', ' ')}] ${d.source === 'auto' ? '自动收束' : '桌宠手记'} · ${d.title}：${d.summary}`,
+              );
+              return { text: `同居纪要（共 ${res.total} 条，显示 ${res.items.length} 条）：\n${lines.join('\n')}` };
+            }
+            if (action === 'save') {
+              const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
+              if (!summary) return { text: '记要失败：summary 不能为空。', failed: true };
+              const res = await client.saveDigest({
+                petId: this.resolvePetId(),
+                petName: this.resolvePetName(),
+                summary,
+                title: typeof args?.title === 'string' ? args.title.trim() : undefined,
+                rawExcerpt: typeof args?.rawExcerpt === 'string' ? args.rawExcerpt : undefined,
+                topic: typeof args?.topic === 'string' ? args.topic.trim() : undefined,
+                tags: Array.isArray(args?.tags) ? args.tags.filter((t) => typeof t === 'string') : undefined,
+                digestKey: typeof args?.digestKey === 'string' ? args.digestKey.trim() : undefined,
+              });
+              if (res.created) {
+                // 刚写入的纪要立即沉淀到本实例私有 keepsake-inbox
+                if (this.lastSnapshot) {
+                  this.lastSnapshot.latestDigestId = Math.max(this.lastSnapshot.latestDigestId ?? 0, res.digest.id);
+                  await this.syncDigestsToInbox(client).catch(() => {});
+                }
+              }
+              return {
+                text: res.created
+                  ? `已记下同居手记「${res.digest.title}」（今日主动记要 ${res.dailyUsed}/${res.dailyCap} 条），并同步到拾光手账收件箱。`
+                  : `这条纪要之前已经记过（按 digestKey 去重，未重复保存）：${res.digest.title}`,
+              };
+            }
+            return { text: '纪要操作失败：action 必须是 save 或 list。', failed: true };
+          } catch (err) {
+            return { text: `纪要操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
           }
         },
       },
@@ -1761,8 +2076,14 @@ export class DuoWorld implements World {
             hubDir,
             ownedByMe: Boolean(this.ownedServer),
             hubError: canOperate ? this.lastHubError : (this.cfg.enabled ? '' : '扩展未启用（请先在设置页打开「启用双宠同居」）。'),
+            clockRollbackAlert: this.runtimeMeta.clock_rollback_alert,
             snapshot: snap,
           };
+        }
+
+        if (method === 'clearClockRollbackAlert') {
+          this.clearClockRollbackAlert();
+          return { ok: true, clockRollbackAlert: null };
         }
 
         if (!this.cfg.enabled || !this.host || this.stopped) {

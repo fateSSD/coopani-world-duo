@@ -19,20 +19,42 @@ export {
 } from './cloud-client.ts';
 export { DUO_DESCRIBE, DUO_DESCRIBE_SPEC } from './tools.ts';
 export { DuoWorld, type DuoWorldOptions } from './world.ts';
-export { DuoHubStore, type HubPolicyOptions } from './hub-store.ts';
+export { DuoHubStore, type HubPolicyOptions, type HouseholdMutationResult } from './hub-store.ts';
 export { DuoHubServer, DuoHubClient, connectOrSpawnHub, type HubLockFile } from './hub-server.ts';
 export {
+  appendDuoDigestInbox,
+  buildAutoDigestDraft,
+  buildDuoDigestInboxRecord,
   charNgramJaccard,
+  DIGEST_DAILY_CAP,
+  DUO_DIGEST_INBOX_FILE,
+  DUO_RUNTIME_META_FILE,
+  FRIDGE_DAILY_CAP,
+  FRIDGE_MAX_ACTIVE,
+  FRIDGE_TEXT_MAX,
+  isUnreadFridgeNote,
+  loadDuoRuntimeMeta,
   localDateKey,
   localIso,
   normalizeWakeTier,
+  pruneExpiredFridgeNotes,
+  sanitizeFridgeText,
+  saveDuoRuntimeMeta,
   wrapHumanContent,
   wrapRoommateContent,
   writeMergedTripDiaries,
   type ChoreItem,
+  type ClockRollbackAlert,
   type CloudRoomInfo,
+  type DigestListResult,
+  type DigestQueryOptions,
+  type DigestReason,
+  type DigestSaveRequest,
+  type DigestSaveResult,
+  type DuoDigest,
   type DuoMessage,
   type DuoMode,
+  type DuoRuntimeMeta,
   type FridgeNote,
   type GovernanceState,
   type HouseholdState,

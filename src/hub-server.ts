@@ -16,6 +16,11 @@ import { DuoHubStore } from './hub-store.ts';
 import {
   writeFileAtomic,
   type DuoMessage,
+  type DigestQueryOptions,
+  type DigestListResult,
+  type DigestSaveRequest,
+  type DigestSaveResult,
+  type DuoDigest,
   type DuoMode,
   type GovernanceState,
   type HouseholdState,
@@ -216,6 +221,20 @@ export class DuoHubServer {
           return;
         }
 
+        if (req.method === 'GET' && u.pathname === '/api/digests') {
+          const q = u.searchParams;
+          const num = (k: string) => (q.has(k) ? Number(q.get(k)) : undefined);
+          sendJson(res, 200, this.store.listDigests({
+            limit: num('limit'),
+            beforeId: num('beforeId'),
+            afterId: num('afterId'),
+            keyword: q.get('keyword') || undefined,
+            source: (q.get('source') as 'all' | 'auto' | 'pet') || undefined,
+            tag: q.get('tag') || undefined,
+          }));
+          return;
+        }
+
         if (req.method !== 'POST') {
           sendJson(res, 404, { error: 'Not found' });
           return;
@@ -223,8 +242,23 @@ export class DuoHubServer {
 
         const body = await readJsonBody(req);
 
+        if (u.pathname === '/api/digests') {
+          const saved = this.store.saveDigest(body as unknown as DigestSaveRequest);
+          this.broadcast('state', { kind: 'digest', digestId: saved.digest.id });
+          sendJson(res, 200, saved);
+          return;
+        }
+
+        if (u.pathname === '/api/clock-freeze') {
+          this.store.setClockRollbackFrozen(String(body.petId || ''), Boolean(body.frozen));
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+
         if (u.pathname === '/api/pets/sync') {
           const pet = this.store.upsertPet(body as unknown as PetProjection);
+          const digest = this.store.tickSilenceCheck();
+          if (digest) this.broadcast('state', { kind: 'digest', digestId: digest.id });
           this.broadcast('state', { kind: 'pet_sync', petId: pet.petId });
           sendJson(res, 200, pet);
           return;
@@ -291,7 +325,11 @@ export class DuoHubServer {
         }
 
         if (u.pathname === '/api/governance/reset') {
-          const gov = this.store.resetBurstCooldown();
+          const gov = this.store.resetBurstCooldown(Date.now(), {
+            ...(typeof body.saveDigest === 'boolean' ? { saveDigest: body.saveDigest } : {}),
+            ...(body.reason === 'human_reset' || body.reason === 'manual_close' ? { reason: body.reason } : {}),
+          });
+          if (gov.digest) this.broadcast('state', { kind: 'digest', digestId: gov.digest.id });
           this.broadcast('state', { kind: 'governance_reset' });
           sendJson(res, 200, gov);
           return;
@@ -324,10 +362,11 @@ export class DuoHubServer {
         }
 
         if (u.pathname === '/api/household') {
+          const action = String(body.action || '');
           const resH = this.store.mutateHousehold(
             String(body.petId || ''),
             String(body.petName || '桌宠'),
-            String(body.action || ''),
+            action,
             (body.payload as Record<string, unknown>) || {},
           );
           let sayResult: SayResult | null = null;
@@ -335,7 +374,9 @@ export class DuoHubServer {
             sayResult = this.store.submitMessage(resH.emitEvent);
             this.scheduleSayBroadcast(sayResult);
           }
-          this.broadcast('state', { kind: 'household' });
+          this.broadcast('state', /^fridge_|^leave_fridge_note$/.test(action)
+            ? { kind: 'fridge', action }
+            : { kind: 'household' });
           sendJson(res, 200, { ...resH, sayResult });
           return;
         }
@@ -549,8 +590,24 @@ export class DuoHubClient implements IDuoHubClient {
     return this.request<{ items: DuoMessage[] }>('GET', `/api/human-feed?limit=${encodeURIComponent(String(limit))}`);
   }
 
-  resetBurst(): Promise<GovernanceState> {
-    return this.request<GovernanceState>('POST', '/api/governance/reset', {});
+  resetBurst(opts: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' } = {}): Promise<GovernanceState & { digest?: DuoDigest | null }> {
+    return this.request('POST', '/api/governance/reset', opts);
+  }
+
+  listDigests(opts: DigestQueryOptions = {}): Promise<DigestListResult> {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts)) {
+      if (v !== undefined) q.set(k, String(v));
+    }
+    return this.request('GET', `/api/digests?${q.toString()}`);
+  }
+
+  saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult> {
+    return this.request('POST', '/api/digests', req);
+  }
+
+  setClockRollbackFrozen(petId: string, frozen: boolean): Promise<{ ok: boolean }> {
+    return this.request('POST', '/api/clock-freeze', { petId, frozen });
   }
 
   updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState> {
@@ -570,7 +627,7 @@ export class DuoHubClient implements IDuoHubClient {
     petName: string,
     action: string,
     payload: Record<string, unknown>,
-  ): Promise<{ household: HouseholdState; note: string; sayResult?: SayResult | null }> {
+  ): Promise<import('./hub-store.ts').HouseholdMutationResult> {
     return this.request('POST', '/api/household', { petId, petName, action, payload });
   }
 

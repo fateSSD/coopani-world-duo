@@ -116,7 +116,7 @@ test('manifest, 3-way sync, config prefixes, and pronoun rules', () => {
   assert.ok(pkg.description.length <= 255);
   assert.ok(pkg.description.includes('Coopanion'));
   assert.equal(DUO_DEF.id, DUO_WORLD_ID);
-  assert.equal(DUO_DESCRIBE.tools.length, 6);
+  assert.equal(DUO_DESCRIBE.tools.length, 8);
   assert.deepEqual(DUO_DESCRIBE.tools, desc.tools);
   assert.deepEqual(DUO_DESCRIBE.events, desc.events);
   assert.equal(desc.prompts?.[0]?.content, envPrompt);
