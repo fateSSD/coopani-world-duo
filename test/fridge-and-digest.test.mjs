@@ -472,9 +472,15 @@ test('duo-runtime-meta.json：回拨超 60 秒冻结自动过期，人工确认�
     assert.equal(reconnected.snapshot.household.fridgeNotes.some((n) => n.text === '早已过期的便签'), true);
 
     // 人工确认时间已校准：解除冻结并恢复自动过期清理
+    const hubStore = a.world.ownedServer.store;
+    const hubFrozenBefore = hubStore.isClockRollbackFrozen('yinyu');
     const cleared = await a.world.webUi('zh').invoke('main', 'clearClockRollbackAlert', []);
     assert.equal(cleared.clockRollbackAlert, null);
     assert.equal(readMeta(sb, 'a').clock_rollback_alert, null);
+    // Hub 的冻结态只存在 Hub 内存：不等下一拍就立刻解除
+    const hubFrozenAfter = hubStore.isClockRollbackFrozen('yinyu');
+    assert.equal(hubFrozenBefore, true);
+    assert.equal(hubFrozenAfter, false);
     await a.world.tick();
     const thawed = await a.world.webUi('zh').invoke('main', 'snapshot', []);
     assert.equal(thawed.clockRollbackAlert, null);
@@ -650,6 +656,13 @@ test('同居纪要整行追加 keepsake-inbox/duo-digest.jsonl：格式对齐真
     assert.equal(existsSync(join(sb.hubDir, 'duo-digest.jsonl')), false);
     assert.equal(existsSync(join(sb.b.data, 'keepsake-inbox', 'duo-digest.jsonl')), true);
 
+    // 面板接口：afterId 正向游标透传；非有限数的游标一律丢弃，不翻转分页方向
+    const panelUi = homes.a.world.webUi('zh');
+    const newer = await panelUi.invoke('digests', 'listDigests', [{ afterId: auto.id }]);
+    assert.deepEqual(newer.items.map((d) => d.id).sort(), [auto.id + 1]);
+    const badCursors = await panelUi.invoke('digests', 'listDigests', [{ limit: '20', beforeId: Number.NaN, afterId: Number.POSITIVE_INFINITY }]);
+    assert.deepEqual(badCursors.items.map((d) => d.id).sort((x, y) => y - x), [auto.id + 1, auto.id]);
+
     // HTTP 层：空查询串按缺省处理，?afterId= 不能被当成 0 而翻转分页方向
     const { hubUrl } = (await homes.a.world.webUi('zh').invoke('main', 'snapshot', [])).snapshot;
     const token = JSON.parse(readFileSync(join(sb.hubDir, 'hub.lock'), 'utf8')).token;
@@ -725,5 +738,28 @@ test('CloudDuoHubClient：纪要与重置走云端房间接口，主动记要不
   } finally {
     server.closeAllConnections?.();
     await new Promise((ok) => server.close(ok));
+  }
+});
+
+test('扩展未启用时：冰箱贴 / 结束本轮 / 纪要接口直接拒绝，不拉起 Hub', async () => {
+  const sb = makeSandbox();
+  const a = makeWorld(sb, 'a', 'yinyu', { enabled: false });
+  try {
+    await a.world.start(a.host);
+    const ui = a.world.webUi('zh');
+    const calls = [
+      ['main', 'fridgePost', [{ text: '你好', ttlHours: 72 }]],
+      ['main', 'fridgeRemove', ['fn-1']],
+      ['main', 'closeRoundWithDigest', []],
+      ['digests', 'listDigests', [{}]],
+    ];
+    for (const [panel, method, args] of calls) {
+      await assert.rejects(() => ui.invoke(panel, method, args), /尚未启用或未启动/, method);
+    }
+    assert.equal(existsSync(join(sb.hubDir, 'duo-hub.sqlite')), false, '未启用时不应创建 Hub 库');
+    assert.equal(existsSync(join(sb.hubDir, 'hub.lock')), false, '未启用时不应启动 Hub');
+  } finally {
+    await a.world.stop().catch(() => {});
+    sb.cleanup();
   }
 });

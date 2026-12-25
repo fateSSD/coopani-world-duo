@@ -1965,7 +1965,7 @@ export class DuoWorld implements World {
             label: isZh ? '熔断治理' : 'Loop Guard',
             state: 'offline',
             hint: isZh
-              ? `已达 ${gov.maxBurstTurns} 轮连麦上限，正在冷静防烧钱（至 ${localIso(gov.cooldownUntilMs).slice(11, 16)}）；平时不用管，想立刻再聊可在面板点「人类抛梗重置」。`
+              ? `已达 ${gov.maxBurstTurns} 轮连麦上限，正在冷静防烧钱（至 ${localIso(gov.cooldownUntilMs).slice(11, 16)}）；平时不用管，想立刻再聊可在面板点「清空冷却」。`
               : `Cooldown active until ${localIso(gov.cooldownUntilMs).slice(11, 16)}.`,
           }
         : {
@@ -2098,13 +2098,29 @@ export class DuoWorld implements World {
           };
         }
 
+        if (method === 'clearClockRollbackAlert') {
+          this.clearClockRollbackAlert();
+          // 本机 Hub 的冻结态只存在 Hub 内存里：立刻解除，不等下一拍
+          if (this.localClient && this.connectedMode === 'local' && !this.stopped) {
+            await this.syncFreezeToHub(this.localClient).catch(() => {});
+          }
+          return { ok: true, clockRollbackAlert: null };
+        }
+
+        if (!this.cfg.enabled || !this.host || this.stopped) {
+          throw new Error('双宠同居尚未启用或未启动，请先在设置中启用后再操作。');
+        }
+
         if (method === 'listDigests') {
           const client = await this.ensureClientForTool();
           if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
           const q = (argList[0] && typeof argList[0] === 'object' ? argList[0] : {}) as DigestQueryOptions;
+          // 三个数值游标必须是有限数，否则整条分页方向会被带偏
+          const cursor = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
           return await client.listDigests({
-            limit: typeof q.limit === 'number' ? q.limit : undefined,
-            beforeId: typeof q.beforeId === 'number' ? q.beforeId : undefined,
+            limit: cursor(q.limit),
+            beforeId: cursor(q.beforeId),
+            afterId: cursor(q.afterId),
             keyword: typeof q.keyword === 'string' ? q.keyword.trim() || undefined : undefined,
             source: q.source === 'auto' || q.source === 'pet' ? q.source : undefined,
             tag: typeof q.tag === 'string' ? q.tag.trim() || undefined : undefined,
@@ -2120,7 +2136,7 @@ export class DuoWorld implements World {
             const res = await client.mutateHousehold(this.resolvePetId(), myName, 'fridge_post', {
               text: body.text,
               targetPetId: typeof body.targetPetId === 'string' ? body.targetPetId.trim() || undefined : undefined,
-              ttlHours: typeof body.ttlHours === 'number' ? body.ttlHours : undefined,
+              ttlHours: typeof body.ttlHours === 'number' && Number.isFinite(body.ttlHours) ? body.ttlHours : undefined,
               authorKind: 'human',
             });
             return { ok: true, note: res.note, fridgeNote: res.fridgeNote ?? null, wasTruncated: res.wasTruncated ?? false };
@@ -2139,15 +2155,6 @@ export class DuoWorld implements World {
           this.lastSnapshot = await client.snapshot();
           await this.syncDigestsToInbox(client).catch(() => {});
           return { ok: true, governance: gov, digest: gov.digest ?? null };
-        }
-
-        if (method === 'clearClockRollbackAlert') {
-          this.clearClockRollbackAlert();
-          return { ok: true, clockRollbackAlert: null };
-        }
-
-        if (!this.cfg.enabled || !this.host || this.stopped) {
-          throw new Error('双宠同居尚未启用或未启动，请先在设置中启用后再操作。');
         }
 
         if (method === 'setMode') {

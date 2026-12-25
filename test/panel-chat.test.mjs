@@ -26,6 +26,7 @@ function makeEl(tag = 'div') {
     _html: '',
     focused: 0,
     _listeners: {},
+    _qs: {},
     classList: {
       toggle(cls, on) {
         const set = new Set(String(el.className).split(/\s+/).filter(Boolean));
@@ -43,6 +44,7 @@ function makeEl(tag = 'div') {
     },
     replaceChildren(...c) {
       for (const x of this.children) x.parentNode = null;
+      this._qs = {};
       this.children = c;
       for (const x of c) x.parentNode = this;
       this._html = '';
@@ -73,21 +75,48 @@ function makeEl(tag = 'div') {
     select() {},
     querySelector(sel) {
       const m = sel.match(/^\[data-(role|action)="(.+)"\]$/);
-      if (m && this._html.includes(`data-${m[1]}="${m[2]}"`)) return makeEl('div');
-      return null;
+      if (!m || !this._html.includes(`data-${m[1]}="${m[2]}"`)) return null;
+      // 同一节点在重绘前保持同一个对象，便于观察就地修改的 disabled
+      const el = (this._qs[sel] ||= makeEl(m[1] === 'action' ? 'button' : 'div'));
+      if (m[1] === 'action' && el._dis === undefined) {
+        // 初始禁用态取自渲染出的按钮标签
+        const tag = this._html.match(new RegExp(`<button[^>]*data-action="${m[2]}"[^>]*>`));
+        let dis = false;
+        Object.defineProperty(el, 'disabled', {
+          get: () => dis,
+          set: (v) => { dis = v; },
+        });
+        el._dis = null;
+        dis = Boolean(tag && tag[0].includes(' disabled'));
+      }
+      return el;
+    },
+    get blanketEnabled() {
+      return this._qsButtons ? this._qsButtons.filter((b) => b.enabledByWrite).map((b) => b.action) : [];
     },
     querySelectorAll(sel) {
       if (sel === 'button[data-action]') {
-        const out = [];
-        const re = /data-action="([^"]+)"/g;
-        let mm;
-        while ((mm = re.exec(this._html))) {
-          out.push({
-            disabled: false,
+        // DOM 没变时返回同一批按钮对象，和真实 DOM 一致
+        const acts = [...this._html.matchAll(/data-action="([^"]+)"/g)].map((mm) => mm[1]);
+        if (this._qsKey === acts.join(',')) return this._qsButtons;
+        this._qsKey = acts.join(',');
+        const out = this._qsButtons = [];
+        for (const action of acts) {
+          const b = {
+            action,
             textContent: '',
             isConnected: true,
-            getAttribute: (k) => (k === 'data-action' ? mm[1] : null),
-          });
+            // 被整体解禁过（先禁用、再被写成 false）就记下来
+            enabledByWrite: false,
+            _dis: false,
+            get disabled() { return this._dis; },
+            set disabled(v) {
+              if (this._dis && v === false) this.enabledByWrite = true;
+              this._dis = v;
+            },
+            getAttribute: (k) => (k === 'data-action' ? action : null),
+          };
+          out.push(b);
         }
         return out;
       }
@@ -149,26 +178,28 @@ function makeCtx({ feedItems = [], onInvoke = () => {}, state = stateOf(), listD
   Object.defineProperty(root, 'ownerDocument', { value: doc });
 
   const calls = [];
+  const intervals = [];
+  const timeouts = [];
   const ctx = {
     root,
     language: 'zh',
     signal: { aborted: false },
-    timeout: (fn, ms) => setTimeout(fn, ms),
-    interval: () => 0,
+    timeout: (fn, ms) => { const id = setTimeout(fn, ms); timeouts.push(id); return id; },
+    interval: (fn) => { intervals.push(fn); return intervals.length - 1; },
     invoke: async (method, args) => {
       calls.push({ method, args });
       const hit = onInvoke(method, args, calls);
       if (hit !== undefined) return hit;
       if (method === 'snapshot') return state;
       if (method === 'humanFeed') return { items: feedItems };
-      if (method === 'listDigests') return listDigests;
+      if (method === 'listDigests') return typeof listDigests === 'function' ? listDigests(args[0]) : listDigests;
       if (method === 'humanSay') return { ok: true };
       if (method === 'resetBurst') return { ok: true };
       return {};
     },
   };
   // 面板自己建 .duo-root 挂进 ctx.root；测试读活的那个节点
-  return { ctx, root, doc, calls, get inner() { return root.children[0] || root; } };
+  return { ctx, root, doc, calls, intervals, timeouts, get inner() { return root.children[0] || root; } };
 }
 
 function flush() {
@@ -426,6 +457,9 @@ test('面板 0.3.0：时钟回拨黄色告警条与 clearClockRollbackAlert', as
   clickButton(inner, 'clear-clock-alert');
   await flush();
   assert.deepEqual(h.calls.find((c) => c.method === 'clearClockRollbackAlert').args, []);
+  assert.ok(inner.innerHTML.includes('data-role="clock-feedback"'), '解除冻结后有专门的反馈条');
+  assert.ok(inner.innerHTML.includes('已解除冻结，自动过期与额度重置恢复。'), '反馈条说明已恢复');
+  assert.deepEqual(inner.blanketEnabled, [], '解除冻结后不应整体解禁按钮');
 
   const calm = makeCtx();
   panel.panels.main.mount(calm.ctx);
@@ -533,4 +567,129 @@ test('面板 0.3.0：「同居纪要」页签渲染时间线、筛选与游标�
   assert.ok(inner.children[0].innerHTML.includes('6 条'), '纪要说明含每日主动记要上限');
   inner.fire('keydown', { key: 'Escape' });
   assert.equal(inner.children.length, 0);
+});
+
+test('面板 0.3.0：输入冰箱贴后「贴上冰箱」就地解禁；任何操作结束都不整体解禁按钮', async () => {
+  const h = makeCtx();
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  const postBtn = inner.querySelector('[data-action="fridge-post"]');
+  assert.equal(postBtn.disabled, true, '草稿为空时禁用');
+
+  // 输入框聚焦时整屏不重绘，按钮必须在 input 回调里就地更新
+  typeInto(inner, '锅里留了一碗汤', 'fridge-input');
+  assert.equal(postBtn.disabled, false, '输入内容后按钮就地解禁');
+  typeInto(inner, '   ', 'fridge-input');
+  assert.equal(postBtn.disabled, true, '只剩空白时重新禁用');
+
+  typeInto(inner, '记得浇花', 'fridge-input');
+  assert.equal(inner.querySelector('[data-action="fridge-post"]').disabled, false);
+  // 点别的按钮（burstTurns<2，草稿非空）：结束后各按钮按自身条件恢复
+  clickButton(inner, 'chat-target', { 'data-target': 'petb' });
+  await flush();
+  assert.ok(/data-action="close-round"[^>]*disabled/.test(inner.innerHTML), '不足 2 轮时「结束本轮」仍禁用');
+  assert.equal(inner.querySelector('[data-action="fridge-post"]').disabled, false, '有草稿时「贴上冰箱」可点');
+  assert.deepEqual(inner.blanketEnabled, [], '不应把全部按钮一律解禁');
+
+  // 空草稿下点别的按钮：「贴上冰箱」保持禁用
+  typeInto(inner, '', 'fridge-input');
+  clickButton(inner, 'chat-target', { 'data-target': 'all' });
+  await flush();
+  assert.ok(/data-action="fridge-post"[^>]*disabled/.test(inner.innerHTML), '空草稿时「贴上冰箱」保持禁用');
+  assert.deepEqual(inner.blanketEnabled, []);
+});
+
+test('面板 0.3.0：便签对象按 targetPetId 显示并转义，宠物名带 HTML 标签不注入', async () => {
+  const evil = '<img src=x onerror=alert(1)>';
+  const notes = [
+    // 主人贴给室友：不能因为「是我贴的」就显示成「贴给你」
+    { id: 'fn-1', authorKind: 'human', authorPetId: 'human', authorPetName: '主人', targetPetId: 'petb', text: '记得浇花' },
+    { id: 'fn-2', authorKind: 'pet', authorPetId: 'petb', authorPetName: evil, targetPetId: 'peta', text: '你好' },
+    { id: 'fn-3', authorKind: 'pet', authorPetId: 'peta', authorPetName: 'Fish', targetPetId: 'petb', text: '一起吃饭' },
+    { id: 'fn-4', authorKind: 'human', authorPetId: 'human', authorPetName: '主人', targetPetId: 'all', text: '开饭了' },
+  ];
+  const pets = [{ ...PETS[0], petName: 'Fish' }, { ...PETS[1], petName: evil }];
+  const make = (language) => {
+    const h = makeCtx({ state: stateOf({}, snapshotOf({ pets, household: { fridgeNotes: notes } })) });
+    h.ctx.language = language;
+    return h;
+  };
+
+  const zh = make('zh');
+  panel.panels.main.mount(zh.ctx);
+  await flush();
+  const zhHtml = zh.inner.innerHTML;
+  assert.ok(zhHtml.includes(`贴给 ${evil.replace(/</g, '&lt;').replace(/>/g, '&gt;')}`), '主人贴给室友的便签显示室友名');
+  assert.ok(!zhHtml.includes('贴给你'), '不再按「是否我贴的」猜对象');
+  assert.ok(zhHtml.includes('贴给全员'), '全员便签显示贴给全员');
+  assert.ok(!zhHtml.includes('<img'), '宠物名里的 HTML 被转义');
+
+  const en = make('en');
+  panel.panels.main.mount(en.ctx);
+  await flush();
+  const enHtml = en.inner.innerHTML;
+  assert.ok(enHtml.includes('To &lt;img src=x onerror=alert(1)&gt;'), '英文界面同样转义对象名');
+  assert.ok(enHtml.includes('To everyone'));
+  assert.ok(!enHtml.includes('<img'), '英文界面不产生 img 节点');
+});
+
+test('面板 0.3.0：纪要页轮询不打断「加载更多」与展开的摘录；读取失败明确报错', async () => {
+  let failing = false;
+  const d = (id) => ({ id, title: `纪要 ${id}`, summary: `摘要 ${id}`, tags: ['约定'], turnCount: 2 });
+  const first = { items: [d(2), d(1)], nextBeforeId: 1, total: 12 };
+  const h = makeCtx({ listDigests: (q) => {
+    if (failing) throw new Error('Hub 断开');
+    return q && q.beforeId ? { items: [d(0)], nextBeforeId: null, total: 12 } : first;
+  } });
+  panel.panels.digests.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  const loads = () => h.calls.filter((c) => c.method === 'listDigests').length;
+
+  let n = loads();
+  h.intervals[0]();
+  await flush();
+  assert.equal(loads(), n + 1, '第一页时正常轮询');
+
+  clickButton(inner, 'digest-more');
+  await flush();
+  assert.ok(inner.innerHTML.includes('纪要 0'), '加载更多后第二页内容在页面里');
+  n = loads();
+  h.intervals[0]();
+  await flush();
+  assert.equal(loads(), n, '翻过页后不轮询，避免冲掉分页');
+
+  // 回到第一页（切筛选），轮询恢复；展开摘录后再次跳过
+  clickButton(inner, 'digest-source', { 'data-source': 'auto' });
+  await flush();
+  n = loads();
+  h.intervals[0]();
+  await flush();
+  assert.equal(loads(), n + 1, '回到第一页后恢复轮询');
+  inner.fire('toggle', { target: { open: true, classList: { contains: (c) => c === 'duo-digest-raw' }, getAttribute: (k) => (k === 'data-digest-id' ? '2' : null) } });
+  n = loads();
+  h.intervals[0]();
+  await flush();
+  assert.equal(loads(), n, '展开摘录时不轮询');
+  clickButton(inner, 'digest-tag', { 'data-tag': '约定' });
+  await flush();
+  assert.ok(inner.innerHTML.includes('data-digest-id="2" open'), '重绘后摘录保持展开');
+  inner.fire('toggle', { target: { open: false, classList: { contains: (c) => c === 'duo-digest-raw' }, getAttribute: (k) => (k === 'data-digest-id' ? '2' : null) } });
+  clickButton(inner, 'digest-tag', { 'data-tag': '约定' });
+  await flush();
+  assert.ok(!inner.innerHTML.includes('data-digest-id="2" open'), '收起后不再展开');
+
+  failing = true;
+  n = loads();
+  h.intervals[0]();
+  await flush();
+  assert.equal(loads(), n + 1, '轮询在收起后恢复');
+  assert.ok(inner.innerHTML.includes('纪要读取失败：Hub 断开'), '读取失败时明确报错');
+  assert.ok(inner.innerHTML.includes('纪要 2'), '失败时保留已加载内容');
+
+  failing = false;
+  h.intervals[0]();
+  await flush();
+  assert.ok(!inner.innerHTML.includes('纪要读取失败'), '恢复后错误提示消失');
 });

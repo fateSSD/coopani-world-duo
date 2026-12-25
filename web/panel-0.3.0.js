@@ -528,10 +528,10 @@ export default {
           };
 
           const noteCard = (n) => {
-            const mine = n.authorKind !== 'human' && n.authorPetId === state.myPetId;
+            // 对象只看便签自己的 targetPetId，不按「是不是我贴的」去猜
             const target = n.targetPetId === 'all' || !n.targetPetId
               ? (isZh ? '贴给全员' : 'To everyone')
-              : (isZh ? `贴给${mine ? '室友' : '你'}` : `To ${petNameById(n.targetPetId)}`);
+              : (isZh ? `贴给 ${petNameById(n.targetPetId)}` : `To ${petNameById(n.targetPetId)}`);
             const left = n.expiresAtMs ? Math.ceil((n.expiresAtMs - Date.now()) / 3_600_000) : 0;
             const ttl = !n.expiresAtMs ? (isZh ? '长期有效' : 'No expiry') : (left <= 0 ? (isZh ? '即将过期' : 'Expiring') : (isZh ? `剩 ${left} 小时` : `${left} h left`));
             const readers = (n.targetPetId && n.targetPetId !== 'all' ? pets.filter((p) => p.petId === n.targetPetId) : pets)
@@ -540,7 +540,7 @@ export default {
             return `<article class="duo-note">
               <div class="duo-note-head">
                 <strong>${esc(n.authorKind === 'human' ? (isZh ? '主人' : 'Owner') : (n.authorPetName || petNameById(n.authorPetId)))}</strong>
-                <span class="duo-tag">${target}</span>
+                <span class="duo-tag">${esc(target)}</span>
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="fridge-remove" data-note-id="${esc(n.id)}">${isZh ? '揭下' : 'Remove'}</button>
               </div>
               <p class="duo-note-text">${esc(n.text)}</p>
@@ -569,6 +569,8 @@ export default {
                 : `The system clock went back about ${Math.max(1, Math.round(safeNum(alert.deltaMs) / 60_000))} minutes. Expiry, cooldown reset and daily quota reset are paused until time catches up or you confirm.`}</span>
               <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="clear-clock-alert">${isZh ? '我已校准系统时间，解除冻结' : 'Time is fixed, unfreeze'}</button>
             </div>` : ''}
+
+            ${feedback && feedback.area === 'clock' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}" data-role="clock-feedback">${esc(feedback.msg)}</div>` : ''}
 
             <section class="duo-card duo-drawer" data-role="conn-drawer"${drawerShown ? '' : ' hidden'}>
               <h3 class="duo-card-title">
@@ -850,6 +852,9 @@ export default {
             chatDraft = String(e.target.value || '');
           } else if (role === 'fridge-input') {
             fridgeDraft = String(e.target.value || '');
+            // 输入框聚焦时整屏不重绘，提交按钮的可用态要在这里就地同步
+            const post = root.querySelector('[data-action="fridge-post"]');
+            if (post) post.disabled = state?.enabled === false || !state?.snapshot || fridgeSending || !fridgeDraft.trim();
             const countEl = root.querySelector('[data-role="fridge-count"]');
             const count = [...fridgeDraft].length;
             if (countEl) {
@@ -891,6 +896,7 @@ export default {
             help.close();
             return;
           }
+          // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
           const isLightAction = action === 'copy-invite-code' || action === 'copy-diag' || action === 'copy-suggest' || action === 'copy-qq' || action === 'copy-email'
             || action === 'toggle-drawer' || action === 'icebreaker' || action === 'notice-dismiss';
           if (!isLightAction) {
@@ -1083,12 +1089,14 @@ export default {
             setFeedback(true, err instanceof Error ? err.message : String(err), area);
             lastKey = '';
             render();
-          } finally {
-            if (!isLightAction) {
+            } finally {
               actionBusy = false;
-              if (!ctx.signal.aborted) setActionButtonsDisabled(false);
+              if (!ctx.signal.aborted) {
+                // 按各按钮自己的条件恢复可用态；不能一律解禁（会把「结束本轮」「贴上冰箱」误点亮）
+                help.reattach();
+                render();
+              }
             }
-          }
         }, { signal: ctx.signal });
 
         function wakeText(tier) {
@@ -1122,11 +1130,19 @@ export default {
         let tag = '';
         let loading = false;
         let loadSeq = 0;
-        let debounce = 0;
+        let page = 1;
+        let loadError = '';
+        let debounceSeq = 0;
+        // 展开中的原文摘录：重绘后保持展开，轮询也不去打断
+        const openIds = new Set();
+        const setTimer = typeof ctx.timeout === 'function' ? ctx.timeout : setTimeout;
 
         function render() {
           if (ctx.signal.aborted) return;
           const hadKeywordFocus = doc.activeElement?.getAttribute?.('data-role') === 'digest-keyword';
+          for (const id of [...openIds]) {
+            if (!items.some((d) => safeNum(d.id) === id)) openIds.delete(id);
+          }
           const tags = [...new Set(items.flatMap((d) => (Array.isArray(d.tags) ? d.tags : [])))]
             .filter(Boolean)
             .slice(0, 8);
@@ -1150,7 +1166,7 @@ export default {
             <p class="duo-muted">${esc(span(d))} · ${isZh ? `${safeNum(d.turnCount)} 轮` : `${safeNum(d.turnCount)} turns`}${Array.isArray(d.participants) && d.participants.length ? ` · ${esc(d.participants.join('、'))}` : ''}</p>
             <p class="duo-digest-summary">${esc(d.summary)}</p>
             <div class="duo-digest-tags">${(Array.isArray(d.tags) ? d.tags : []).map((x) => `<span class="duo-tag">${esc(x)}</span>`).join('')}</div>
-            <details class="duo-digest-raw"><summary>${isZh ? '展开原文摘录' : 'Show excerpt'}</summary><pre class="duo-digest-pre">${esc(d.rawExcerpt || '')}</pre></details>
+            <details class="duo-digest-raw" data-digest-id="${safeNum(d.id)}"${openIds.has(safeNum(d.id)) ? ' open' : ''}><summary>${isZh ? '展开原文摘录' : 'Show excerpt'}</summary><pre class="duo-digest-pre">${esc(d.rawExcerpt || '')}</pre></details>
             <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="digest-copy" data-digest-id="${safeNum(d.id)}">${isZh ? '复制摘要' : 'Copy summary'}</button>
           </article>`;
           const sourceBtn = (value, label) => `<button type="button" class="duo-chat-cap${source === value ? ' is-active' : ''}" data-action="digest-source" data-source="${value}">${esc(label)}</button>`;
@@ -1163,6 +1179,7 @@ export default {
                 ${help.button('digests', isZh ? '同居纪要' : 'Duo Digests')}
               </div>
             </header>
+            ${loadError ? `<div class="duo-feedback is-err" role="alert">${esc(isZh ? `纪要读取失败：${loadError}` : `Could not load digests: ${loadError}`)}</div>` : ''}
             <div class="duo-digest-guide">${isZh
               ? '同居纪要已同步写入开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>；若已安装并启用『拾光手账』将自动沉淀为长期记忆，未安装时所有纪要仍完整保存在本页。'
               : 'Digests are appended to the open inbox <code>keepsake-inbox/duo-digest.jsonl</code>. With Keepsake Memory enabled they become long-term memories; otherwise they stay complete on this page.'}</div>
@@ -1207,12 +1224,12 @@ export default {
             items = more ? [...items, ...fresh.filter((d) => !seen.has(d.id))] : fresh;
             nextBeforeId = res?.nextBeforeId ?? null;
             total = safeNum(res?.total, items.length);
+            page = more ? page + 1 : 1;
+            loadError = '';
           } catch (err) {
             if (ctx.signal.aborted || seq !== loadSeq) return;
-            items = [];
-            nextBeforeId = null;
-            total = 0;
-            keywordDraft = keyword;
+            // 读失败时保留已加载的内容，只提示错误
+            loadError = err instanceof Error ? err.message : String(err);
           } finally {
             if (seq === loadSeq) {
               loading = false;
@@ -1229,14 +1246,22 @@ export default {
         root.addEventListener('input', (e) => {
           if (e.target?.getAttribute?.('data-role') !== 'digest-keyword') return;
           keywordDraft = String(e.target.value || '');
-          // 防抖 300ms：停顿后再按关键词重新查询
-          if (debounce) clearTimeout(debounce);
-          debounce = setTimeout(() => {
-            debounce = 0;
+          // 防抖 300ms：停顿后再按关键词重新查询；靠序号作废旧定时器
+          const seq = ++debounceSeq;
+          setTimer(() => {
+            if (seq !== debounceSeq || ctx.signal.aborted) return;
             keyword = keywordDraft.trim();
             void load(false);
           }, 300);
         }, { signal: ctx.signal });
+
+        root.addEventListener('toggle', (e) => {
+          const el = e.target;
+          if (!el?.classList?.contains?.('duo-digest-raw')) return;
+          const id = safeNum(el.getAttribute?.('data-digest-id'));
+          if (el.open) openIds.add(id);
+          else openIds.delete(id);
+        }, { capture: true, signal: ctx.signal });
 
         root.addEventListener('keydown', (e) => {
           help.esc(e);
@@ -1266,7 +1291,9 @@ export default {
 
         void load(false);
         ctx.interval(() => {
+          // 正在搜索、翻过页或展开着摘录时不轮询，免得把「加载更多」和展开态冲掉
           if (doc.activeElement?.getAttribute?.('data-role') === 'digest-keyword') return;
+          if (page > 1 || openIds.size || loading) return;
           void load(false);
         }, 15000);
       },

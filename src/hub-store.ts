@@ -107,6 +107,10 @@ export class DuoHubStore {
     else this.clockFrozenPets.delete(petId);
   }
 
+  isClockRollbackFrozen(petId: string): boolean {
+    return this.clockFrozenPets.has(petId);
+  }
+
   private get clockFrozen(): boolean {
     return this.clockFrozenPets.size > 0;
   }
