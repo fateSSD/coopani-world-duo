@@ -1,6 +1,6 @@
 {
   "name": "coopani-world-duo",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "type": "module",
   "description": "双宠同居（需 Coopanion 0.2.22+）：本机轻量 Hub 驱动双宠同城同居、结伴旅游、群聊与真·合租小屋（房租平分/押金锁定/垫付还款，仅扣自赚现金）。",
   "author": {
@@ -29,8 +29,8 @@
     "displayName": "双宠同居",
     "describe": "describe.json",
     "icon": "assets/icon.svg",
-    "webUiClient": "web/panel-0.2.3.js",
-    "webUiStyle": "web/panel-0.2.3.css",
+    "webUiClient": "web/panel-0.3.0.js",
+    "webUiStyle": "web/panel-0.3.0.css",
     "tags": [
       "companion",
       "local",

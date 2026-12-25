@@ -5,6 +5,27 @@ import type { WorldSection } from 'cortico/world.ts';
 import type { DuoMode, WakeTier } from './protocol.ts';
 
 export const DUO_WORLD_ID = 'duo';
+
+/** 设置页 x-options 选项表（配置仍存原始字符串，enum 校验保留）。 */
+export function duoConfigOptions(kind: string, language?: string): Array<{ value: string; label: string }> {
+  const isZh = !language || language.startsWith('zh');
+  if (kind === `${DUO_WORLD_ID}.mode`) {
+    return [
+      { value: 'local', label: isZh ? '本机同台电脑联机' : 'Local (same computer)' },
+      { value: 'cloud', label: isZh ? '云端跨电脑房间' : 'Cloud room (across computers)' },
+    ];
+  }
+  if (kind === `${DUO_WORLD_ID}.wakeTier`) {
+    return [
+      { value: 'full', label: isZh ? '即时对聊' : 'Instant chat' },
+      { value: 'digest', label: isZh ? '搭车顺口提（省流）' : 'Piggyback mention (low cost)' },
+      { value: 'quiet', label: isZh ? '仅存信箱' : 'Inbox only' },
+      { value: 'off', label: isZh ? '暂停接收' : 'Paused' },
+    ];
+  }
+  return [];
+}
+
 export const DEFAULT_CLOUD_HUB_URL = 'https://hub.cooppetsjourney.top';
 
 export function normalizeDuoMode(v: unknown): DuoMode {
@@ -88,10 +109,14 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
       schema: {
         type: 'object',
         title: isZh ? '双宠同居' : 'Duo Companion',
+        description: isZh
+          ? '多开体检提示：同台电脑双开且两只桌宠均开启『拾光手账』时，建议将两边的夜间整理时间（dreamerHour）错开 1 小时（如 2 点与 3 点），避免同一时刻并发整理争抢模型额度。'
+          : 'Multi-instance tip: when two companions on one PC both enable Keepsake Memory, stagger their nightly dreamerHour by one hour (e.g. 2 and 3) to avoid concurrent model usage.',
         properties: {
           [`worlds.${DUO_WORLD_ID}.mode`]: {
             type: 'string',
             enum: ['local', 'cloud'],
+            'x-options': `${DUO_WORLD_ID}.mode`,
             title: isZh ? '联机模式' : 'Connection Mode',
             description: isZh
               ? 'local：同一台电脑通过本地目录联机（默认）；cloud：两台电脑或跨实例通过 Coopanion Hub 云端同居房间联机。'
@@ -142,6 +167,7 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
           [`worlds.${DUO_WORLD_ID}.wakeTier`]: {
             type: 'string',
             enum: ['full', 'digest', 'quiet', 'off'],
+            'x-options': `${DUO_WORLD_ID}.wakeTier`,
             title: isZh ? '唤醒档位' : 'Wake Tier',
             description: isZh
               ? 'full 全量实时唤醒（受 4 轮熔断保护）；digest 默认合批搭车；quiet 仅记入信箱不打扰；off 关闭接收。'

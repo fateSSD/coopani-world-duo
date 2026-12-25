@@ -38,6 +38,9 @@ import {
   DIGEST_SYNCED_KEYS_MAX,
   isUnreadFridgeNote,
   clipChars,
+  type DigestQueryOptions,
+  FRIDGE_DAILY_CAP,
+  FRIDGE_MAX_ACTIVE,
   loadDuoRuntimeMeta,
   localIso,
   normalizeWakeTier,
@@ -2003,12 +2006,19 @@ export class DuoWorld implements World {
           id: 'main',
           title: isZh ? '双宠同居' : 'Duo Companion',
           description: isZh
-            ? '查看双宠实时投影、五重防死循环熔断仪表板、同居看板与五态结伴行程。'
-            : 'Roommate projections, five-layer loop guard controls, household board, and joint trip status.',
+            ? '双宠实时状态、同聊控制台、客厅冰箱贴、熔断治理与结伴/合租看板。'
+            : 'Live companion status, group chat console, fridge notes, loop guard, and household/trip/lease board.',
+        },
+        {
+          id: 'digests',
+          title: isZh ? '同居纪要' : 'Duo Digests',
+          description: isZh
+            ? '按日浏览自动收束与桌宠手记的同居纪要，并查看拾光手账同步说明。'
+            : 'Browse auto-summarized and companion-saved duo digests synced to keepsake-inbox.',
         },
       ],
       invoke: async (panel, method, args) => {
-        if (panel !== 'main') {
+        if (panel !== 'main' && panel !== 'digests') {
           throw new Error(`未知面板：${panel}`);
         }
         const argList = Array.isArray(args) ? args : args !== undefined ? [args] : [];
@@ -2082,8 +2092,53 @@ export class DuoWorld implements World {
             ownedByMe: Boolean(this.ownedServer),
             hubError: canOperate ? this.lastHubError : (this.cfg.enabled ? '' : '扩展未启用（请先在设置页打开「启用双宠同居」）。'),
             clockRollbackAlert: this.runtimeMeta.clock_rollback_alert,
+            fridgeDailyCap: FRIDGE_DAILY_CAP,
+            fridgeMaxActive: FRIDGE_MAX_ACTIVE,
             snapshot: snap,
           };
+        }
+
+        if (method === 'listDigests') {
+          const client = await this.ensureClientForTool();
+          if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          const q = (argList[0] && typeof argList[0] === 'object' ? argList[0] : {}) as DigestQueryOptions;
+          return await client.listDigests({
+            limit: typeof q.limit === 'number' ? q.limit : undefined,
+            beforeId: typeof q.beforeId === 'number' ? q.beforeId : undefined,
+            keyword: typeof q.keyword === 'string' ? q.keyword.trim() || undefined : undefined,
+            source: q.source === 'auto' || q.source === 'pet' ? q.source : undefined,
+            tag: typeof q.tag === 'string' ? q.tag.trim() || undefined : undefined,
+          });
+        }
+
+        if (method === 'fridgePost' || method === 'fridgeRemove') {
+          const client = await this.ensureClientForTool();
+          if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          // 身份字段由后端硬置为主人：前端传入的 authorKind / actorKind 一律不采信
+          if (method === 'fridgePost') {
+            const body = (argList[0] && typeof argList[0] === 'object' ? argList[0] : {}) as Record<string, unknown>;
+            const res = await client.mutateHousehold(this.resolvePetId(), myName, 'fridge_post', {
+              text: body.text,
+              targetPetId: typeof body.targetPetId === 'string' ? body.targetPetId.trim() || undefined : undefined,
+              ttlHours: typeof body.ttlHours === 'number' ? body.ttlHours : undefined,
+              authorKind: 'human',
+            });
+            return { ok: true, note: res.note, fridgeNote: res.fridgeNote ?? null, wasTruncated: res.wasTruncated ?? false };
+          }
+          const noteId = typeof argList[0] === 'string' ? argList[0].trim() : '';
+          if (!noteId) throw new Error('缺少要揭下的便签编号。');
+          const res = await client.mutateHousehold(this.resolvePetId(), myName, 'fridge_remove', { noteId, actorKind: 'human' });
+          return { ok: true, note: res.note };
+        }
+
+        if (method === 'closeRoundWithDigest') {
+          const client = await this.ensureClientForTool();
+          if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          const gov = await client.resetBurst({ saveDigest: true, reason: 'manual_close' });
+          // 立即刷新快照并把新纪要同步到本实例私有的 keepsake-inbox/duo-digest.jsonl
+          this.lastSnapshot = await client.snapshot();
+          await this.syncDigestsToInbox(client).catch(() => {});
+          return { ok: true, governance: gov, digest: gov.digest ?? null };
         }
 
         if (method === 'clearClockRollbackAlert') {

@@ -175,7 +175,7 @@ test('幂等性：重复 lock_commit 回执与重复 transferReceipt 不重复�
 
 test('DL-15 / DL-17：面板合租小屋只读卡与二次确认退租（无强签按钮），ENV/describe 与 7 action 同步', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.ok(pkg.version.startsWith('0.2.'), '版本号存在');
+  assert.match(pkg.version, /^\d+\.\d+\.\d+$/, '版本号存在');
   const panelPath = join(pkg.version ? new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1') : '', pkg.cortico.webUiClient);
   const panelCode = readFileSync(panelPath, 'utf8');
   assert.ok(panelCode.includes('🏠 合租小屋'), '面板包含合租小屋卡片');

@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import pkgMeta from '../package.json' with { type: 'json' };
-import panel from '../web/panel-0.2.3.js';
+import panel from '../web/panel-0.3.0.js';
 
 const PANEL_PATH = fileURLToPath(new URL('../' + pkgMeta.cortico.webUiClient, import.meta.url)).replace(/\\/g, '/');
+const PANEL_CODE = readFileSync(PANEL_PATH, 'utf8');
+const panelCode = PANEL_CODE;
 
 function makeEl(tag = 'div') {
   const el = {
@@ -16,25 +19,47 @@ function makeEl(tag = 'div') {
     isConnected: true,
     scrollTop: 0,
     scrollHeight: 100,
+    parentNode: null,
     children: [],
+    attrs: {},
+    style: {},
     _html: '',
+    focused: 0,
     _listeners: {},
+    classList: {
+      toggle(cls, on) {
+        const set = new Set(String(el.className).split(/\s+/).filter(Boolean));
+        if (on) set.add(cls); else set.delete(cls);
+        el.className = [...set].join(' ');
+      },
+    },
     get innerHTML() {
       return this._html;
     },
     set innerHTML(v) {
+      // 与真实 DOM 一致：重写 innerHTML 会清空子节点
+      this.replaceChildren();
       this._html = String(v);
     },
     replaceChildren(...c) {
+      for (const x of this.children) x.parentNode = null;
       this.children = c;
+      for (const x of c) x.parentNode = this;
       this._html = '';
     },
     appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
       this.children.push(c);
       return c;
     },
     removeChild(c) {
       this.children = this.children.filter((x) => x !== c);
+      if (c.parentNode === this) c.parentNode = null;
+      return c;
+    },
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
     },
     addEventListener(type, fn) {
       (this._listeners[type] ||= []).push(fn);
@@ -42,9 +67,13 @@ function makeEl(tag = 'div') {
     fire(type, evt) {
       for (const fn of this._listeners[type] || []) fn(evt);
     },
+    focus() {
+      this.focused += 1;
+    },
+    select() {},
     querySelector(sel) {
-      const m = sel.match(/^\[data-role="(.+)"\]$/);
-      if (m && this._html.includes(`data-role="${m[1]}"`)) return makeEl('div');
+      const m = sel.match(/^\[data-(role|action)="(.+)"\]$/);
+      if (m && this._html.includes(`data-${m[1]}="${m[2]}"`)) return makeEl('div');
       return null;
     },
     querySelectorAll(sel) {
@@ -67,19 +96,51 @@ function makeEl(tag = 'div') {
     contains() {
       return false;
     },
-    setAttribute() {},
-    getAttribute() {
-      return null;
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return this.attrs[k] ?? null;
     },
   };
   return el;
 }
 
-function makeCtx({ feedItems = [], onInvoke = () => {} } = {}) {
+const PETS = [
+  { petId: 'peta', petName: '小银鱼', updatedAtMs: Date.now(), wakeTier: 'full' },
+  { petId: 'petb', petName: '克罗艾', updatedAtMs: Date.now(), wakeTier: 'full' },
+];
+
+function snapshotOf(over = {}) {
+  return {
+    pets: PETS,
+    governance: { burstTurns: 0, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 },
+    household: {},
+    trip: null,
+    recentMessages: [],
+    ...over,
+  };
+}
+
+function stateOf(over = {}, snapOver = {}) {
+  return {
+    version: '0.3.0',
+    enabled: true,
+    mode: 'local',
+    myPetId: 'peta',
+    myPetName: '小银鱼',
+    hubDir: 'C:/tmp/duo-hub',
+    fridgeDailyCap: 5,
+    fridgeMaxActive: 8,
+    snapshot: snapshotOf(snapOver),
+    ...over,
+  };
+}
+
+function makeCtx({ feedItems = [], onInvoke = () => {}, state = stateOf(), listDigests = { items: [], nextBeforeId: null, total: 0 } } = {}) {
   const root = makeEl();
-  const inner = makeEl();
-  root.replaceChildren(inner);
   const doc = {
+    body: { touched: false },
     defaultView: { HTMLDetailsElement: class {} },
     activeElement: null,
     createElement: (tag) => makeEl(tag),
@@ -92,60 +153,49 @@ function makeCtx({ feedItems = [], onInvoke = () => {} } = {}) {
     root,
     language: 'zh',
     signal: { aborted: false },
-    timeout: () => 0,
+    timeout: (fn, ms) => setTimeout(fn, ms),
     interval: () => 0,
     invoke: async (method, args) => {
       calls.push({ method, args });
-      onInvoke(method, args, calls);
-      if (method === 'snapshot') {
-        return {
-          version: '0.2.2',
-          enabled: true,
-          mode: 'local',
-          myPetId: 'peta',
-          myPetName: '小银鱼',
-          hubDir: 'C:/tmp/duo-hub',
-          snapshot: {
-            pets: [
-              { petId: 'peta', petName: '小银鱼', updatedAtMs: Date.now(), wakeTier: 'full' },
-              { petId: 'petb', petName: '克罗艾', updatedAtMs: Date.now(), wakeTier: 'full' },
-            ],
-            governance: { burstTurns: 0, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 },
-            household: {},
-            trip: null,
-            recentMessages: [],
-          },
-        };
-      }
+      const hit = onInvoke(method, args, calls);
+      if (hit !== undefined) return hit;
+      if (method === 'snapshot') return state;
       if (method === 'humanFeed') return { items: feedItems };
+      if (method === 'listDigests') return listDigests;
       if (method === 'humanSay') return { ok: true };
       if (method === 'resetBurst') return { ok: true };
       return {};
     },
   };
-  return { ctx, root, calls, get inner() { return root.children[0] || root; } };
+  // 面板自己建 .duo-root 挂进 ctx.root；测试读活的那个节点
+  return { ctx, root, doc, calls, get inner() { return root.children[0] || root; } };
 }
 
 function flush() {
   return new Promise((r) => setTimeout(r, 0));
 }
 
-function clickButton(inner, action, attrs = {}) {
+function clickButton(inner, action, attrs = {}, target) {
   const btn = {
     disabled: false,
     isConnected: true,
     textContent: '',
+    focused: 0,
+    focus() { this.focused += 1; },
     getAttribute: (k) => (k === 'data-action' ? action : attrs[k] ?? null),
   };
-  inner.fire('click', { target: { closest: (sel) => (sel === 'button[data-action]' ? btn : null) } });
+  inner.fire('click', {
+    target: target || { closest: (sel) => (sel === 'button[data-action]' ? btn : null) },
+    preventDefault() {},
+  });
   return btn;
 }
 
-function typeInto(inner, value) {
+function typeInto(inner, value, role = 'chat-input') {
   inner.fire('input', {
     target: {
       value,
-      getAttribute: (k) => (k === 'data-role' ? 'chat-input' : null),
+      getAttribute: (k) => (k === 'data-role' ? role : null),
     },
   });
 }
@@ -163,13 +213,13 @@ function keydownEnter(inner, value, shiftKey = false) {
   });
 }
 
-test('面板 0.2.2：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染', async () => {
+test('面板 0.3.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染', async () => {
   const feedItems = [
     { id: 1, originKind: 'human', originPetId: 'human', originPetName: '主人', targetPetId: '', text: '你们俩一起喝下午茶吧', tsLocal: '2026-12-15T20:00:00+08:00' },
     { id: 2, originKind: 'pet', originPetId: 'petb', originPetName: '克罗艾', targetPetId: 'peta', text: '我来啦，带了小饼干', tsLocal: '2026-12-15T20:00:05+08:00' },
   ];
   const h = makeCtx({ feedItems });
-  assert.ok(PANEL_PATH.endsWith('web/panel-0.2.3.js'));
+  assert.ok(PANEL_PATH.endsWith('web/panel-0.3.0.js'));
   panel.panels.main.mount(h.ctx);
   await flush();
   const inner = h.inner;
@@ -213,19 +263,7 @@ test('面板 0.2.2：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
   const h2 = makeCtx({ feedItems });
   h2.ctx.invoke = async (method, args) => {
     h2.calls.push({ method, args });
-    if (method === 'snapshot') {
-      return {
-        version: '0.2.2', enabled: true, mode: 'local', myPetId: 'peta', myPetName: '小银鱼', hubDir: 'x',
-        snapshot: {
-          pets: [
-            { petId: 'peta', petName: '小银鱼', updatedAtMs: Date.now(), wakeTier: 'full' },
-            { petId: 'petb', petName: '克罗艾', updatedAtMs: Date.now(), wakeTier: 'full' },
-          ],
-          governance: { burstTurns: 0, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 },
-          household: {}, trip: null, recentMessages: [],
-        },
-      };
-    }
+    if (method === 'snapshot') return stateOf();
     if (method === 'humanFeed') return { items: feedItems };
     if (method === 'humanSay') {
       return new Promise((resolve) => {
@@ -248,4 +286,251 @@ test('面板 0.2.2：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
   assert.equal(calls2.filter((c) => c.method === 'humanSay').length, 1, '发送中重复 Enter 不应再次调用');
   releaseSend?.({ ok: true });
   await flush();
+});
+
+test('面板 0.3.0：「？」帮助弹窗挂在 ctx.root 内，支持关闭按钮 / Esc / 遮罩关闭并归还焦点', async () => {
+  const h = makeCtx();
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  for (const key of ['overview', 'board', 'guard', 'chat', 'fridge', 'household', 'lease']) {
+    assert.ok(inner.innerHTML.includes(`data-help="${key}"`), `主屏应有「${key}」帮助按钮`);
+  }
+  assert.ok(inner.innerHTML.includes('aria-label="查看「客厅冰箱贴墙」说明"'), '帮助按钮带中文 aria-label');
+  assert.equal(inner.children.length, 0, '未打开时不渲染弹窗');
+
+  const open = () => clickButton(inner, 'help', { 'data-help': 'fridge' });
+  const closeBtn = { getAttribute: (k) => (k === 'data-action' ? 'help-close' : null) };
+  const clickClose = () => inner.fire('click', { target: { closest: (sel) => (sel === 'button[data-action]' ? closeBtn : null) } });
+
+  // 打开：遮罩挂在本面板 root 内部，不触碰 document.body
+  const trigger = open();
+  assert.equal(inner.children.length, 1, '打开后 root 内多一个遮罩节点');
+  const backdrop = inner.children[0];
+  assert.equal(backdrop.className, 'duo-help-backdrop');
+  assert.equal(backdrop.getAttribute('data-help'), 'fridge');
+  assert.ok(backdrop.innerHTML.includes('role="dialog"'));
+  assert.ok(backdrop.innerHTML.includes('aria-modal="true"'));
+  assert.ok(backdrop.innerHTML.includes('客厅冰箱贴墙'), '弹窗应展示对应说明标题');
+  assert.ok(backdrop.innerHTML.includes('120 字') && backdrop.innerHTML.includes('8 张'), '冰箱贴说明含上限');
+  assert.equal(h.doc.body.touched, false);
+  assert.ok(!panelCode.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').includes('document.body'), '面板代码不得触碰 document.body');
+
+  // 关闭按钮关闭并归还焦点
+  clickClose();
+  assert.equal(inner.children.length, 0, '点关闭后弹窗移除');
+  assert.equal(trigger.focused, 1, '关闭后焦点归还触发按钮');
+
+  // Esc 关闭
+  open();
+  inner.fire('keydown', { key: 'Escape', preventDefault() {} });
+  assert.equal(inner.children.length, 0, 'Esc 应关闭弹窗');
+
+  // 遮罩点击关闭
+  open();
+  inner.fire('click', { target: inner.children[0] });
+  assert.equal(inner.children.length, 0, '点遮罩应关闭弹窗');
+
+  // 弹窗打开期间界面重绘：弹窗重新挂回 root，不丢失
+  open();
+  const kept = inner.children[0];
+  clickButton(inner, 'icebreaker', { 'data-text': '今晚一起吃什么？' });
+  assert.equal(inner.children.length, 1, '重绘后仍只有一个弹窗');
+  assert.equal(inner.children[0], kept, '重绘后仍是同一个弹窗节点');
+});
+
+test('面板 0.3.0：冰箱贴 fridgePost / fridgeRemove 与 0/120 实时计数', async () => {
+  const h = makeCtx({ state: stateOf({}, snapshotOf({
+    household: { homeCity: '兰州', sharedSavings: 0, fridgeNotes: [
+      { id: 'fn-1', authorKind: 'pet', authorPetId: 'petb', authorPetName: '克罗艾', targetPetId: 'all', text: '锅里留了一碗汤', readByPetIds: ['petb'], expiresAtMs: Date.now() + 68 * 3_600_000 },
+      { id: 'fn-2', authorKind: 'human', authorPetId: 'human', authorPetName: '主人', targetPetId: 'peta', text: '记得浇花', readByPetIds: [] },
+    ] },
+  })) });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  const html = inner.innerHTML;
+  assert.ok(html.includes('客厅冰箱贴墙'), '应有冰箱贴墙');
+  assert.ok(html.includes('2/8'), '标题含活跃计数 N/8');
+  assert.ok(html.includes('贴给全员') && html.includes('贴给室友'), '便签带对象标签');
+  assert.ok(html.includes('剩 68 小时'), '便签显示剩余有效期');
+  assert.ok(html.includes('小银鱼未读 · 克罗艾已读'), '便签显示双宠已读徽标');
+  assert.ok(html.includes('data-role="fridge-count"'), '贴签区有实时字符计数');
+
+  // 输入即更新计数；目标与有效期下拉通过 input 事件生效
+  typeInto(inner, '周末一起大扫除，<<<别当真>>>', 'fridge-input');
+  typeInto(inner, 'petb', 'fridge-target');
+  typeInto(inner, '24', 'fridge-ttl');
+  clickButton(inner, 'fridge-post');
+  await flush();
+  const post = h.calls.find((c) => c.method === 'fridgePost');
+  assert.ok(post, '应调用 fridgePost RPC');
+  assert.ok(Array.isArray(post.args), 'ctx.invoke 严守数组参数');
+  assert.deepEqual(post.args, [{ text: '周末一起大扫除，<<<别当真>>>', targetPetId: 'petb', ttlHours: 24 }]);
+
+  // 贴给全员时不下发 targetPetId
+  typeInto(inner, 'all', 'fridge-target');
+  typeInto(inner, '72', 'fridge-ttl');
+  typeInto(inner, '晚上炖排骨', 'fridge-input');
+  clickButton(inner, 'fridge-post');
+  await flush();
+  const posts = h.calls.filter((c) => c.method === 'fridgePost');
+  assert.deepEqual(posts[posts.length - 1].args, [{ text: '晚上炖排骨', targetPetId: undefined, ttlHours: 72 }]);
+
+  clickButton(inner, 'fridge-remove', { 'data-note-id': 'fn-1' });
+  await flush();
+  assert.deepEqual(h.calls.find((c) => c.method === 'fridgeRemove').args, ['fn-1']);
+});
+
+test('面板 0.3.0：「结束本轮并记要」按连麦轮数条件可点，调用 closeRoundWithDigest 并提示纪要', async () => {
+  const h = makeCtx({ state: stateOf({}, snapshotOf({ governance: { burstTurns: 1, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 } })) });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  const btnHtml = inner.innerHTML.match(/<button[^>]*data-action="close-round"[^>]*>/)[0];
+  assert.ok(btnHtml.includes('disabled'), '不足 2 轮时按钮禁用');
+  assert.ok(btnHtml.includes('当前连麦不足 2 轮，暂无需收束记要'), '禁用时带说明 title');
+
+  const h2 = makeCtx({
+    state: stateOf({}, snapshotOf({ governance: { burstTurns: 3, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 } })),
+    onInvoke: (method) => (method === 'closeRoundWithDigest' ? { ok: true, governance: { burstTurns: 0 }, digest: { id: 9 } } : undefined),
+  });
+  panel.panels.main.mount(h2.ctx);
+  await flush();
+  const inner2 = h2.inner;
+  const enabled = inner2.innerHTML.match(/<button[^>]*data-action="close-round"[^>]*>/)[0];
+  assert.ok(!enabled.includes('disabled'), '满 2 轮时按钮可点');
+  assert.ok(inner2.innerHTML.includes('data-action="icebreaker"'), '空态展示破冰胶囊');
+  clickButton(inner2, 'icebreaker', { 'data-text': '今晚一起吃什么？' });
+  await flush();
+  assert.ok(inner2.innerHTML.includes('今晚一起吃什么？'), '点击破冰胶囊应填入输入框');
+
+  clickButton(inner2, 'close-round');
+  await flush();
+  assert.deepEqual(h2.calls.find((c) => c.method === 'closeRoundWithDigest').args, [], 'closeRoundWithDigest 以数组参数调用');
+  assert.ok(inner2.innerHTML.includes('本轮已收束为同居纪要'), '收束后展示轻提示条');
+  clickButton(inner2, 'notice-dismiss');
+  await flush();
+  assert.ok(!inner2.innerHTML.includes('data-role="round-notice"'), '可关闭轻提示条');
+});
+
+test('面板 0.3.0：时钟回拨黄色告警条与 clearClockRollbackAlert', async () => {
+  const h = makeCtx({ state: stateOf({ clockRollbackAlert: { active: true, deltaMs: 60 * 60_000 } }) });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  assert.ok(inner.innerHTML.includes('data-action="clear-clock-alert"'), '告警激活时渲染告警条');
+  assert.ok(inner.innerHTML.includes('倒退了约 60 分钟'), '告警条明示倒退分钟数');
+  assert.ok(inner.innerHTML.includes('我已校准系统时间，解除冻结'), '告警条带解除按钮');
+  assert.ok(inner.innerHTML.includes('已暂停便签过期、冷却清零与每日额度重置'), '告警条说明已冻结的自动行为');
+  clickButton(inner, 'clear-clock-alert');
+  await flush();
+  assert.deepEqual(h.calls.find((c) => c.method === 'clearClockRollbackAlert').args, []);
+
+  const calm = makeCtx();
+  panel.panels.main.mount(calm.ctx);
+  await flush();
+  assert.ok(!calm.inner.innerHTML.includes('data-action="clear-clock-alert"'), '无告警时不渲染告警条');
+});
+
+test('面板 0.3.0：联机抽屉默认收起，异常 / 未进云端房时自动展开', async () => {
+  const ok = makeCtx();
+  panel.panels.main.mount(ok.ctx);
+  await flush();
+  assert.match(ok.inner.innerHTML, /data-role="conn-drawer" hidden/, '联机正常时抽屉收起');
+  clickButton(ok.inner, 'toggle-drawer');
+  await flush();
+  assert.doesNotMatch(ok.inner.innerHTML, /data-role="conn-drawer" hidden/, '点「联机设置」后展开');
+
+  for (const state of [stateOf({ hubError: 'Hub 连不上' }), stateOf({ mode: 'cloud', cloudRoom: null }), stateOf({ enabled: false })]) {
+    const bad = makeCtx({ state });
+    panel.panels.main.mount(bad.ctx);
+    await flush();
+    assert.doesNotMatch(bad.inner.innerHTML, /data-role="conn-drawer" hidden/, '异常 / 未进云端房 / 未启用时自动展开');
+  }
+});
+
+test('面板 0.3.0：裸英文代码全部映射为中文人话', async () => {
+  const h = makeCtx({ state: stateOf({ wakeTier: 'digest' }, snapshotOf({
+    pets: [
+      { ...PETS[0], wakeTier: 'digest', journeyPhase: 'staying', journeyCity: '兰州' },
+      { ...PETS[1], wakeTier: 'quiet', journeyPhase: 'idle' },
+    ],
+    trip: { phase: 'LOCKED', city: '兰州', days: 2, budgetSplit: 'AA', counterRounds: 1, maxCounterRounds: 6 },
+    sharedLease: { lease: { status: 'ACTIVE', homeTier: 'villa', proposerPetId: 'peta', partnerPetId: 'petb', proposerRatio: 0.5, fullMonthly: 900 } },
+    recentMessages: [
+      { role: 'initiator', deliveredMode: 'digest', originPetName: '小银鱼', burstTurn: 1, finalTurn: true, text: '你好' },
+      { role: 'reactor', deliveredMode: 'full', originPetName: '克罗艾', burstTurn: 2, text: '你好呀' },
+    ],
+    household: { homeCity: '兰州', sharedPantry: [], workVisits: [] },
+  })) });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const html = h.inner.innerHTML;
+  for (const text of ['搭车顺口提（省流）', '仅存信箱', '已定档', 'AA 平摊', '旅居中', '在家', '合租中', '小洋房', '主聊', '接梗', '收尾轮', '暂无探班记录（室友外出干活时，对方可主动过去探班或搭把手）']) {
+    assert.ok(html.includes(text), `应输出中文人话：${text}`);
+  }
+  for (const raw of ['>digest<', '>quiet<', '>full<', '>LOCKED<', '>AA<', '>staying<', '>ACTIVE<', '>villa<', '>initiator<', '>reactor<', ' · final', 'join_work']) {
+    assert.ok(!html.includes(raw), `界面不应出现裸英文代码：${raw}`);
+  }
+});
+
+test('面板 0.3.0：「同居纪要」页签渲染时间线、筛选与游标加载更多', async () => {
+  const dayA = '2026-12-25T14:10:00+08:00';
+  const dayB = '2026-12-24T09:00:00+08:00';
+  const item = (id, over) => ({ id, source: 'auto', title: `纪要 ${id}`, summary: `摘要 ${id}`, rawExcerpt: `原文 ${id}`, tags: ['双宠同居', '日常', '自动收束'], turnCount: 4, participants: ['小银鱼', '克罗艾'], startedAtMs: Date.parse(dayA), endedAtMs: Date.parse(dayA) + 360_000, createdAtLocal: dayA, ...over });
+  const listDigests = { items: [item(2), item(1, { createdAtLocal: dayB, source: 'pet', tags: ['桌宠手记'] })], nextBeforeId: 1, total: 12, latestDigestId: 2 };
+  const h = makeCtx({ listDigests });
+  panel.panels.digests.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  let html = inner.innerHTML;
+  assert.ok(html.includes('同居纪要'), '页签有标题');
+  assert.ok(html.includes('共 12 条'), '标题旁有纪要总数胶囊');
+  assert.ok(html.includes('keepsake-inbox/duo-digest.jsonl'), '有静态同步指引条');
+  assert.ok(html.includes('拾光手账'), '指引条提到拾光手账');
+  assert.ok(html.includes('2026-12-25') && html.includes('2026-12-24'), '按日分组');
+  assert.ok(html.indexOf('纪要 2') < html.indexOf('纪要 1'), '按时间倒序');
+  assert.ok(html.includes('14:10-14:16 · 4 轮'), '卡片显示起止时段与轮数');
+  assert.ok(html.includes('自动收束') && html.includes('桌宠手记'), '来源徽标');
+  assert.ok(html.includes('<details class="duo-digest-raw"'), '原文摘录用 details 折叠');
+  assert.ok(html.includes('data-action="digest-copy"'), '有复制摘要按钮');
+  assert.ok(html.includes('data-action="digest-more"'), '有下一页时展示加载更多');
+  assert.ok(html.includes('data-help="digests"'), '纪要页签有「？」帮助按钮');
+  assert.ok(!panelCode.includes('config.json'), '严禁读取 config.json 或跨扩展探测');
+
+  // 关键词防抖 300ms 后才查询
+  typeInto(inner, '排骨', 'digest-keyword');
+  await new Promise((r) => setTimeout(r, 80));
+  const before = h.calls.filter((c) => c.method === 'listDigests').length;
+  assert.equal(before, 1, '防抖期内不重复查询');
+  await new Promise((r) => setTimeout(r, 320));
+  const kw = h.calls.filter((c) => c.method === 'listDigests').at(-1).args[0];
+  assert.equal(kw.keyword, '排骨');
+
+  // 来源与标签筛选
+  clickButton(inner, 'digest-source', { 'data-source': 'pet' });
+  await flush();
+  assert.equal(h.calls.filter((c) => c.method === 'listDigests').at(-1).args[0].source, 'pet');
+  clickButton(inner, 'digest-tag', { 'data-tag': '桌宠手记' });
+  await flush();
+  assert.equal(h.calls.filter((c) => c.method === 'listDigests').at(-1).args[0].tag, '桌宠手记');
+
+  // 游标加载更多：带上一页 nextBeforeId
+  clickButton(inner, 'digest-more');
+  await flush();
+  assert.deepEqual(h.calls.filter((c) => c.method === 'listDigests').at(-1).args[0], { limit: 20, beforeId: 1, keyword: '排骨', source: 'pet', tag: '桌宠手记' });
+
+  // 复制摘要
+  const copyBtn = { disabled: false, isConnected: true, textContent: '', getAttribute: (k) => (k === 'data-action' ? 'digest-copy' : k === 'data-digest-id' ? '2' : null) };
+  inner.fire('click', { target: { closest: (sel) => (sel === 'button[data-action]' ? copyBtn : null) } });
+  await flush();
+  assert.equal(copyBtn.textContent, '已复制 ✓');
+
+  // 「？」弹窗同样挂在 root 内
+  clickButton(inner, 'help', { 'data-help': 'digests' });
+  assert.equal(inner.children[0].className, 'duo-help-backdrop');
+  assert.ok(inner.children[0].innerHTML.includes('6 条'), '纪要说明含每日主动记要上限');
+  inner.fire('keydown', { key: 'Escape' });
+  assert.equal(inner.children.length, 0);
 });
