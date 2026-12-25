@@ -1090,11 +1090,14 @@ export default {
             lastKey = '';
             render();
             } finally {
-              actionBusy = false;
-              if (!ctx.signal.aborted) {
-                // 按各按钮自己的条件恢复可用态；不能一律解禁（会把「结束本轮」「贴上冰箱」误点亮）
-                help.reattach();
-                render();
+              // 只有非轻操作才收尾重绘；复制 / 破冰 / 帮助等轻操作重绘会冲掉「已复制」提示并让输入框失焦
+              if (!isLightAction) {
+                actionBusy = false;
+                if (!ctx.signal.aborted) {
+                  // 按各按钮自己的条件恢复可用态；不能一律解禁（会把「结束本轮」「贴上冰箱」误点亮）
+                  help.reattach();
+                  render();
+                }
               }
             }
         }, { signal: ctx.signal });

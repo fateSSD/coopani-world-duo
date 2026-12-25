@@ -600,6 +600,35 @@ test('面板 0.3.0：输入冰箱贴后「贴上冰箱」就地解禁；任何�
   assert.deepEqual(inner.blanketEnabled, []);
 });
 
+test('面板 0.3.0：复制类与破冰等轻操作结束后不整屏重绘（「已复制」提示与输入框焦点保留）', async () => {
+  const h = makeCtx({ state: stateOf({ cloudRoom: { inviteCode: 'ABCD1234' } }) });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const inner = h.inner;
+  // 哨兵节点：整屏重绘会把它清掉
+  const mark = () => { const s = makeEl(); inner.appendChild(s); return s; };
+
+  for (const [action, restore] of [['copy-qq', '复制群号'], ['copy-email', '复制邮箱'], ['copy-diag', '复制诊断（报 bug）'], ['copy-suggest', '复制建议模板（提意见）'], ['copy-invite-code', '复制邀请码']]) {
+    const sentinel = mark();
+    const btn = clickButton(inner, action);
+    await flush();
+    assert.equal(btn.textContent, '已复制 ✓', `${action} 点后显示「已复制」`);
+    assert.ok(inner.children.includes(sentinel), `${action} 结束后不应整屏重绘`);
+    for (const id of h.timeouts.splice(0)) clearTimeout(id);
+    assert.equal(btn.textContent, '已复制 ✓', `${action} 提示不会被提前还原成「${restore}」`);
+  }
+
+  // 破冰胶囊自己会重绘一次把话题填进输入框，结束后不能再重绘，否则焦点会丢
+  clickButton(inner, 'icebreaker', { 'data-text': '今晚一起吃什么？' });
+  await flush();
+  assert.ok(inner.innerHTML.includes('今晚一起吃什么？'), '破冰内容填入输入框');
+  const input = inner.querySelector('[data-role="chat-input"]');
+  assert.equal(input.focused, 1, '点破冰胶囊后焦点回到输入框');
+  const sentinel = mark();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(inner.children.includes(sentinel), '破冰胶囊结束后不再整屏重绘');
+});
+
 test('面板 0.3.0：便签对象按 targetPetId 显示并转义，宠物名带 HTML 标签不注入', async () => {
   const evil = '<img src=x onerror=alert(1)>';
   const notes = [
