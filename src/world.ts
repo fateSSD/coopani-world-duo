@@ -37,6 +37,7 @@ import {
   CLOCK_ROLLBACK_TOLERANCE_MS,
   DIGEST_SYNCED_KEYS_MAX,
   isUnreadFridgeNote,
+  clipChars,
   loadDuoRuntimeMeta,
   localIso,
   normalizeWakeTier,
@@ -345,7 +346,7 @@ export class DuoWorld implements World {
         const readers = (n.readByPetIds || [])
           .filter((id) => id !== myId)
           .map((id) => snap.pets.find((p) => p.petId === id)?.petName || '室友');
-        line = `[冰箱贴动态] 室友${readers.join('、')}已读了你留的便签（${n.text.slice(0, 20)}）。`;
+        line = `[冰箱贴动态] 室友${readers.join('、')}已读了你留的便签（${clipChars(n.text, 20)}）。`;
       }
       this.myFridgeNotes.set(n.id, { sig: readSig, expiresAtMs: n.expiresAtMs, text: n.text });
       seen.add(n.id);
@@ -357,7 +358,7 @@ export class DuoWorld implements World {
         this.myFridgeNotes.delete(id);
         if (this.fridgeSelfActed.delete(id)) continue;
         if (!(prev.expiresAtMs && prev.expiresAtMs <= nowMs)) {
-          line = `[冰箱贴动态] 你留的便签（${prev.text.slice(0, 20)}）已不在冰箱上（双方已读自动归档，或被主人/室友揭下）。`;
+          line = `[冰箱贴动态] 你留的便签（${clipChars(prev.text, 20)}）已不在冰箱上（双方已读自动归档，或被主人/室友揭下）。`;
           break;
         }
       }
@@ -878,6 +879,9 @@ export class DuoWorld implements World {
         this.ownedServer = res.ownedServer;
       }
       this.lastHubError = '';
+      // 新连接的 Hub 进程不保留回拨冻结态：任何同步/快照之前先重新告知，防止首拍就做过期清理
+      this.freezeAnnounced = false;
+      await this.syncFreezeToHub(res.client).catch(() => {});
       return res.client;
     })();
     this.hubInitInFlight = p;
@@ -1767,7 +1771,8 @@ export class DuoWorld implements World {
               const res = await client.mutateHousehold(myId, petName, 'fridge_post', {
                 text: args?.text,
                 targetPetId: typeof args?.targetPetId === 'string' ? args.targetPetId.trim() : undefined,
-                ttlHours: typeof args?.ttlHours === 'number' ? args.ttlHours : undefined,
+                // 显式传值原样交给 Hub 严格校验（非法值由 Hub 拒绝），缺省回落 72 小时
+                ttlHours: args?.ttlHours === undefined || args?.ttlHours === null || args?.ttlHours === '' ? undefined : args.ttlHours,
                 authorKind: 'pet',
               });
               return { text: `${res.note}${res.wasTruncated ? '（超过 120 字，已截断）' : ''}` };

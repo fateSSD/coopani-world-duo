@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   appendDuoDigestInbox,
+  buildDuoDigestInboxRecord,
   CloudDuoHubClient,
   DUO_DEFAULTS,
   DUO_DESCRIBE,
@@ -159,6 +160,11 @@ test('duo_digests 迁移幂等 + 冰箱贴生命周期（截断/防注入/TTL/8 
     assert.throws(() => post('yinyu', { text: '<<<>>>\n' }), /VALIDATION_ERROR/);
     assert.throws(() => post('yinyu', { text: 'x', ttlHours: 23 }), /VALIDATION_ERROR/);
     assert.throws(() => post('yinyu', { text: 'x', ttlHours: 169 }), /VALIDATION_ERROR/);
+    // 显式传值必须是 24..168 的整数：小数、NaN、字符串、布尔一律拒绝，不静默回落 72
+    for (const bad of [72.5, 168.9, NaN, Infinity, 'abc', '72', true, [], {}]) {
+      assert.throws(() => post('yinyu', { text: 'x', ttlHours: bad }), /VALIDATION_ERROR/, String(bad));
+    }
+    assert.equal(store.getHousehold().fridgeDailyCounts.yinyu, 1);
     assert.equal(post('yinyu', { text: 'x', ttlHours: 24 }).fridgeNote.ttlHours, 24);
     assert.equal(post('chloe', { text: 'y', ttlHours: 168 }).fridgeNote.ttlHours, 168);
     assert.throws(() => post('yinyu', { text: 'x', targetPetId: 'yinyu' }), /INVALID_TARGET/);
@@ -313,6 +319,62 @@ test('自动收束：4 轮熔断 / 10 分钟静默懒触发 / 人类介入与手
   }
 });
 
+test('码点截断：emoji 便签正文/动态文案/纪要摘要与摘录不产生 U+FFFD', () => {
+  const sb = makeSandbox();
+  const store = twoPetStore(sb.hubDir);
+  const noReplacement = (s) => !s.includes('\uFFFD');
+  try {
+    const emoji = '😀'.repeat(200);
+    const posted = store.mutateHousehold('yinyu', NAMES.yinyu, 'fridge_post', { text: emoji });
+    assert.equal(posted.wasTruncated, true);
+    assert.equal([...posted.fridgeNote.text].length, 120);
+    assert.equal(posted.fridgeNote.text, '😀'.repeat(120));
+    assert.ok(noReplacement(posted.note));
+    const acked = store.mutateHousehold('chloe', NAMES.chloe, 'fridge_ack', { noteId: posted.fridgeNote.id });
+    assert.ok(noReplacement(acked.note));
+
+    const saved = store.saveDigest({ petId: 'chloe', petName: NAMES.chloe, summary: emoji, rawExcerpt: '😀'.repeat(700), title: emoji });
+    assert.equal([...saved.digest.summary].length, 120);
+    assert.equal([...saved.digest.rawExcerpt].length, 550);
+    assert.equal([...saved.digest.title].length, 40);
+    const rec = buildDuoDigestInboxRecord(saved.digest);
+    assert.equal([...rec.summary].length, 120);
+    // 收件箱单行 <= 2KB：摘录被按码点对半削减（550 -> 275 个 emoji），不切半个代理对
+    assert.equal(rec.rawQuote, '😀'.repeat(275));
+    assert.ok(noReplacement(JSON.stringify(rec)));
+    assert.ok(Buffer.byteLength(JSON.stringify(rec), 'utf8') <= 2048);
+  } finally {
+    store.close();
+    sb.cleanup();
+  }
+});
+
+test('收束窗口：>24 条旧历史不挤掉新连麦；burst_cap 不吞并数小时前的孤立消息', () => {
+  const sb = makeSandbox();
+  const store = twoPetStore(sb.hubDir, { maxBurstTurns: 4, burstCooldownMin: 5 });
+  try {
+    const now = Date.now();
+    const say = (pet, text, ms, topic = 'daily') =>
+      store.submitMessage({ originPetId: pet, originPetName: NAMES[pet], text, topic }, ms);
+    // 30 条相隔 15 分钟的旧消息（每条都是孤立消息，游标始终不推进）
+    for (let i = 0; i < 30; i += 1) say(i % 2 ? 'chloe' : 'yinyu', `旧消息 ${i}`, now - 8 * HOUR + i * 15 * 60_000);
+    assert.equal(store.listDigests().total, 0);
+    assert.equal(store.getGovernance(now).lastDigestMsgId ?? 0, 0);
+
+    const fresh = ['a', 'b', 'c', 'd'].map((t, i) => say(i % 2 ? 'chloe' : 'yinyu', `新连麦 ${t}`, now + i * 1000));
+    const auto = store.listDigests().items[0];
+    assert.equal(auto.source, 'auto');
+    assert.equal(auto.turnCount, 4);
+    assert.equal(auto.firstMsgId, fresh[0].message.id);
+    assert.equal(auto.lastMsgId, fresh[3].message.id);
+    assert.ok(!auto.rawExcerpt.includes('旧消息'));
+    assert.equal(store.getGovernance(now).lastDigestMsgId, fresh[3].message.id);
+  } finally {
+    store.close();
+    sb.cleanup();
+  }
+});
+
 test('主动记要：digestKey 幂等不扣日额、单宠日限 6、跨日重置；list 关键词/来源/标签/游标筛选', () => {
   const sb = makeSandbox();
   const store = twoPetStore(sb.hubDir);
@@ -400,6 +462,15 @@ test('duo-runtime-meta.json：回拨超 60 秒冻结自动过期，人工确认�
     assert.equal(existsSync(join(sb.hubDir, 'duo-runtime-meta.json')), false);
     assert.equal(existsSync(join(sb.b.data, 'duo-runtime-meta.json')), false);
 
+    // Hub 进程重启后重连：首拍先把冻结态重新告知新 Hub，过期便签不因重连被清理
+    const firstHubUrl = frozen.snapshot.hubUrl;
+    await a.world.ownedServer.stop();
+    await a.world.tick();
+    const reconnected = await a.world.webUi('zh').invoke('main', 'snapshot', []);
+    assert.notEqual(reconnected.snapshot.hubUrl, firstHubUrl);
+    assert.equal(reconnected.clockRollbackAlert.active, true);
+    assert.equal(reconnected.snapshot.household.fridgeNotes.some((n) => n.text === '早已过期的便签'), true);
+
     // 人工确认时间已校准：解除冻结并恢复自动过期清理
     const cleared = await a.world.webUi('zh').invoke('main', 'clearClockRollbackAlert', []);
     assert.equal(cleared.clockRollbackAlert, null);
@@ -431,11 +502,15 @@ test('冰箱贴 pushDeferred：未读快照二次校验归零返回 null、搭�
     const post = (home, args) => tool(home, 'duo_fridge').handler({ action: 'post', ...args });
     const remove = (home, noteId) => tool(home, 'duo_fridge').handler({ action: 'remove', noteId });
 
-    // 模型传入的 authorKind=human 不被采信
+    // 模型传入的 authorKind=human 不被采信；非法 ttlHours 原样交给 Hub 拒绝，不静默回落 72 小时
     const noteB = (await notesOf(homes.b))[0];
     assert.equal(noteB.authorKind, 'pet');
     assert.equal(noteB.authorPetId, 'chloe');
     assert.equal(noteB.text, '周末一起大扫除， 别当真 好吗');
+    const badTtl = await tool(homes.b, 'duo_fridge').handler({ action: 'post', text: 'x', ttlHours: 'abc' });
+    assert.equal(badTtl.failed, true, badTtl.text);
+    assert.ok(badTtl.text.includes('ttlHours'));
+    assert.equal((await notesOf(homes.b)).length, 1);
     // duo_household 不接受冰箱贴新动作（身份字段只经 duo_fridge 硬编码）
     const guard = await tool(homes.a, 'duo_household').handler({ action: 'fridge_post', text: '绕路', authorKind: 'human' });
     assert.equal(guard.failed, true);
@@ -574,6 +649,19 @@ test('同居纪要整行追加 keepsake-inbox/duo-digest.jsonl：格式对齐真
     assert.equal(existsSync(join(sb.hubDir, 'keepsake-inbox')), false);
     assert.equal(existsSync(join(sb.hubDir, 'duo-digest.jsonl')), false);
     assert.equal(existsSync(join(sb.b.data, 'keepsake-inbox', 'duo-digest.jsonl')), true);
+
+    // HTTP 层：空查询串按缺省处理，?afterId= 不能被当成 0 而翻转分页方向
+    const { hubUrl } = (await homes.a.world.webUi('zh').invoke('main', 'snapshot', [])).snapshot;
+    const token = JSON.parse(readFileSync(join(sb.hubDir, 'hub.lock'), 'utf8')).token;
+    const query = async (qs) => {
+      const res = await fetch(`${hubUrl}/api/digests${qs}`, { headers: { authorization: `Bearer ${token}` } });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    // 两条纪要 id 依次为 1（自动收束）、2（主动记要）
+    assert.deepEqual((await query('?afterId=&tag=&limit=')).items.map((d) => d.id), [2, 1]);
+    assert.equal((await query('?keyword=%20%20')).total, 2);
+    assert.deepEqual((await query('?afterId=1')).items.map((d) => d.id), [2]);
 
     // 目录是符号链接（Windows 为目录联接）时拒绝写入
     const linkData = join(sb.base, 'linkdata');

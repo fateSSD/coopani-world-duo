@@ -89,6 +89,15 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(payload);
 }
 
+/** 业务错误码 → HTTP 状态；未识别的错误码一律 400。 */
+function httpStatusForError(msg: string): number {
+  const head = msg.split(/\s/)[0];
+  if (head === 'FRIDGE_REMOVE_FORBIDDEN' || head === 'FRIDGE_ACK_FORBIDDEN') return 403;
+  if (head === 'FRIDGE_NOTE_NOT_FOUND') return 404;
+  if (head === 'FRIDGE_DAILY_CAP' || head === 'DIGEST_DAILY_CAP') return 429;
+  return 400;
+}
+
 export class DuoHubServer {
   readonly hubDir: string;
   readonly lockPath: string;
@@ -223,14 +232,16 @@ export class DuoHubServer {
 
         if (req.method === 'GET' && u.pathname === '/api/digests') {
           const q = u.searchParams;
-          const num = (k: string) => (q.has(k) ? Number(q.get(k)) : undefined);
+          // 空查询串一律视为缺省（?afterId= 不能被当成 0 而翻转分页方向）
+          const str = (k: string) => (q.get(k) || '').trim() || undefined;
+          const num = (k: string) => (str(k) === undefined ? undefined : Number(str(k)));
           sendJson(res, 200, this.store.listDigests({
             limit: num('limit'),
             beforeId: num('beforeId'),
             afterId: num('afterId'),
-            keyword: q.get('keyword') || undefined,
-            source: (q.get('source') as 'all' | 'auto' | 'pet') || undefined,
-            tag: q.get('tag') || undefined,
+            keyword: str('keyword'),
+            source: str('source') as 'all' | 'auto' | 'pet' | undefined,
+            tag: str('tag'),
           }));
           return;
         }
@@ -453,7 +464,8 @@ export class DuoHubServer {
           }
           return;
         }
-        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        sendJson(res, httpStatusForError(msg), { error: msg });
       }
     });
 

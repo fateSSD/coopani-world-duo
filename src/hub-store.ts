@@ -452,8 +452,9 @@ export class DuoHubStore {
    */
   tryAutoDigestBurstInTx(reason: DigestReason, topicHint: string | undefined, ms: number, gov: GovernanceState = this.getGovernance(ms)): DuoDigest | null {
     const since = gov.lastDigestMsgId ?? 0;
+    // 游标久未推进时可积压 >24 条：先取最新 24 条再按时间正序，保证新连麦不被旧历史挤掉
     const rows = this.db
-      .prepare("SELECT id, origin_pet_id, origin_pet_name, origin_kind, topic, text, ts_ms FROM messages WHERE scope = 'room' AND id > ? ORDER BY id ASC LIMIT 24")
+      .prepare("SELECT * FROM (SELECT id, origin_pet_id, origin_pet_name, origin_kind, topic, text, ts_ms FROM messages WHERE scope = 'room' AND id > ? ORDER BY id DESC LIMIT 24) sub ORDER BY id ASC")
       .all(since) as Array<{ id: number; origin_pet_id: string; origin_pet_name: string; origin_kind?: string; topic: string; text: string; ts_ms: number }>;
     const { draft, lastMsgId } = buildAutoDigestDraft(
       rows.map((r) => ({
@@ -488,7 +489,8 @@ export class DuoHubStore {
         JSON.stringify(draft.participants), JSON.stringify(draft.tags), draft.turnCount,
         draft.firstMsgId, draft.lastMsgId, draft.startedAtMs, draft.endedAtMs, draft.createdAtMs, draft.createdAtLocal,
       ) as { id?: number } | undefined;
-    gov.lastDigestMsgId = draft.lastMsgId;
+    // 游标推进到连续段末尾：段内被剔除的空消息/复读一并视为已消费
+    gov.lastDigestMsgId = lastMsgId;
     this.setKv('governance', gov, ms);
     return inserted ? { ...draft, id: Number(inserted.id) } : null;
   }
@@ -496,16 +498,21 @@ export class DuoHubStore {
   /** 每 tick 静默检查：连麦 >= 2 轮且已静默 10 分钟则懒触发收束并归零 burstTurns。 */
   tickSilenceCheck(nowMs: number = Date.now()): DuoDigest | null {
     if (this.clockFrozen) return null;
-    const gov = this.getGovernance(nowMs);
-    if (gov.burstTurns < 2 || gov.lastMessageTsMs <= 0 || nowMs - gov.lastMessageTsMs <= 10 * 60_000) return null;
+    if (!this.isSilenceDigestDue(nowMs)) return null;
     return this.withImmediateTx(() => {
       const cur = this.getGovernance(nowMs);
+      // 事务内按最新治理态复检，避免与并发重置重复收束
+      if (!this.isSilenceDigestDue(nowMs, cur)) return null;
       const digest = this.tryAutoDigestBurstInTx('silence_timeout', cur.burstTopic, nowMs, cur);
       cur.burstTurns = 0;
       cur.burstTopic = '';
       this.setKv('governance', cur, nowMs);
       return digest;
     });
+  }
+
+  private isSilenceDigestDue(nowMs: number, gov: GovernanceState = this.getGovernance(nowMs)): boolean {
+    return gov.burstTurns >= 2 && gov.lastMessageTsMs > 0 && nowMs - gov.lastMessageTsMs > 10 * 60_000;
   }
 
   private rowToDigest(r: Record<string, unknown>): DuoDigest {
@@ -606,7 +613,7 @@ export class DuoHubStore {
           topic,
           clipChars(sanitizeFridgeText(req.title) || `${petName}的手记`, 40),
           summary,
-          sanitizeDigestExcerpt(req.rawExcerpt),
+          clipChars(sanitizeDigestExcerpt(req.rawExcerpt), 550),
           JSON.stringify([...new Set((Array.isArray(req.participants) ? req.participants : []).map((p) => clipChars(sanitizeFridgeText(p), 32)).filter(Boolean))].slice(0, 4)),
           JSON.stringify(tags),
           ms,
@@ -1210,10 +1217,14 @@ export class DuoHubStore {
         if (targetPetId !== 'all' && (!this.getPet(targetPetId) || (authorKind === 'pet' && targetPetId === cleanPetId))) {
           throw new Error('INVALID_TARGET targetPetId 必须是房内另一位有效成员，不能贴给自己。');
         }
+        // 仅缺省（undefined/null/空串）回落 72 小时；显式传值必须是 24..168 的有限整数，否则拒绝
         let ttlHours = 72;
-        if (payload.ttlHours !== undefined && Number.isFinite(Number(payload.ttlHours))) {
-          ttlHours = Math.floor(Number(payload.ttlHours));
-          if (ttlHours < 24 || ttlHours > 168) throw new Error('VALIDATION_ERROR ttlHours 必须在 24..168 小时之间。');
+        if (payload.ttlHours !== undefined && payload.ttlHours !== null && payload.ttlHours !== '') {
+          const raw = payload.ttlHours;
+          if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 24 || raw > 168) {
+            throw new Error('VALIDATION_ERROR ttlHours 必须是 24..168 之间的整数小时。');
+          }
+          ttlHours = raw;
         }
         pruneExpiredFridgeNotes(h, ms, this.clockFrozen);
         if (h.fridgeNotes.length >= FRIDGE_MAX_ACTIVE) {
@@ -1231,7 +1242,7 @@ export class DuoHubStore {
           authorPetId: authorKind === 'human' ? 'human' : cleanPetId,
           authorPetName: authorKind === 'human' ? '主人' : cleanPetName,
           targetPetId,
-          text: chars.slice(0, FRIDGE_TEXT_MAX).join(''),
+          text: clipChars(sanitizeFridgeText(payload.text), FRIDGE_TEXT_MAX),
           wasTruncated,
           readByPetIds: authorKind === 'pet' ? [cleanPetId] : [],
           ttlHours,
@@ -1242,8 +1253,8 @@ export class DuoHubStore {
         };
         h.fridgeNotes.unshift(fridgeNote);
         note = legacy
-          ? `${cleanPetName}在冰箱贴留了一句话：「${fridgeNote.text.slice(0, 60)}」`
-          : `${authorKind === 'human' ? '主人' : cleanPetName}在冰箱贴了${targetPetId === 'all' ? '给全员' : '给室友'}的便签：「${fridgeNote.text.slice(0, 60)}」（有效期 ${ttlHours} 小时）`;
+          ? `${cleanPetName}在冰箱贴留了一句话：「${clipChars(fridgeNote.text, 60)}」`
+          : `${authorKind === 'human' ? '主人' : cleanPetName}在冰箱贴了${targetPetId === 'all' ? '给全员' : '给室友'}的便签：「${clipChars(fridgeNote.text, 60)}」（有效期 ${ttlHours} 小时）`;
         extra = { fridgeNote, wasTruncated };
         break;
       }
@@ -1258,7 +1269,7 @@ export class DuoHubStore {
           throw new Error('FRIDGE_REMOVE_FORBIDDEN 公共便签不可单方揭下，请改用 fridge_ack 标记本人已读。');
         }
         h.fridgeNotes.splice(idx, 1);
-        note = `${actorKind === 'human' ? '主人' : cleanPetName}揭下了冰箱贴「${target.text.slice(0, 60)}」。`;
+        note = `${actorKind === 'human' ? '主人' : cleanPetName}揭下了冰箱贴「${clipChars(target.text, 60)}」。`;
         extra = { removedNote: target };
         break;
       }
@@ -1275,7 +1286,7 @@ export class DuoHubStore {
           h.fridgeNotes = h.fridgeNotes.filter((n) => n.id !== target.id);
           autoArchived = true;
         }
-        note = autoArchived ? '双方都已读，这张冰箱贴已自动归档。' : `${cleanPetName}已读冰箱贴「${target.text.slice(0, 60)}」。`;
+        note = autoArchived ? '双方都已读，这张冰箱贴已自动归档。' : `${cleanPetName}已读冰箱贴「${clipChars(target.text, 60)}」。`;
         extra = { fridgeNote: target, autoArchived, readByPetIds: target.readByPetIds };
         break;
       }

@@ -155,34 +155,6 @@ export interface HouseholdState {
   updatedAtLocal: string;
 }
 
-export interface WorkVisitRecord {
-  id: string;
-  visitorPetId: string;
-  visitorPetName: string;
-  hostPetId: string;
-  hostPetName: string;
-  workLabel: string;
-  workScene: string;
-  mode: 'drop_by' | 'help' | 'bring_drink';
-  note: string;
-  createdAtMs: number;
-  createdAtLocal: string;
-}
-
-export interface HouseholdState {
-  homeCity: string;
-  sharedSavings: number;
-  lastMealByPetId: string;
-  lastMealTitle: string;
-  lastMealAtLocal: string;
-  sharedPantry: PantryItem[];
-  choreBoard: ChoreItem[];
-  fridgeNotes: FridgeNote[];
-  workVisits?: WorkVisitRecord[];
-  updatedAtMs: number;
-  updatedAtLocal: string;
-}
-
 export interface TripExpense {
   id: string;
   paidByPetId: string;
@@ -198,6 +170,20 @@ export interface TripDiaryEntry {
   city: string;
   text: string;
   atLocal: string;
+}
+
+export interface WorkVisitRecord {
+  id: string;
+  visitorPetId: string;
+  visitorPetName: string;
+  hostPetId: string;
+  hostPetName: string;
+  workLabel: string;
+  workScene: string;
+  mode: 'drop_by' | 'help' | 'bring_drink';
+  note: string;
+  createdAtMs: number;
+  createdAtLocal: string;
 }
 
 export interface TripState {
@@ -704,16 +690,17 @@ export function sanitizeFridgeText(raw: unknown): string {
     .trim();
 }
 
-/** 纪要摘录清洗：保留换行分隔，每行单独清洗，<= 550 字。 */
+/** 纪要摘录清洗：保留换行分隔，每行单独清洗；调用方按码点截断到 <= 550 字。 */
 export function sanitizeDigestExcerpt(raw: unknown): string {
   return String(raw ?? '')
     .split(/\r?\n/)
     .map((line) => sanitizeFridgeText(line))
     .filter(Boolean)
     .join('\n')
-    .slice(0, 550);
+    .trim();
 }
 
+/** 按码点截断（[...text]），不会切断 emoji 代理对产生 U+FFFD。 */
 export function clipChars(s: string, max: number): string {
   const arr = [...s];
   return arr.length > max ? arr.slice(0, max).join('') : s;
@@ -779,13 +766,10 @@ export function buildAutoDigestDraft(
   msgs: readonly DigestSourceMessage[],
   opts: { reason: DigestReason; topicHint?: string; nowMs: number },
 ): { draft: Omit<DuoDigest, 'id'> | null; lastMsgId: number } {
-  // 静默/重置触发时只取尾部连续连麦段（相邻间隔 <= 10 分钟）
-  let window = msgs;
-  if (opts.reason !== 'burst_cap') {
-    let start = msgs.length;
-    while (start > 0 && (start === msgs.length || msgs[start].tsMs - msgs[start - 1].tsMs <= 10 * 60_000)) start -= 1;
-    window = msgs.slice(start);
-  }
+  // 所有触发源一律只取尾部连续连麦段：相邻间隔 > 10 分钟视为上一场，不并入本次纪要
+  let start = msgs.length;
+  while (start > 0 && (start === msgs.length || msgs[start].tsMs - msgs[start - 1].tsMs <= 10 * 60_000)) start -= 1;
+  const window = msgs.slice(start);
   const valid: DigestSourceMessage[] = [];
   let prev: DigestSourceMessage | undefined;
   for (const m of window) {
@@ -880,15 +864,16 @@ export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown>
     sourceWorld: 'duo-digest',
     kind: 'episodic',
     summary: clipChars(sanitizeFridgeText(d.title ? `${d.title}：${d.summary}` : d.summary), FRIDGE_TEXT_MAX),
-    rawQuote: sanitizeDigestExcerpt(d.rawExcerpt),
+    rawQuote: clipChars(sanitizeDigestExcerpt(d.rawExcerpt), 550),
     tags,
     importance: d.source === 'auto' ? 5 : 6,
     tsMs: d.createdAtMs,
     sourceKey: d.digestKey,
   };
-  // 单行 UTF-8 严格 <= 2KB：超限时对半削减摘录
+  // 单行 UTF-8 严格 <= 2KB：超限时按码点对半削减摘录
   while (rec.rawQuote && Buffer.byteLength(JSON.stringify(rec), 'utf8') > 2048) {
-    rec.rawQuote = String(rec.rawQuote).slice(0, Math.floor(String(rec.rawQuote).length / 2));
+    const quote = [...String(rec.rawQuote)];
+    rec.rawQuote = quote.slice(0, Math.floor(quote.length / 2)).join('');
   }
   return rec;
 }
