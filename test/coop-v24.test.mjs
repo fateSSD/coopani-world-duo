@@ -529,6 +529,8 @@ test('主档/水位：缺证隔离、回执越序号冻结且异端/旧回执不
       () => env.engine.preparePreauth(env.sessionA, prepReq(env.now, { legacyFloorCheck: { ...FLOOR_OK, legacyProofComplete: false, missingLegacyHubUuids: ['old'] } })),
       (e) => e instanceof CoopError && e.code === 'COOP_RECONCILE_HOLD',
     );
+    // 干净同步解除此前缺证同步登记的隔离，再继续后续回退冻结用例
+    assert.equal(sync(env, env.sessionA, 'saveA', 1, []).reconcileHold, false);
 
     const a = createWithPreauth(env, { clientRequestId: 'floor-hold', nowMs: env.now + 100 });
     const out = sync(env, env.sessionA, 'saveA', 1).tickets.find((t) => t.stage === 'out' && t.opId === a.opId);
@@ -815,6 +817,200 @@ test('超时与 7 天冻结：OUT 超时必先置 in_never_published，7 天后�
     assert.equal(frozen.frozenFromState, 'OUT_CANCEL_PENDING');
     sync(env, env.sessionB, 'saveB', 1, []);
     assert.equal(env.engine.getOpById(a.opId).state, 'FROZEN_RECONCILE');
+  } finally {
+    env.close();
+  }
+});
+
+test('第三轮回归：双端隔离暂停、同序号相反回执显式冲突、缺实工数不当零工、冻结坏核对保留原因', () => {
+  const env = makeEnv();
+  try {
+    // 1) 目标方隔离时：双端预占已批准也不得建单/封键；恢复后按逐方闭合放行
+    const prepHold = prepareBoth(env, { clientRequestId: 'hold-partner', nowMs: env.now + 50 });
+    const heldB = sync(env, env.sessionB, 'saveB', 1, [], { localHoldReason: 'Life 侧隔离' });
+    assert.equal(heldB.reconcileHold, true);
+    assert.throws(
+      () => env.engine.createOp(env.sessionA, createReq(prepHold.req.nowMs, prepHold.prep, { clientRequestId: 'hold-partner' })),
+      (e) => e instanceof CoopError && e.code === 'COOP_RECONCILE_HOLD',
+    );
+    assert.throws(
+      () => env.engine.sealCreateKey(env.sessionA, {
+        sourceSaveInstanceId: 'saveA', sourceSaveGeneration: 1, clientRequestId: 'hold-partner',
+        actionType: 'gift_roommate', paramsHash: prepHold.prep.initiator.envelope.paramsHash, leaseId: env.leaseId,
+        initiatorDuoId: 'pa', initiatorSaveId: 'saveA', initiatorSaveGen: 1,
+        targetDuoId: 'pb', targetSaveId: 'saveB', targetSaveGen: 1, trustedAmountCents: 1000,
+        originDateKey: SERVICE_DATE, legacyFloorCheck: FLOOR_OK, reportedStateSeq: 10_000, nowMs: env.now + 60,
+      }),
+      (e) => e instanceof CoopError && e.code === 'COOP_RECONCILE_HOLD',
+    );
+    // 目标恢复干净同步后允许建单
+    const unheldB = sync(env, env.sessionB, 'saveB', 1, []);
+    assert.equal(unheldB.reconcileHold, false);
+    const createdHold = env.engine.createOp(env.sessionA, createReq(prepHold.req.nowMs, prepHold.prep, { clientRequestId: 'hold-partner' }));
+    assert.equal(createdHold.created, true);
+    const outHold = sync(env, env.sessionA, 'saveA', 1).tickets.find((t) => t.stage === 'out' && t.opId === createdHold.op.opId);
+    assert.ok(outHold);
+
+    // 2) 同票同序号已确认 committed 后改为 rejected：不得幂等 ACK，保留终态并显式记录冲突
+    const paid = sync(env, env.sessionA, 'saveA', 1, [
+      receiptFor(outHold, env.sessionA, 'saveA', 1, 50, 'committed', {
+        escrowPayload: { kind: 'cash', yuan: 10, bucket: 'own' }, escrowDigest: 'd50',
+      }),
+    ], { keepSeq: true });
+    assert.ok(paid.ackedReceipts.some((p) => p.receiptSeq === 50));
+    const inT = sync(env, env.sessionB, 'saveB', 1).tickets.find((t) => t.stage === 'in' && t.opId === createdHold.op.opId);
+    sync(env, env.sessionB, 'saveB', 1, [receiptFor(inT, env.sessionB, 'saveB', 1, 50, 'committed', { escrowDigest: 'd50' })], { keepSeq: true });
+    assert.equal(env.engine.getOpById(createdHold.op.opId).state, 'APPLIED');
+    const conflicting = sync(env, env.sessionA, 'saveA', 1, [receiptFor(outHold, env.sessionA, 'saveA', 1, 50, 'rejected')], { keepSeq: true });
+    assert.equal(conflicting.ackedTicketIds.length, 0);
+    assert.equal(conflicting.rejectedReceipts[0]?.code, 'COOP_RECEIPT_CONFLICT');
+    assert.equal(env.engine.getOpById(createdHold.op.opId).state, 'APPLIED');
+    assert.match(String(env.engine.getOpById(createdHold.op.opId).frozenEvidence?.conflict || ''), /terminal_APPLIED/);
+
+    // 3) 互助已确认 committed 但缺 workDoneCount：不得当零工 VOIDED，保持 IN_PENDING 并拒收回执
+    const h = createWithPreauth(env, {
+      clientRequestId: 'work-missing', nowMs: env.now + 500, actionType: 'help_farm', params: {}, trustedAmountCents: 0,
+    });
+    const helpIn = sync(env, env.sessionB, 'saveB', 1).tickets.find((t) => t.stage === 'in' && t.opId === h.opId);
+    const noWork = sync(env, env.sessionB, 'saveB', 1, [receiptFor(helpIn, env.sessionB, 'saveB', 1, 1, 'committed')]);
+    assert.equal(noWork.ackedTicketIds.length, 0);
+    assert.equal(noWork.rejectedReceipts[0]?.code, 'COOP_WORK_COUNT_MISSING');
+    assert.equal(env.engine.getOpById(h.opId).state, 'IN_PENDING');
+    // 补齐实工数后可正常入账发奖
+    const withWork = sync(env, env.sessionB, 'saveB', 1, [receiptFor(helpIn, env.sessionB, 'saveB', 1, 2, 'committed', { workDoneCount: 1 })]);
+    assert.equal(withWork.ackedTicketIds.length, 1);
+    assert.equal(env.engine.getOpById(h.opId).state, 'REWARD_PENDING');
+
+    // 4) 冻结态收到摘要不一致的迟到 in 结果：不确认、不退出冻结、原冻结原因/原阶段保留
+    const t = createWithPreauth(env, { clientRequestId: 'frozen-bad-in', nowMs: env.now + 800, actionType: 'share_meal', params: { itemId: 'dish-x' }, trustedAmountCents: 0 });
+    const tout = sync(env, env.sessionA, 'saveA', 1).tickets.find((x) => x.stage === 'out' && x.opId === t.opId);
+    sync(env, env.sessionA, 'saveA', 1, [receiptFor(tout, env.sessionA, 'saveA', 1, 1, 'committed', {
+      escrowPayload: { kind: 'cash', yuan: 10, bucket: 'own' }, escrowDigest: 'df',
+    })]);
+    const tin = sync(env, env.sessionB, 'saveB', 1).tickets.find((x) => x.stage === 'in' && x.opId === t.opId);
+    const afterExpire = env.now + 800 + COOP_OUT_TTL_MS + 3000;
+    sync(env, env.sessionB, 'saveB', 1, [], { nowMs: afterExpire });
+    assert.equal(env.engine.getOpById(t.opId).state, 'IN_CANCEL_PENDING');
+    const frozenAt = afterExpire + COOP_FROZEN_TIMEOUT_MS + 1000;
+    sync(env, env.sessionB, 'saveB', 1, [], { nowMs: frozenAt });
+    const frozenBefore = env.engine.getOpById(t.opId);
+    assert.equal(frozenBefore.state, 'FROZEN_RECONCILE');
+    assert.equal(frozenBefore.frozenFromState, 'IN_CANCEL_PENDING');
+    const badLate = sync(env, env.sessionB, 'saveB', 1, [
+      receiptFor(tin, env.sessionB, 'saveB', 1, 1, 'already_applied', { escrowDigest: 'different' }),
+    ], { nowMs: frozenAt + 10 });
+    assert.equal(badLate.ackedTicketIds.length, 0);
+    const frozenAfter = env.engine.getOpById(t.opId);
+    assert.equal(frozenAfter.state, 'FROZEN_RECONCILE');
+    assert.equal(frozenAfter.frozenFromState, 'IN_CANCEL_PENDING');
+    assert.equal(frozenAfter.frozenEvidence?.kind, 'stale_timeout');
+  } finally {
+    env.close();
+  }
+});
+
+test('第三轮回归：历史库 pending_sync 未确认先隔离、登记表结构残缺按损坏、跨库外部奖励上限与病次必填', () => {
+  const env = makeEnv();
+  try {
+    // 历史库存在未确认落盘（pending_sync）→ 任何新库不得复用该序号
+    const dir = mkdtempSync(join(tmpdir(), 'duo-pending-sync-'));
+    const oldDir = join(dir, 'oldhub');
+    const newDir = join(dir, 'newhub');
+    mkdirSync(oldDir, { recursive: true });
+    mkdirSync(newDir, { recursive: true });
+    const oldStore = new DuoHubStore(oldDir, { maxBurstTurns: 4, burstCooldownMin: 12, dailyChatCap: 40, ttsMutexMaxSec: 12 });
+    const oldMeta = oldStore.coopEngine.getHubMeta();
+    oldStore.close();
+    const db = new DatabaseSync(join(oldDir, 'duo-hub.sqlite'));
+    db.prepare('INSERT INTO duo_coop_pending_sync (pending_id, session_token, pet_id, save_instance_id, save_generation, reported_state_seq, receipts_json, now_ms, created_at_ms, expires_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .run('ps_test', 'tok', 'pa', 'saveX', 1, 9, JSON.stringify([{ receiptSeq: 9 }]), env.now, env.now, env.now + 120_000);
+    db.close();
+    writeFileSync(join(dir, COOP_SAVE_FLOORS_FILE), JSON.stringify({
+      protocolVersion: 2, schemaVersion: 1, updatedAtMs: env.now,
+      saves: {
+        'saveX:1': {
+          saveInstanceId: 'saveX', saveGeneration: 1, globalConfirmedFloor: 8, pendingFloor: 0, updatedAtMs: env.now,
+          hubs: { [oldMeta.hubUuid]: { hubUuid: oldMeta.hubUuid, hubDir: oldDir, confirmedFloor: 8, pendingFloor: 0, lastVerifiedAtMs: env.now } },
+        },
+      },
+    }));
+    const probe = probeAndMergeLegacySaveFloors({
+      dataDir: dir, currentHubUuid: 'hub-new', currentHubDir: newDir, saveInstanceId: 'saveX', saveGeneration: 1, nowMs: env.now,
+    });
+    assert.equal(probe.legacyProofComplete, false);
+    assert.ok((probe.unconfirmedLegacyHubUuids || []).includes(oldMeta.hubUuid));
+    assert.equal(probe.needsRepairLegacyHubUuids?.length || 0, 0, 'pending_sync 不得被 HTTP floor-sync 越权清掉');
+    rmSync(dir, { recursive: true, force: true });
+
+    // 登记表结构残缺（空 saves / 缺 hubs / 嵌套异常）一律 corrupt，不当无历史初装
+    for (const bad of [
+      JSON.stringify({ protocolVersion: 2, schemaVersion: 1, saves: {} }),
+      JSON.stringify({ protocolVersion: 2, schemaVersion: 1, saves: { 'a:1': { saveInstanceId: 'a', saveGeneration: 1, globalConfirmedFloor: 0, pendingFloor: 0 } } }),
+      JSON.stringify({ protocolVersion: 2, schemaVersion: 1, saves: { 'a:1': { saveInstanceId: 'a', saveGeneration: 1, globalConfirmedFloor: 0, pendingFloor: 0, hubs: { h: { confirmedFloor: 0 } } } } }),
+    ]) {
+      const d = mkdtempSync(join(tmpdir(), 'duo-reg-bad-'));
+      writeFileSync(join(d, COOP_SAVE_FLOORS_FILE), bad);
+      assert.equal(loadSaveFloorsFile(d).corrupt, true);
+      rmSync(d, { recursive: true, force: true });
+    }
+
+    // care_sick 无期望病次不得建票
+    assert.throws(
+      () => env.engine.preparePreauth(env.sessionA, prepReq(env.now + 100, {
+        clientRequestId: 'care-no-ep', actionType: 'care_sick', params: { careKind: 'medicine' }, trustedAmountCents: 2800,
+      })),
+      (e) => e instanceof CoopError && e.code === 'COOP_SICK_EPISODE_MISSING',
+    );
+
+    // 跨库外部奖励占用：已 3 奖时第 4 次合法实工免发第四奖（APPLIED + reward_capped，无 reward 票）
+    const ext = [1, 2, 3].map((i) => ({
+      originHubUuid: 'old-hub', saveInstanceId: 'saveA', saveGeneration: 1, serviceDate: SERVICE_DATE,
+      bucket: 'helper_reward', opId: `old-rew-${i}`,
+    }));
+    const fourth = createWithPreauth(env, {
+      clientRequestId: 'fourth-cap', nowMs: env.now + 200, actionType: 'help_farm', params: {}, trustedAmountCents: 0, externalDailyUsage: ext,
+    });
+    const in4 = sync(env, env.sessionB, 'saveB', 1).tickets.find((t) => t.stage === 'in' && t.opId === fourth.opId);
+    sync(env, env.sessionB, 'saveB', 1, [receiptFor(in4, env.sessionB, 'saveB', 1, 1, 'committed', { workDoneCount: 1 })]);
+    const op4 = env.engine.getOpById(fourth.opId);
+    assert.equal(op4.state, 'APPLIED');
+    assert.equal(op4.rewardCapped, true);
+    assert.ok(!sync(env, env.sessionA, 'saveA', 1).tickets.some((t) => t.stage === 'reward' && t.opId === fourth.opId));
+  } finally {
+    env.close();
+  }
+});
+
+test('第三轮回归：对端同步上报的外部日额占用入库并对另一发起方生效（换室友/换库）', () => {
+  const env = makeEnv();
+  try {
+    // B 通过 sync 上报旧库同日已收赠礼 1 次（不依赖 A 本地 usage 文件）
+    const bReport = sync(env, env.sessionB, 'saveB', 1, [], {
+      externalDailyUsage: [{
+        originHubUuid: 'other-old-hub', saveInstanceId: 'saveB', saveGeneration: 1, serviceDate: SERVICE_DATE,
+        bucket: 'gift_roommate_in', opId: 'old-gift-op',
+      }],
+    });
+    assert.equal(bReport.reconcileHold, false);
+    assert.throws(
+      () => createWithPreauth(env, { clientRequestId: 'new-sender-gift', nowMs: env.now + 50 }),
+      (e) => e instanceof CoopError && e.code === 'COOP_DAILY_LIMIT',
+    );
+    // 目标换日（投影目标服务日变化）后可接受新请求；由另一 New env 模拟不同 target projection date
+    const env2 = makeEnv({ dir: mkdtempSync(join(tmpdir(), 'duo-ext-nextday-')) });
+    try {
+      sync(env2, env2.sessionB, 'saveB', 1, [], {
+        externalDailyUsage: [{
+          originHubUuid: 'other-old-hub', saveInstanceId: 'saveB', saveGeneration: 1, serviceDate: SERVICE_DATE,
+          bucket: 'gift_roommate_in', opId: 'old-gift-op',
+        }],
+      });
+      env2.seedPet('pb', env2.now + 60, { serviceDate: '2026-12-28' });
+      const ok = createWithPreauth(env2, { clientRequestId: 'next-day-gift', nowMs: env2.now + 100 });
+      assert.equal(ok.op.actionType, 'gift_roommate');
+    } finally {
+      env2.close();
+    }
   } finally {
     env.close();
   }

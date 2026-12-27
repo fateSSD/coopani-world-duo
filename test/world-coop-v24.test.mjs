@@ -568,3 +568,113 @@ test('病次固定与选料锁定：预占参数含原病次/唯一 itemId，后
     assert.ok(a.tickets().some((t) => t.stage === 'preauth_release' && JSON.stringify(t).includes('mid1')));
   });
 });
+
+test('第三轮真实入口：任一方隔离暂停建单与首发票、恢复逐方闭合；退租/降级后未交付入账票不再发出并转原路退款', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const pending = await a.coop('iso1');
+    assert.ok(!pending.failed, pending.text);
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':iso1:');
+    const pb = b.findTicket('preauth_spend', ':iso1:');
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-iso1' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-iso1' });
+    await b.tick();
+    // 目标方进入隔离（Life quarantine）并在下一轮上报 Hub
+    b.public({ quarantined: true, quarantineReason: '合成隔离', herLocalMoment: { dateKey: SERVICE_DATE } });
+    await b.tick();
+    await a.tick();
+    assert.equal(a.actions().reconcileHold, true, '目标仍隔离时发起方必须暂停（不得建单发 out）');
+    assert.equal(hubQuery(hubDir, "SELECT COUNT(*) n FROM duo_coop_ops WHERE client_request_id='iso1'")[0].n, 0);
+    assert.ok(!a.tickets().some((t) => t.stage === 'out'));
+    // 目标恢复后：B 干净同步闭合自身隔离，A 才能继续建单拿 out
+    b.public({ herLocalMoment: { dateKey: SERVICE_DATE } });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, "SELECT op_id,state FROM duo_coop_ops WHERE client_request_id='iso1'")[0];
+    assert.equal(op?.state, 'OUT_PENDING');
+    assert.ok(a.t('out', op.op_id), '逐方闭合后恢复建单并发 out');
+
+    // 源端已扣款，目标尚未取 in 时退租：目标不再得到首次 in 票，直接转退款核对
+    a.addReceipt(a.t('out', op.op_id), 'committed', {
+      escrowPayload: { kind: 'cash', cents: 1000 }, escrowDigest: 'd-iso1',
+    });
+    await a.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'IN_PENDING');
+    await b.call('duo_lease', { action: 'dissolve' });
+    await b.tick();
+    await a.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'REFUND_PENDING');
+    assert.ok(!b.tickets().some((t) => t.stage === 'in'), '退租后未取过的首次入账票绝不发出');
+    assert.ok(a.tickets().some((t) => t.stage === 'refund'), '已扣款走原路退款核对');
+  });
+  await withPair(async ({ a, b, hubDir }) => {
+    // 仅一方批准时退租：不得保留悬空预占/待办，按契约封键并双端释额
+    const r = await a.coop('endpending');
+    assert.ok(!r.failed, r.text);
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':endpending:');
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-endpending' });
+    await a.tick();
+    await b.call('duo_lease', { action: 'dissolve' });
+    await a.tick();
+    await b.tick();
+    await a.tick();
+    assert.equal(hubQuery(hubDir, "SELECT state FROM duo_coop_ops WHERE client_request_id='endpending'")[0]?.state, 'CREATE_SEALED');
+    assert.ok(a.tickets().some((t) => t.stage === 'preauth_release'));
+    assert.ok(b.tickets().some((t) => t.stage === 'preauth_release'));
+    assert.equal(loadPendingIntents(a.dataDir).length, 0, '退租封存后不残留待决意图');
+  });
+});
+
+test('第三轮真实入口：异参重试不覆盖原意图，已建单同键异参返回冲突不误报已建立', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const first = await a.coop('c30', { amount: 30 });
+    assert.ok(!first.failed, first.text);
+    const conflictPending = await a.coop('c30', { amount: 31 });
+    assert.equal(conflictPending.failed, true);
+    assert.match(conflictPending.text, /冲突|不同/);
+    const intents = loadPendingIntents(a.dataDir);
+    assert.equal(intents.length, 1);
+    assert.equal(intents[0].params.amount, 30, '原意图参数保持不变');
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':c30:');
+    const pb = b.findTicket('preauth_spend', ':c30:');
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-c30' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-c30' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, "SELECT op_id,state,trusted_amount_cents FROM duo_coop_ops WHERE client_request_id='c30'")[0];
+    assert.equal(op?.state, 'OUT_PENDING');
+    assert.equal(op?.trusted_amount_cents, 3000);
+    // 已建单后同键改价：Hub 409 冲突，工具必须返回失败冲突且不改原单
+    const conflictExisting = await a.coop('c30', { amount: 31 });
+    assert.equal(conflictExisting.failed, true);
+    assert.match(conflictExisting.text, /COOP_REQUEST_CONFLICT|冲突/);
+    assert.doesNotMatch(conflictExisting.text, /已建立|响应丢失/);
+    const after = hubQuery(hubDir, "SELECT trusted_amount_cents FROM duo_coop_ops WHERE client_request_id='c30'")[0];
+    assert.equal(after.trusted_amount_cents, 3000);
+  });
+});
+
+test('第三轮真实入口：家具快照来源/租约不一致时不发布旧物关联现租约', async () => {
+  await withPair(async ({ a, b }) => {
+    const t = Date.now() - 1000;
+    a.public({
+      decorSampledAtMs: t,
+      publicDecor: [{ id: 'oldchair', room: 'living_room' }],
+      sharingEnabled: true,
+      sourceSaveId: 'stale_save',
+      sourceSaveGen: 14,
+      leaseId: 'stale_lease',
+    });
+    await a.tick();
+    await b.tick();
+    const snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.ok(snap);
+    assert.deepEqual(snap.items, [], '来源档代/租约不一致的旧家具不得发布');
+    assert.equal(snap.sharingEnabled, false);
+    assert.equal(snap.leaseId, '', '旧物绝不关联当前租约');
+  });
+});
