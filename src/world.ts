@@ -221,6 +221,7 @@ export class DuoWorld implements World {
   /** 轨道三 A：回合级防刷保护（单回合最多成功写入 1 条手记）与待附议搭便车缓存（最多 2 条）。 */
   private digestTurnSeq = 0;
   private digestSavedInTurnSeq = -1;
+  private digestSaveInFlightTurnSeq = -1;
   private inActiveRun = false;
   private pendingSecondHints: DuoDigest[] = [];
 
@@ -2041,7 +2042,8 @@ export class DuoWorld implements World {
               return { text: `同居纪要（共 ${total} 条，显示 ${items.length} 条）：\n${lines.join('\n')}` };
             }
             if (action === 'save') {
-              if (this.inActiveRun && this.digestSavedInTurnSeq === this.digestTurnSeq) {
+              const turnSeq = this.digestTurnSeq;
+              if (this.inActiveRun && (this.digestSavedInTurnSeq === turnSeq || this.digestSaveInFlightTurnSeq === turnSeq)) {
                 return {
                   text: '记要失败（E_TURN_PIN_CAP）：单回合最多成功写入 1 条手记，请等待下一回合再记。',
                   failed: true,
@@ -2049,44 +2051,50 @@ export class DuoWorld implements World {
               }
               const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
               if (!summary) return { text: '记要失败：summary 不能为空。', failed: true };
-              if (client.mode === 'cloud' && !(await this.cloudDigestContractSupported(client))) {
+              // 同步预占本回合写入名额，防止同一回合 Promise.all 并发绕过单回合单条上限
+              if (this.inActiveRun) this.digestSaveInFlightTurnSeq = turnSeq;
+              try {
+                if (client.mode === 'cloud' && !(await this.cloudDigestContractSupported(client))) {
+                  return {
+                    text: '记要失败（CLOUD_DIGEST_UNSUPPORTED）：当前云端 Hub 版本暂不支持同居纪要共鸣分级与来源校验契约，已拒绝保存；请升级云端总服或切回本机模式。',
+                    failed: true,
+                  };
+                }
+                const res = await client.saveDigest({
+                  petId: myId,
+                  petName: myName,
+                  summary,
+                  title: typeof args?.title === 'string' ? args.title.trim() : undefined,
+                  rawExcerpt: typeof args?.rawExcerpt === 'string' ? args.rawExcerpt : undefined,
+                  topic: typeof args?.topic === 'string' ? args.topic.trim() : undefined,
+                  tags: Array.isArray(args?.tags) ? args.tags.filter((t) => typeof t === 'string') : undefined,
+                  digestKey: typeof (args?.digestKey ?? args?.digest_key) === 'string'
+                    ? String(args?.digestKey ?? args?.digest_key).trim()
+                    : undefined,
+                  tag_type: typeof (args?.tag_type ?? args?.tagType) === 'string'
+                    ? String(args?.tag_type ?? args?.tagType).trim()
+                    : undefined,
+                  source_kind: typeof (args?.source_kind ?? args?.sourceKind) === 'string'
+                    ? String(args?.source_kind ?? args?.sourceKind).trim()
+                    : undefined,
+                  source_ref_id: (args?.source_ref_id ?? args?.sourceRefId) !== undefined
+                    ? String(args?.source_ref_id ?? args?.sourceRefId).trim()
+                    : undefined,
+                  due_local_date: typeof (args?.due_local_date ?? args?.dueLocalDate) === 'string'
+                    ? String(args?.due_local_date ?? args?.dueLocalDate).trim()
+                    : undefined,
+                });
+                if (res.created) {
+                  this.digestSavedInTurnSeq = turnSeq;
+                }
                 return {
-                  text: '记要失败（CLOUD_DIGEST_UNSUPPORTED）：当前云端 Hub 版本暂不支持同居纪要共鸣分级与来源校验契约，已拒绝保存；请升级云端总服或切回本机模式。',
-                  failed: true,
+                  text: res.created
+                    ? `已静默记下待共鸣手记「${res.digest.title}」（#${res.digest.id} · 状态：待室友共鸣 · 今日主动记要 ${res.dailyUsed}/${res.dailyCap} 条）；待室友独立共鸣确认后再同步至拾光手账收件箱。`
+                    : `这条纪要之前已经记过（按 digestKey 去重，未重复保存）：${res.digest.title}`,
                 };
+              } finally {
+                if (this.digestSaveInFlightTurnSeq === turnSeq) this.digestSaveInFlightTurnSeq = -1;
               }
-              const res = await client.saveDigest({
-                petId: myId,
-                petName: myName,
-                summary,
-                title: typeof args?.title === 'string' ? args.title.trim() : undefined,
-                rawExcerpt: typeof args?.rawExcerpt === 'string' ? args.rawExcerpt : undefined,
-                topic: typeof args?.topic === 'string' ? args.topic.trim() : undefined,
-                tags: Array.isArray(args?.tags) ? args.tags.filter((t) => typeof t === 'string') : undefined,
-                digestKey: typeof (args?.digestKey ?? args?.digest_key) === 'string'
-                  ? String(args?.digestKey ?? args?.digest_key).trim()
-                  : undefined,
-                tag_type: typeof (args?.tag_type ?? args?.tagType) === 'string'
-                  ? String(args?.tag_type ?? args?.tagType).trim()
-                  : undefined,
-                source_kind: typeof (args?.source_kind ?? args?.sourceKind) === 'string'
-                  ? String(args?.source_kind ?? args?.sourceKind).trim()
-                  : undefined,
-                source_ref_id: (args?.source_ref_id ?? args?.sourceRefId) !== undefined
-                  ? String(args?.source_ref_id ?? args?.sourceRefId).trim()
-                  : undefined,
-                due_local_date: typeof (args?.due_local_date ?? args?.dueLocalDate) === 'string'
-                  ? String(args?.due_local_date ?? args?.dueLocalDate).trim()
-                  : undefined,
-              });
-              if (res.created) {
-                this.digestSavedInTurnSeq = this.digestTurnSeq;
-              }
-              return {
-                text: res.created
-                  ? `已静默记下待共鸣手记「${res.digest.title}」（#${res.digest.id} · 状态：待室友共鸣 · 今日主动记要 ${res.dailyUsed}/${res.dailyCap} 条）；待室友独立共鸣确认后再同步至拾光手账收件箱。`
-                  : `这条纪要之前已经记过（按 digestKey 去重，未重复保存）：${res.digest.title}`,
-              };
             }
             if (action === 'second') {
               const digestId = parseOptInt(args?.digest_id ?? args?.digestId);

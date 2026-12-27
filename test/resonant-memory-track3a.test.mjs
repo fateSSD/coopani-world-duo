@@ -1153,3 +1153,29 @@ test('轨道三 A-11：本机 Hub 拒绝未登记身份附议，已登记室友�
     sb.cleanup();
   }
 });
+
+test('轨道三 A-12：同一 tools 回合并发 save 仍只放行 1 条，不绕过 E_TURN_PIN_CAP', async () => {
+  const sb = makeSandbox();
+  const home = makeWorld(sb, 'a', 'yinyu', {
+    policyOverrides: { digestWriteCooldownMs: 0, dailyPinCap: 4 },
+  });
+  try {
+    await home.world.start(home.host);
+    home.world.onRunPhase({ state: 'tools', round: 1, running: ['duo_digest'] });
+    const digestTool = tool(home, 'duo_digest');
+    const results = await Promise.all([
+      digestTool.handler({ action: 'save', digest_key: 'turn-a', summary: '同回合并发甲' }),
+      digestTool.handler({ action: 'save', digest_key: 'turn-b', summary: '同回合并发乙' }),
+    ]);
+    assert.equal(results.filter((r) => !r.failed).length, 1, JSON.stringify(results.map((r) => r.text)));
+    const rejected = results.find((r) => r.failed);
+    assert.ok(rejected.text.includes('E_TURN_PIN_CAP'), rejected.text);
+    await home.world.tick();
+    const listed = await digestTool.handler({ action: 'list' });
+    const lines = listed.text.split('\n').filter((l) => l.startsWith('- ['));
+    assert.equal(lines.length, 1, '同一回合并发只能落 1 条纪要');
+  } finally {
+    await home.world.stop().catch(() => {});
+    sb.cleanup();
+  }
+});
