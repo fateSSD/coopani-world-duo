@@ -252,6 +252,27 @@ export class DuoHubStore {
         CREATE INDEX IF NOT EXISTS idx_duo_digests_tier ON duo_digests(tier, updated_at_ms DESC);
         CREATE INDEX IF NOT EXISTS idx_duo_digests_updated ON duo_digests(updated_at_ms ASC, id ASC);
       `);
+      // 旧库升级：把已有主动记要按（宠物，本地日）回填到配额账本，只补缺失行，避免当日次数清零
+      const legacyPinRows = this.db
+        .prepare("SELECT author_pet_id AS pet_id, created_at_ms FROM duo_digests WHERE source = 'pet' AND trim(author_pet_id) != ''")
+        .all() as Array<{ pet_id: string; created_at_ms: number }>;
+      if (legacyPinRows.length > 0) {
+        const byDay = new Map<string, { petId: string; day: string; count: number; maxTs: number }>();
+        for (const r of legacyPinRows) {
+          const ms = Number(r.created_at_ms);
+          if (!Number.isFinite(ms) || ms <= 0) continue;
+          const day = localDateKey(ms);
+          const k = `${r.pet_id}\0${day}`;
+          const cur = byDay.get(k) ?? { petId: r.pet_id, day, count: 0, maxTs: 0 };
+          cur.count += 1;
+          cur.maxTs = Math.max(cur.maxTs, ms);
+          byDay.set(k, cur);
+        }
+        const ins = this.db.prepare(
+          'INSERT OR IGNORE INTO duo_digest_guard_ledger (pet_id, local_day, pet_pin_used, last_write_ts_ms) VALUES (?, ?, ?, ?)',
+        );
+        for (const v of byDay.values()) ins.run(v.petId, v.day, v.count, v.maxTs);
+      }
       // 清理历史上可能残留的 NULL pet_id 脏行
       this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
 

@@ -1179,3 +1179,62 @@ test('轨道三 A-12：同一 tools 回合并发 save 仍只放行 1 条，不�
     sb.cleanup();
   }
 });
+
+test('轨道三 A-13：v0.3.0 旧库升级回填当日主动记要次数，不推断曾经独立附议', () => {
+  const sb = makeSandbox();
+  try {
+    mkdirSync(sb.hubDir, { recursive: true });
+    const now = Date.now();
+    const legacyDb = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
+    legacyDb.exec(`
+      CREATE TABLE duo_digests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_key TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL CHECK (source IN ('auto', 'pet')),
+        author_pet_id TEXT NOT NULL DEFAULT '',
+        author_pet_name TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT 'daily',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        raw_excerpt TEXT NOT NULL DEFAULT '',
+        participants_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        first_msg_id INTEGER NOT NULL DEFAULT 0,
+        last_msg_id INTEGER NOT NULL DEFAULT 0,
+        started_at_ms INTEGER NOT NULL DEFAULT 0,
+        ended_at_ms INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        created_at_local TEXT NOT NULL
+      );
+    `);
+    const ins = legacyDb.prepare(`
+      INSERT INTO duo_digests (digest_key, source, author_pet_id, author_pet_name, title, summary, created_at_ms, created_at_local)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    ins.run('old-1', 'pet', 'yinyu', NAMES.yinyu, '旧手记一', '旧库同日第一条', now - 2000, localIso(now - 2000));
+    ins.run('old-2', 'pet', 'yinyu', NAMES.yinyu, '旧手记二', '旧库同日第二条', now - 1000, localIso(now - 1000));
+    ins.run('old-auto', 'auto', '', '', '旧自动纪要', '自动条目不占主动记要配额', now - 500, localIso(now - 500));
+    legacyDb.close();
+
+    const store = new DuoHubStore(sb.hubDir);
+    try {
+      const migrated = store.listDigests().items;
+      assert.equal(migrated.length, 3);
+      assert.ok(migrated.every((d) => d.tier === 'T2_RESONANT'), '旧记录按既有策略迁为 T2_RESONANT');
+      assert.ok(migrated.every((d) => d.secondedByPetId === null && d.secondedAtMs === null), '不推断曾有独立附议');
+      assert.throws(
+        () => store.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '升级后第三条' }, now),
+        /E_DAILY_PIN_CAP/,
+      );
+      const other = store.saveDigest({ petId: 'chloe', petName: NAMES.chloe, summary: '另一只的当日第一条' }, now);
+      assert.equal(other.dailyUsed, 1, '只回填原宠物的当日次数');
+      const nextDay = store.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '次日第一条' }, now + 25 * HOUR);
+      assert.equal(nextDay.dailyUsed, 1);
+    } finally {
+      store.close();
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
