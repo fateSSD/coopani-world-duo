@@ -753,3 +753,247 @@ test('面板 0.4.1：纪要页轮询不打断「加载更多」与展开的摘�
   await flush();
   assert.ok(!inner.innerHTML.includes('纪要读取失败'), '恢复后错误提示消失');
 });
+
+test('面板 0.4.1：换房/换代按房间隔离草稿与目标，旧稿不发往新房，返回原房只恢复自己的草稿', async () => {
+  const makePets = (secondId, secondName) => [
+    { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+    { petId: secondId, petName: secondName, updatedAtMs: Date.now(), wakeTier: 'full' },
+  ];
+  const stateA = stateOf({}, {
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    pets: makePets('petb', '乙'),
+  });
+  const stateB = stateOf({}, {
+    hubMeta: { hubUuid: 'hubB', roomUuid: 'roomB', roomGeneration: 1 },
+    pets: makePets('petc', '丙'),
+  });
+  const feedA = [{ id: 1, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'A消息1', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const feedB = [{ id: 301, originKind: 'pet', originPetId: 'petc', originPetName: '丙', text: 'B消息301', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  let cur = stateA;
+  let curFeed = feedA;
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(cur);
+      if (method === 'humanFeed') return { items: structuredClone(curFeed) };
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  const inner = h.inner;
+  assert.ok(inner.innerHTML.includes('A消息1'));
+  // 在 A 房选择室友、填写聊天与冰箱贴草稿
+  clickButton(inner, 'chat-target', { 'data-target': 'petb' });
+  await flush();
+  typeInto(inner, '甲房见面', 'chat-input');
+  typeInto(inner, '甲房晚餐', 'fridge-input');
+  typeInto(inner, 'petb', 'fridge-target');
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('甲房见面') && inner.innerHTML.includes('甲房晚餐'));
+  // 普通轮询切到 B 房（不同室友）：新房间应空白，旧目标失效回到 @全员
+  cur = stateB;
+  curFeed = feedB;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('B消息301'), '应显示 B 房列表');
+  assert.ok(!inner.innerHTML.includes('甲房见面'), '旧聊天草稿不得留在 B 房');
+  assert.ok(!inner.innerHTML.includes('甲房晚餐'), '旧冰箱贴草稿不得留在 B 房');
+  const capAll = inner.innerHTML.match(/<button[^>]*data-action="chat-target"[^>]*data-target="all"[^>]*>/);
+  assert.ok(capAll && capAll[0].includes('is-active'), '失效目标应回到 @全员 且选中样式一致');
+  const activeCaps = [...inner.innerHTML.matchAll(/<button[^>]*class="[^"]*is-active[^"]*"[^>]*data-action="chat-target"[^>]*>/g)];
+  assert.equal(activeCaps.length, 1, '只能有一个选中目标');
+  assert.ok(/<option value="all" selected>/.test(inner.innerHTML), '冰箱贴目标失效回到全员');
+  // B 房发送必须使用有效目标 'all'，不得沿用 A 房旧目标
+  keydownEnter(inner, 'B房留言');
+  await flush();
+  await flush();
+  const says = h.calls.filter((c) => c.method === 'humanSay');
+  assert.deepEqual(says[says.length - 1].args, ['B房留言', 'all']);
+  // 返回 A 房只恢复 A 房自己的草稿与目标
+  cur = stateA;
+  curFeed = feedA;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('甲房见面') && inner.innerHTML.includes('甲房晚餐'), '返回原房应恢复该房自己的草稿');
+  const capB = inner.innerHTML.match(/<button[^>]*data-action="chat-target"[^>]*data-target="petb"[^>]*>/);
+  assert.ok(capB && capB[0].includes('is-active'), '返回原房应恢复原有效目标');
+  assert.ok(/<option value="petb" selected>/.test(inner.innerHTML), '返回原房应恢复冰箱贴目标');
+});
+
+test('面板 0.4.1：快速往返换房时列表房间身份核对丢弃过时列表，不改画面/读标/未读', async () => {
+  const stateA = stateOf({}, {
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    pets: [
+      { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+      { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+    ],
+  });
+  const stateB = stateOf({}, {
+    hubMeta: { hubUuid: 'hubB', roomUuid: 'roomB', roomGeneration: 1 },
+    pets: [
+      { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+      { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+    ],
+  });
+  const feedA = [{ id: 1, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'A消息1', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const feedB = [{ id: 301, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'B消息301', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  let armed = false;
+  let cur = stateA;
+  let snapshotCalls = 0;
+  let feedCalls = 0;
+  let releaseFeed = null;
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') {
+        if (armed) {
+          snapshotCalls += 1;
+          if (snapshotCalls === 1) {
+            const ret = structuredClone(stateA);
+            cur = stateB; // 宿主在首个快照后切到 B
+            return ret;
+          }
+          if (snapshotCalls === 2) {
+            const ret = structuredClone(stateB); // 读取时快照见证列表属于 B
+            cur = stateA; // 宿主随后快速切回 A 并让 B 列表迟到返回
+            const rel = releaseFeed;
+            releaseFeed = null;
+            queueMicrotask(() => { if (rel) rel({ items: structuredClone(feedB) }); });
+            return ret;
+          }
+        }
+        return structuredClone(cur);
+      }
+      if (method === 'humanFeed') {
+        if (armed) {
+          feedCalls += 1;
+          if (feedCalls === 1) return new Promise((resolve) => { releaseFeed = resolve; });
+          return { items: structuredClone(feedA) };
+        }
+        return { items: structuredClone(feedA) };
+      }
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  const inner = h.inner;
+  assert.ok(inner.innerHTML.includes('A消息1'));
+  // 开启往返：首个快照 A → 列表 B → 读取时见证 B → 回 A；随后重取 A 正常列表
+  armed = true;
+  snapshotCalls = 0;
+  feedCalls = 0;
+  cur = stateA;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('A消息1'), '最终应显示 A 房列表');
+  assert.ok(!inner.innerHTML.includes('B消息301'), 'B 房过时列表绝不能写入 A 房界面');
+  assert.ok(!/↓ 有 [1-9]\d* 条新消息/.test(inner.innerHTML), '过时列表不得污染未读/浮标');
+  assert.ok(snapshotCalls >= 2, '往返期间应检测到列表房间身份不一致并重取');
+  // 宿主提供 roomKey 且与快照不一致：整组结果丢弃，保留旧列表
+  let rejectOnce = true;
+  const h2 = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(stateA);
+      if (method === 'humanFeed') {
+        if (rejectOnce) {
+          rejectOnce = false;
+          return { items: structuredClone(feedB), roomKey: 'local:C:/other:otherHub:roomB:1' };
+        }
+        return { items: structuredClone(feedA) };
+      }
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h2.ctx);
+  await flush();
+  await flush();
+  assert.ok(h2.inner.innerHTML.includes('A消息1'));
+  assert.ok(!h2.inner.innerHTML.includes('B消息301'), 'roomKey 不一致的过时列表不得写入');
+});
+
+test('面板 0.4.1：协作卡片分列待确认、处理中与终态，待确认不计已完成且终态可见', async () => {
+  const now = Date.now();
+  const h = makeCtx({
+    state: stateOf(
+      {
+        pendingCoopIntents: [
+          { clientRequestId: 'pend1', actionType: 'gift_roommate', targetDuoId: 'petb', serviceDate: '2026-12-27', trustedAmountCents: 1000, createdAtMs: now - 5000, updatedAtMs: now - 5000, uncertain: false },
+        ],
+      },
+      {
+        coopOps: [
+          { opId: 'op_active', actionType: 'share_meal', state: 'IN_PENDING', initiatorDuoId: 'peta', targetDuoId: 'petb', serviceDate: '2026-12-27', trustedAmountCents: 0, createdAtMs: now - 60000, updatedAtMs: now - 1000 },
+          { opId: 'op_done', actionType: 'gift_roommate', state: 'APPLIED', initiatorDuoId: 'peta', targetDuoId: 'petb', serviceDate: '2026-12-27', trustedAmountCents: 1000, createdAtMs: now - 120000, updatedAtMs: now - 30000 },
+        ],
+      },
+    ),
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  const html = h.inner.innerHTML;
+  assert.ok(html.includes('同居协作动态'));
+  assert.ok(html.includes('待确认 1') && html.includes('进行中 1 条'), '待确认与进行中分别计数');
+  assert.ok(html.includes('已登记，待双方确认') && html.includes('尚未建单'), '待确认单独分区且不宣称到账');
+  assert.ok(html.includes('已建单，处理中') && html.includes('等待室友接收'), '已建单处理中分区');
+  assert.ok(html.includes('历史终态') && html.includes('已完成'), '有进行中时终态仍可见');
+  assert.ok(html.includes('data-pending-state="registered"') && html.includes('data-op-state="APPLIED"'));
+  assert.ok(!html.includes('当前暂无已登记或已建单'), '有待确认或记录时不得笼统显示暂无记录');
+});
+
+test('面板 0.4.1：冷却为0时普通空闲轮询不强制刷新，仅由正转零触发一次', async () => {
+  let cur = stateOf({}, {
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    governance: { burstTurns: 0, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 },
+  });
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(cur);
+      if (method === 'humanFeed') return { items: [] };
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  const feedCalls = () => h.calls.filter((c) => c.method === 'humanFeed').length;
+  const base = feedCalls();
+  // 冷却为 0，静置多轮 1s 检查也不得强制刷新
+  for (let i = 0; i < 4; i += 1) {
+    h.intervals[1]();
+    await flush();
+  }
+  assert.equal(feedCalls(), base, '冷却为0静置不得每秒强刷');
+  // 先让状态进入正冷却
+  cur = stateOf({}, {
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    governance: { burstTurns: 1, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: Date.now() + 150 },
+  });
+  h.intervals[0]();
+  await flush();
+  await flush();
+  const activeCount = feedCalls();
+  h.intervals[1]();
+  await flush();
+  assert.equal(feedCalls(), activeCount, '冷却仍为正时只更新徽标不刷新');
+  await new Promise((r) => setTimeout(r, 190));
+  // 转零时触发一次强刷
+  h.intervals[1]();
+  await flush();
+  await flush();
+  const afterZero = feedCalls();
+  assert.equal(afterZero, activeCount + 1, '冷却由正转零强制刷新一次');
+  h.intervals[1]();
+  await flush();
+  await flush();
+  assert.equal(feedCalls(), afterZero, '归零后后续秒级检查不再强刷');
+});

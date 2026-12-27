@@ -61,7 +61,7 @@ import {
   type CoopSealCreateRequest,
   type CoopStageTicket,
 } from './coop-ops.ts';
-import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile } from './shared-lease.ts';
+import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile, buildClearedDuoSharedLeaseTicket } from './shared-lease.ts';
 import {
   appendDuoDigestInbox,
   appendDuoDigestSupersedeInbox,
@@ -190,6 +190,23 @@ function ticketOwnerTagFromTicketFile(dataDir: string): string {
   } catch {
     return '';
   }
+}
+
+/** 与面板 roomKeyOf 完全同式：列表/快照一致性校验共用（含模式、Hub 目录/云端房、房 UUID、房代）。 */
+function uiRoomKeyOf(s: {
+  mode?: string;
+  hubDir?: string;
+  cloudHubUrl?: string;
+  cloudRoom?: { roomId?: string; inviteCode?: string } | null;
+  hubMeta?: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } | null;
+}): string {
+  const hm = s.hubMeta || {};
+  const ctxPart = `${hm.hubUuid || ''}:${hm.roomUuid || ''}:${hm.roomGeneration ?? ''}`;
+  if (s.mode === 'cloud') {
+    const room = s.cloudRoom || {};
+    return `cloud:${room.roomId || room.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}`;
+  }
+  return `local:${s.hubDir || ''}:${ctxPart}`;
 }
 
 export class DuoWorld implements World {
@@ -3687,6 +3704,49 @@ export class DuoWorld implements World {
     }
   }
 
+  /** 当前 Hub/档代下已在本机登记但尚未建单的待确认意图（供 coop_status 与面板分列展示，绝不当作已完成）。 */
+  private listPendingCoopIntentViews(
+    hubMeta: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } | null | undefined,
+    lifeMeta?: { saveInstanceId?: string; saveGeneration?: number } | null,
+  ): Array<{
+    clientRequestId: string;
+    actionType: string;
+    targetDuoId: string;
+    serviceDate: string;
+    trustedAmountCents: number;
+    createdAtMs: number;
+    updatedAtMs: number;
+    uncertain: boolean;
+  }> {
+    if (!this.opts.dataDir) return [];
+    const hubUuid = String(hubMeta?.hubUuid || '').trim();
+    if (!hubUuid) return [];
+    const roomUuid = String(hubMeta?.roomUuid || '').trim();
+    const roomGen = hubMeta?.roomGeneration;
+    const list = loadPendingIntents(this.opts.dataDir).filter((it) => {
+      if (!it || it.originHubUuid !== hubUuid) return false;
+      if (roomUuid && it.roomUuid && it.roomUuid !== roomUuid) return false;
+      if (roomGen !== undefined && roomGen !== null && it.roomGeneration !== undefined && Number(it.roomGeneration) !== Number(roomGen)) return false;
+      if (lifeMeta?.saveInstanceId && it.sourceSaveInstanceId && it.sourceSaveInstanceId !== lifeMeta.saveInstanceId) return false;
+      if (lifeMeta?.saveGeneration !== undefined && lifeMeta?.saveGeneration !== null && it.sourceSaveGeneration !== undefined
+        && Number(it.sourceSaveGeneration) !== Number(lifeMeta.saveGeneration)) return false;
+      return true;
+    });
+    return list
+      .map((it) => ({
+        clientRequestId: String(it.clientRequestId || ''),
+        actionType: String(it.actionType || ''),
+        targetDuoId: String(it.targetDuoId || ''),
+        serviceDate: String(it.serviceDate || ''),
+        trustedAmountCents: Number(it.trustedAmountCents) || 0,
+        createdAtMs: Number(it.createdAtMs) || 0,
+        updatedAtMs: Number(it.updatedAtMs) || 0,
+        uncertain: Boolean(it.uncertain),
+      }))
+      .sort((a, b) => (b.createdAtMs - a.createdAtMs) || (b.updatedAtMs - a.updatedAtMs))
+      .slice(0, 20);
+  }
+
   /** 处理 `duo_household` 新增 6 个本机守恒协作动作（5 写 + `coop_status`）。 */
   private async handleCoopHouseholdAction(action: string, args: Record<string, unknown>): Promise<ToolOutcome> {
     if (this.resolveMode() === 'cloud') {
@@ -3731,9 +3791,8 @@ export class DuoWorld implements World {
           noticeLines.push(`⚠️ 回执上传受阻：${String(actFile.uploadError)}`);
         }
         const notice = noticeLines.length ? `${noticeLines.join('\n')}\n` : '';
-        if (!res.ops.length) {
-          return { text: `${notice}当前暂无进行中或近期的同居协作单。` };
-        }
+        const lifeMeta = this.readLocalLifeCoopMeta(Date.now());
+        const pendingIntents = this.listPendingCoopIntentViews(res.hubMeta, lifeMeta);
         const nowMs = Date.now();
         const actZh: Record<string, string> = {
           share_meal: '拼桌共食',
@@ -3755,12 +3814,32 @@ export class DuoWorld implements World {
           FROZEN_RECONCILE: '暂停待核对',
           CREATE_SEALED: '已封存',
         };
-        const lines = res.ops.slice(0, 10).map((o) => {
-          const ageMin = Math.max(0, Math.floor((nowMs - o.createdAtMs) / 60_000));
-          const ageStr = ageMin < 1 ? '刚刚' : (ageMin < 60 ? `${ageMin} 分钟` : `${Math.floor(ageMin / 60)} 小时`);
-          return `- [${o.opId}] ${actZh[o.actionType] || o.actionType} · ${stZh[o.state] || o.state} · 单龄 ${ageStr}（服务日 ${o.serviceDate}）`;
-        });
-        return { text: `${notice}同居协作动态（共 ${res.ops.length} 条）：\n${lines.join('\n')}` };
+        const terminalStates = new Set(['APPLIED', 'VOIDED', 'REFUNDED', 'CREATE_SEALED']);
+        if (!res.ops.length && !pendingIntents.length) {
+          return { text: `${notice}当前暂无已登记或已建单的同居协作单。` };
+        }
+        const ageText = (createdAtMs: number) => {
+          const ageMin = Math.max(0, Math.floor((nowMs - createdAtMs) / 60_000));
+          return ageMin < 1 ? '刚刚' : (ageMin < 60 ? `${ageMin} 分钟` : `${Math.floor(ageMin / 60)} 小时`);
+        };
+        const sections: string[] = [];
+        if (pendingIntents.length) {
+          const lines = pendingIntents.map((it) => {
+            const st = it.uncertain ? '状态待核对（已暂停自动推进）' : '待双方确认';
+            return `- [已登记] ${actZh[it.actionType] || it.actionType} · ${st} · 登记 ${ageText(it.createdAtMs)}（服务日 ${it.serviceDate || '-'}）`;
+          });
+          sections.push(`已登记，待双方确认（${pendingIntents.length} 条；尚未建单，未扣款/未到账）：\n${lines.join('\n')}`);
+        }
+        const activeOps = res.ops.filter((o) => !terminalStates.has(String(o.state)));
+        const doneOps = res.ops.filter((o) => terminalStates.has(String(o.state)));
+        const opLine = (o: (typeof res.ops)[number]) => `- [${o.opId}] ${actZh[o.actionType] || o.actionType} · ${stZh[o.state] || o.state} · 单龄 ${ageText(o.createdAtMs)}（服务日 ${o.serviceDate}）`;
+        if (activeOps.length) {
+          sections.push(`已建单，处理中（${activeOps.length} 条；阶段状态不代表到账，以 Life 账本为准）：\n${activeOps.slice(0, 10).map(opLine).join('\n')}`);
+        }
+        if (doneOps.length) {
+          sections.push(`历史终态（最近 ${Math.min(doneOps.length, 5)} 条；阶段状态不代表到账，以 Life 账本为准）：\n${doneOps.slice(0, 5).map(opLine).join('\n')}`);
+        }
+        return { text: `${notice}同居协作动态：\n${sections.join('\n')}` };
       } catch (err) {
         return { text: `查询同居协作状态失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
       }
@@ -4161,7 +4240,7 @@ export class DuoWorld implements World {
   }
   /** 把本实例 life 写入的合租回执上报本机 Hub，并把本机视角最新票据原子写回 dataDir/duo-shared-lease.json。 */
   private async pumpLeaseFromHub(client: unknown): Promise<void> {
-    const c = client as { syncLease?: (p: Record<string, unknown>) => Promise<{ ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }> } | null;
+    const c = client as { syncLease?: (p: Record<string, unknown>) => Promise<{ ok?: boolean; ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }> } | null;
     if (!c || typeof c.syncLease !== 'function' || !this.opts.dataDir || this.resolveMode() !== 'local') return;
     const myDuoPetId = this.resolvePetId();
     const rc = readLocalLeaseReceiptFile(this.opts.dataDir);
@@ -4201,6 +4280,9 @@ export class DuoWorld implements World {
     });
     if (res?.ticket) {
       writeDuoSharedLeaseTicket(this.opts.dataDir, res.ticket);
+    } else if (res?.ok === true) {
+      // Hub 明确应答成功且本实例视角确无合租/票据：清当前投影，避免旧房家具/合租标记残留；失败/异常不清
+      writeDuoSharedLeaseTicket(this.opts.dataDir, buildClearedDuoSharedLeaseTicket(myDuoPetId, nowMs));
     }
   }
 
@@ -4398,6 +4480,10 @@ export class DuoWorld implements World {
               this.cloudRoom = snap.room;
             }
           }
+          const pendingCoopIntents = this.listPendingCoopIntentViews(
+            snap?.hubMeta ?? this.lastCoopHubMeta ?? null,
+            this.readLocalLifeCoopMeta(Date.now()),
+          );
           return {
             version: PKG_VERSION,
             enabled: this.cfg.enabled,
@@ -4416,6 +4502,7 @@ export class DuoWorld implements World {
             fridgeDailyCap: FRIDGE_DAILY_CAP,
             fridgeMaxActive: FRIDGE_MAX_ACTIVE,
             snapshot: snap,
+            pendingCoopIntents,
           };
         }
 
@@ -4693,6 +4780,8 @@ export class DuoWorld implements World {
           const res = await client.mutateLease(this.resolvePetId(), this.resolvePetName(), 'dissolve', { reason });
           if ((res as { ticket?: import('./shared-lease.ts').DuoSharedLeaseTicket | null }).ticket) {
             writeDuoSharedLeaseTicket(this.opts.dataDir, (res as { ticket: import('./shared-lease.ts').DuoSharedLeaseTicket }).ticket);
+          } else {
+            await this.pumpLeaseFromHub(client).catch(() => {});
           }
           return res;
         }
@@ -4715,7 +4804,18 @@ export class DuoWorld implements World {
           const limit = typeof argList[0] === 'number' && Number.isFinite(argList[0]) ? Math.floor(argList[0]) : 100;
           const client = await this.ensureClientForTool();
           if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
-          return await client.humanFeed(limit);
+          const preMode = this.resolveMode();
+          const preHubDir = this.resolveHubDir();
+          const preCloudUrl = this.resolveCloudHubUrl();
+          const preCloudRoom = this.cloudRoom ? { ...this.cloudRoom } : null;
+          const preHubMeta = this.lastSnapshot?.hubMeta ?? null;
+          const feed = await client.humanFeed(limit);
+          // 列表响应自带读取时房间身份：本地 Hub 随同一响应返回 hubMeta；云端用发起读取时的房间上下文
+          const hubMeta = (feed as { hubMeta?: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } }).hubMeta ?? preHubMeta;
+          const roomKey = uiRoomKeyOf({
+            mode: preMode, hubDir: preHubDir, cloudHubUrl: preCloudUrl, cloudRoom: preCloudRoom, hubMeta,
+          });
+          return { ...feed, roomKey };
         }
 
         if (method === 'setWakeTier') {

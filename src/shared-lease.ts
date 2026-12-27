@@ -301,6 +301,28 @@ export function initSharedLeaseTables(db: DatabaseSync): void {
   addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN sharing_enabled INTEGER NOT NULL DEFAULT 1");
 }
 
+/** 确知当前实例无合租时的清空投影票据（仅清本机展示/共享缓存，不删 Hub 历史单、退款或待核依据）。 */
+export function buildClearedDuoSharedLeaseTicket(selfPetId: string, nowMs = Date.now()): DuoSharedLeaseTicket {
+  return {
+    schemaVersion: 1,
+    updatedAtMs: nowMs,
+    selfPetId: String(selfPetId || ''),
+    partnerPetId: '',
+    partnerName: '',
+    activeLease: null,
+    partnerPublicDecor: [],
+    partnerPublicDecorSnapshot: {
+      items: [],
+      decorSampledAtMs: 0,
+      sourceSaveId: '',
+      sourceSaveGen: 0,
+      leaseId: '',
+      sharingEnabled: false,
+    },
+    pendingTransfers: [],
+  };
+}
+
 export function writeDuoSharedLeaseTicket(dataDir: string, ticket: DuoSharedLeaseTicket): string {
   const file = join(dataDir, SHARED_LEASE_TICKET_FILE);
   mkdirSync(dirname(file), { recursive: true });

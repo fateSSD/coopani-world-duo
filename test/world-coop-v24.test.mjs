@@ -855,3 +855,91 @@ test('第四轮真实入口：查单不明期间换新租约后同键重试不�
     assert.ok(b.tickets().some((t) => t.stage === 'preauth_release'));
   });
 });
+
+test('第四轮真实入口：切到无合租新房间首次成功同步清空共享投影，暂时失败不清且旧库历史保留', async () => {
+  await withPair(async ({ a, b, hubDir, base }) => {
+    const t = Date.now() - 500;
+    a.public({ decorSampledAtMs: t, publicDecor: [{ id: 'mint_sofa', name: '薄荷沙发', room: 'living_room' }], sharingEnabled: true });
+    await a.tick();
+    await b.tick();
+    const oldDoc = b.read('duo-shared-lease');
+    assert.equal(oldDoc?.activeLease?.status, 'ACTIVE');
+    assert.equal(oldDoc?.partnerPublicDecorSnapshot?.items?.[0]?.name, '薄荷沙发');
+    // 暂时同步失败：不得清空旧投影
+    const c0 = b.world.localClient;
+    const origSync0 = c0.syncLease.bind(c0);
+    c0.syncLease = async () => { throw new Error('temporary network down'); };
+    await b.tick();
+    assert.equal(b.read('duo-shared-lease')?.activeLease?.status, 'ACTIVE', '暂时同步失败不得清旧投影');
+    c0.syncLease = origSync0;
+    await b.tick();
+    assert.equal(b.read('duo-shared-lease')?.activeLease?.status, 'ACTIVE');
+    await b.stop();
+    const hub2 = join(base, 'hub2');
+    mkdirSync(hub2, { recursive: true });
+    const server2 = new DuoHubServer(hub2, 'peta', 'local-test');
+    await server2.start();
+    const b2 = makeSide(base, hub2, 'petb');
+    try {
+      await b2.init();
+      await b2.tick();
+      const cleared = b2.read('duo-shared-lease');
+      assert.equal(cleared?.activeLease, null, '确知无租约后清合租状态');
+      assert.deepEqual(cleared?.partnerPublicDecor, [], '清家具列表');
+      assert.equal(cleared?.partnerPublicDecorSnapshot?.sharingEnabled, false, '共享标记置假');
+      assert.equal(cleared?.partnerPublicDecorSnapshot?.items?.length, 0);
+      assert.equal(cleared?.partnerPublicDecorSnapshot?.sourceSaveId, '');
+      assert.ok(Number(cleared?.updatedAtMs) > Number(oldDoc?.updatedAtMs || 0), '投影更新时间刷新');
+      const snap = await b2.world.webUi('zh').invoke('main', 'snapshot', []);
+      assert.equal(snap.snapshot?.sharedLease?.lease || null, null, '新快照无合租');
+      assert.equal((snap.snapshot?.pets || []).length, 1);
+      assert.equal((snap.snapshot?.pets?.[0]?.publicDecor || []).length, 0);
+      const oldRows = hubQuery(hubDir, "SELECT COUNT(*) n FROM shared_leases WHERE status='ACTIVE'")[0]?.n;
+      assert.equal(oldRows, 1, '旧 Hub 历史/退租依据不得被删');
+    } finally {
+      await b2.stop().catch(() => {});
+      await server2.stop().catch(() => {});
+    }
+  });
+});
+
+test('第四轮真实入口：登记待双方确认与已建单分列展示，查询与面板不笼统暂无；humanFeed 携带房间身份', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const r = await a.coop('ui-pend');
+    assert.ok(!r.failed, r.text);
+    let st = await a.call('duo_household', { action: 'coop_status' });
+    assert.match(st.text, /已登记/);
+    assert.match(st.text, /待双方确认/);
+    assert.match(st.text, /尚未建单/);
+    assert.doesNotMatch(st.text, /暂无/);
+    assert.doesNotMatch(st.text, /已建单，处理中/);
+    let snap = await a.world.webUi('zh').invoke('main', 'snapshot', []);
+    assert.equal(snap.pendingCoopIntents?.length, 1, '面板快照应含待确认登记');
+    assert.equal(snap.pendingCoopIntents[0].clientRequestId, 'ui-pend');
+    assert.equal(snap.pendingCoopIntents[0].actionType, 'gift_roommate');
+    assert.equal(snap.pendingCoopIntents[0].uncertain, false);
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':ui-pend:');
+    const pb = b.findTicket('preauth_spend', ':ui-pend:');
+    assert.ok(pa && pb);
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-ui' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-ui' });
+    await b.tick();
+    await a.tick();
+    snap = await a.world.webUi('zh').invoke('main', 'snapshot', []);
+    assert.equal(snap.pendingCoopIntents?.length, 0, '建单后不再列待确认');
+    assert.ok((snap.snapshot?.coopOps || []).some((o) => o.state === 'OUT_PENDING'), '已建单进入处理中');
+    st = await a.call('duo_household', { action: 'coop_status' });
+    assert.match(st.text, /已建单，处理中/);
+    assert.match(st.text, /等待发起方确认/);
+    assert.doesNotMatch(st.text, /暂无/);
+    const hm = snap.snapshot?.hubMeta;
+    assert.ok(hm?.hubUuid && hm?.roomUuid);
+    const feed = await a.world.webUi('zh').invoke('main', 'humanFeed', [10]);
+    assert.equal(typeof feed.roomKey, 'string');
+    assert.equal(feed.roomKey, `local:${snap.hubDir}:${hm.hubUuid}:${hm.roomUuid}:${hm.roomGeneration}`);
+    assert.equal(feed.hubMeta?.hubUuid, hm.hubUuid);
+    void hubDir;
+  });
+});

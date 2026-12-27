@@ -555,8 +555,8 @@ export interface IDuoHubClient {
   setTtsSpeaking(petId: string, speaking: boolean, durationMs?: number): Promise<{ pet: PetProjection | null }>;
   say(req: SayRequest): Promise<SayResult>;
   humanSay(req: HumanSayRequest): Promise<HumanSayResult>;
-  /** 按时间升序的统一对话流（含人类发言与双宠回复）。 */
-  humanFeed(limit?: number): Promise<{ items: DuoMessage[] }>;
+  /** 按时间升序的统一对话流（含人类发言与双宠回复）；本地 Hub 随响应携带读取时 hubMeta 供面板核对房间身份。 */
+  humanFeed(limit?: number): Promise<{ items: DuoMessage[]; hubMeta?: import('./coop-ops.ts').CoopHubMeta }>;
   /** 清空连麦熔断与冷却；缺省先把本轮收束为纪要（saveDigest: false 可跳过）。 */
   resetBurst(opts?: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' }): Promise<GovernanceState & { digest?: DuoDigest | null }>;
   listDigests(opts?: DigestQueryOptions): Promise<DigestListResult>;

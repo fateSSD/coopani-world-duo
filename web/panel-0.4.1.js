@@ -343,6 +343,9 @@ export default {
         let countedTailId = 0;
         let currentRoomKey = '';
         let refreshSeq = 0;
+        let feedRoomIdentitySupported = false;
+        let cooldownWasActive = false;
+        const roomDrafts = new Map();
         let feedDragPointers = new Set();
         let renderQueued = false;
         let feedListenersAttached = false;
@@ -373,6 +376,49 @@ export default {
             return `cloud:${room.roomId || room.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}`;
           }
           return `local:${s.hubDir || ''}:${ctxPart}`;
+        }
+
+        function feedRoomKeyOf(res) {
+          if (!res || typeof res !== 'object') return '';
+          if (typeof res.roomKey === 'string' && res.roomKey) return res.roomKey;
+          if (res.feedRoom && typeof res.feedRoom === 'object') return roomKeyOf(res.feedRoom);
+          return '';
+        }
+
+        function validRoomTarget(target, snapData) {
+          const myId = snapData?.myPetId || '';
+          const other = pickOtherPet((snapData?.snapshot?.pets) || [], myId);
+          return target === 'all' || Boolean(target && target === myId) || Boolean(other && target === other.petId);
+        }
+
+        function saveRoomDraft(roomKey) {
+          if (!roomKey) return;
+          roomDrafts.set(roomKey, { chatDraft, chatTarget, fridgeDraft, fridgeTarget, fridgeTtl });
+        }
+
+        function loadRoomDraft(roomKey, snapData, resetTransient) {
+          const saved = roomKey ? roomDrafts.get(roomKey) : null;
+          if (saved) {
+            chatDraft = saved.chatDraft || '';
+            chatTarget = saved.chatTarget || 'all';
+            fridgeDraft = saved.fridgeDraft || '';
+            fridgeTarget = saved.fridgeTarget || 'all';
+            fridgeTtl = saved.fridgeTtl || 72;
+          } else {
+            chatDraft = '';
+            chatTarget = 'all';
+            fridgeDraft = '';
+            fridgeTarget = 'all';
+            fridgeTtl = 72;
+          }
+          if (!validRoomTarget(chatTarget, snapData)) chatTarget = 'all';
+          if (!validRoomTarget(fridgeTarget, snapData)) fridgeTarget = 'all';
+          if (resetTransient) {
+            leaseDissolveArmed = false;
+            roundNoticeId = 0;
+            seenDigestId = null;
+            feedback = null;
+          }
         }
 
         function feedIdKey(m) {
@@ -747,6 +793,16 @@ export default {
                 })),
               }
             : null;
+          const stablePending = (Array.isArray(next?.pendingCoopIntents) ? next.pendingCoopIntents : []).map((it) => ({
+            clientRequestId: it.clientRequestId || '',
+            actionType: it.actionType || '',
+            targetDuoId: it.targetDuoId || '',
+            serviceDate: it.serviceDate || '',
+            trustedAmountCents: Number(it.trustedAmountCents) || 0,
+            createdAtMs: Number(it.createdAtMs) || 0,
+            updatedAtMs: Number(it.updatedAtMs) || 0,
+            uncertain: Boolean(it.uncertain),
+          }));
           return JSON.stringify({
             version: next?.version,
             enabled: next?.enabled,
@@ -763,6 +819,7 @@ export default {
             clockRollbackAlert: next?.clockRollbackAlert,
             fridgeDailyCap: next?.fridgeDailyCap,
             fridgeMaxActive: next?.fridgeMaxActive,
+            pendingCoopIntents: stablePending,
             chatTarget,
             chatDraft,
             chatSending,
@@ -796,9 +853,16 @@ export default {
           const gov = state?.snapshot?.governance;
           if (!badge || !gov) return false;
           const rem = (gov.cooldownUntilMs || 0) - Date.now();
-          if (rem <= 0) return true;
-          badge.textContent = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
-          return false;
+          if (rem > 0) {
+            cooldownWasActive = true;
+            badge.textContent = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
+            return false;
+          }
+          if (!cooldownWasActive) return false;
+          // 只在冷却由正转零的那一次触发强刷，避免空闲时每秒重绘丢弃选择框焦点
+          cooldownWasActive = false;
+          badge.textContent = isZh ? '清空冷却' : 'Clear cooldown';
+          return true;
         }
 
         async function submitChat() {
@@ -809,14 +873,20 @@ export default {
             render();
             return;
           }
+          const snapNow = state?.snapshot || null;
+          const myIdNow = state?.myPetId || '';
+          const otherNow = pickOtherPet((snapNow?.pets) || [], myIdNow);
+          const effectiveTarget = (chatTarget === 'all' || chatTarget === myIdNow || (otherNow && chatTarget === otherNow.petId))
+            ? chatTarget
+            : 'all';
           chatSending = true;
           render();
           try {
-            await ctx.invoke('humanSay', [chatDraft, chatTarget]);
+            await ctx.invoke('humanSay', [chatDraft, effectiveTarget]);
             chatDraft = '';
             setFeedback(false, isZh
-              ? `已向${chatTarget === 'all' ? '全员' : '指定宠物'}发送，双宠可直接回复。`
-              : `Sent to ${chatTarget === 'all' ? 'all companions' : 'one companion'}.`, 'chat');
+              ? `已向${effectiveTarget === 'all' ? '全员' : '指定宠物'}发送，双宠可直接回复。`
+              : `Sent to ${effectiveTarget === 'all' ? 'all companions' : 'one companion'}.`, 'chat');
             lastKey = '';
             await refresh(true);
           } catch (err) {
@@ -847,7 +917,10 @@ export default {
           const snap = state.snapshot;
           const pets = snap?.pets || [];
           const me = pets.find((p) => p.petId === state.myPetId) || null;
-          const other = pickOtherPet(pets, state.myPetId);
+          const myPetId = state.myPetId;
+          const other = pickOtherPet(pets, myPetId);
+          const effectiveChatTarget = (chatTarget === 'all' || chatTarget === myPetId || (other && chatTarget === other.petId)) ? chatTarget : 'all';
+          const effectiveFridgeTarget = (fridgeTarget === 'all' || fridgeTarget === myPetId || (other && fridgeTarget === other.petId)) ? fridgeTarget : 'all';
           const peerOnline = Boolean(other && Date.now() - other.updatedAtMs <= 60_000);
           const gov = snap?.governance;
           const h = snap?.household;
@@ -1031,12 +1104,12 @@ export default {
             <section class="duo-card duo-chat-card">
               <h3 class="duo-card-title">
                 <span class="duo-card-heading">${isZh ? '💬 双宠同聊控制台' : '💬 Duo Group Chat Console'}${help.button('chat', isZh ? '双宠同聊控制台' : 'Chat console')}</span>
-                <span class="duo-tag">${chatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
+                <span class="duo-tag">${effectiveChatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
               </h3>
               <div class="duo-chat-targets" role="group" aria-label="${isZh ? '发言目标' : 'Chat target'}">
-                <button type="button" class="duo-chat-cap${chatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">@全员（同时指挥）</button>
-                <button type="button" class="duo-chat-cap${chatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">@${esc(me?.petName || '宠物A')}（本宠）</button>
-                <button type="button" class="duo-chat-cap${chatTarget === other?.petId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>@${esc(other?.petName || '宠物B')}（室友）</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">@全员（同时指挥）</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">@${esc(me?.petName || '宠物A')}（本宠）</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>@${esc(other?.petName || '宠物B')}（室友）</button>
               </div>
               <div class="duo-chat-feed-wrap">
                 <div class="duo-chat-feed" data-role="chat-feed">${chatFeedHtml}</div>
@@ -1068,9 +1141,9 @@ export default {
                 <div class="duo-fridge-tools">
                   <span class="duo-muted duo-fridge-count${fridgeCount > 120 ? ' is-over' : ''}" data-role="fridge-count">${fridgeCount}/120</span>
                   <select class="duo-input" data-role="fridge-target"${(!isEnabled || !snap) ? ' disabled' : ''}>
-                    <option value="all"${fridgeTarget === 'all' ? ' selected' : ''}>${isZh ? '贴给全员' : 'To everyone'}</option>
-                    <option value="${esc(state.myPetId)}"${fridgeTarget === state.myPetId ? ' selected' : ''}>${isZh ? '只贴给本宠' : 'To this companion'}</option>
-                    <option value="${esc(other?.petId || '')}"${fridgeTarget === other?.petId && other ? ' selected' : ''}${other ? '' : ' disabled'}>${isZh ? '只贴给室友' : 'To roommate'}</option>
+                    <option value="all"${effectiveFridgeTarget === 'all' ? ' selected' : ''}>${isZh ? '贴给全员' : 'To everyone'}</option>
+                    <option value="${esc(state.myPetId)}"${effectiveFridgeTarget === state.myPetId ? ' selected' : ''}>${isZh ? '只贴给本宠' : 'To this companion'}</option>
+                    <option value="${esc(other?.petId || '')}"${effectiveFridgeTarget === other?.petId && other ? ' selected' : ''}${other ? '' : ' disabled'}>${isZh ? '只贴给室友' : 'To roommate'}</option>
                   </select>
                   <select class="duo-input" data-role="fridge-ttl"${(!isEnabled || !snap) ? ' disabled' : ''}>
                     <option value="72"${fridgeTtl === 72 ? ' selected' : ''}>${isZh ? '72 小时（默认）' : '72 hours (default)'}</option>
@@ -1152,30 +1225,69 @@ export default {
             </section>
 
             <section class="duo-card" data-card="coop-ops">
-              <h3 class="duo-card-title">
-                <span class="duo-card-heading">${isZh ? '🤝 同居协作动态' : '🤝 Coop Activity'}</span>
-                <span class="duo-tag">${isZh ? `进行中 ${(snap?.coopOps || []).filter((o) => !COOP_TERMINAL_ZH.has(o.state)).length} 条` : `${(snap?.coopOps || []).filter((o) => !COOP_TERMINAL_ZH.has(o.state)).length} active`}</span>
-              </h3>
               ${(() => {
                 const ops = Array.isArray(snap?.coopOps) ? snap.coopOps : [];
-                if (!ops.length) {
-                  return `<p class="duo-muted">${isZh ? '当前暂无同居协作记录（拼桌、照料、互赠、帮浇水、代照宠会静默同步到这里）。' : 'No coop activity yet.'}</p>`;
-                }
-                const nowMs = Date.now();
-                const pending = ops.filter((o) => !COOP_TERMINAL_ZH.has(o.state));
-                const shown = (pending.length ? pending : ops).slice(0, 5);
-                return `<div class="duo-coop-list">${shown.map((o) => {
-                  const actionZh = zhLabel(COOP_ACTION_ZH, o.actionType, isZh);
-                  const stateZh = zhLabel(COOP_STATE_ZH, o.state, isZh);
-                  const age = formatCoopAge(nowMs - (Number(o.createdAtMs) || 0), isZh);
-                  const fromZh = o.frozenFromState ? zhLabel(COOP_STATE_ZH, o.frozenFromState, isZh) : '';
-                  const amt = Number(o.trustedAmountCents || 0) > 0 ? ` · ¥${(Number(o.trustedAmountCents) / 100).toFixed(2)}` : '';
-                  return `<div class="duo-coop-item" data-op-id="${esc(o.opId || '')}" data-op-state="${esc(o.state || '')}">
-                    <strong>${esc(actionZh)}</strong>
-                    <span class="duo-tag">${esc(stateZh)}</span>
-                    <span class="duo-muted">${isZh ? `单龄 ${esc(age)}` : `age ${esc(age)}`}${fromZh ? (isZh ? ` · 原阶段：${esc(fromZh)}` : ` · from ${esc(fromZh)}`) : ''}${amt}</span>
-                  </div>`;
-                }).join('')}</div>`;
+                const pendingIntents = Array.isArray(state?.pendingCoopIntents) ? state.pendingCoopIntents : [];
+                const activeOps = ops.filter((o) => !COOP_TERMINAL_ZH.has(o.state));
+                const doneOps = ops.filter((o) => COOP_TERMINAL_ZH.has(o.state));
+                const tagText = isZh
+                  ? `待确认 ${pendingIntents.length} · 进行中 ${activeOps.length} 条`
+                  : `pending ${pendingIntents.length} · ${activeOps.length} active`;
+                const bodyHtml = (() => {
+                  if (!pendingIntents.length && !ops.length) {
+                    return `<p class="duo-muted">${isZh ? '当前暂无已登记或已建单的同居协作记录（拼桌、照料、互赠、帮浇水、代照宠会静默同步到这里）。' : 'No coop activity yet.'}</p>`;
+                  }
+                  const nowMs = Date.now();
+                  const renderOp = (o) => {
+                    const actionZh = zhLabel(COOP_ACTION_ZH, o.actionType, isZh);
+                    const stateZh = zhLabel(COOP_STATE_ZH, o.state, isZh);
+                    const age = formatCoopAge(nowMs - (Number(o.createdAtMs) || 0), isZh);
+                    const fromZh = o.frozenFromState ? zhLabel(COOP_STATE_ZH, o.frozenFromState, isZh) : '';
+                    const amt = Number(o.trustedAmountCents || 0) > 0 ? ` · ¥${(Number(o.trustedAmountCents) / 100).toFixed(2)}` : '';
+                    return `<div class="duo-coop-item" data-op-id="${esc(o.opId || '')}" data-op-state="${esc(o.state || '')}">
+                      <strong>${esc(actionZh)}</strong>
+                      <span class="duo-tag">${esc(stateZh)}</span>
+                      <span class="duo-muted">${isZh ? `单龄 ${esc(age)}` : `age ${esc(age)}`}${fromZh ? (isZh ? ` · 原阶段：${esc(fromZh)}` : ` · from ${esc(fromZh)}`) : ''}${amt}</span>
+                    </div>`;
+                  };
+                  const parts = [];
+                  if (pendingIntents.length) {
+                    const items = pendingIntents.slice(0, 5).map((it) => {
+                      const actionZh = zhLabel(COOP_ACTION_ZH, it.actionType, isZh);
+                      const age = formatCoopAge(nowMs - (Number(it.createdAtMs) || 0), isZh);
+                      const stateZh = it.uncertain
+                        ? (isZh ? '状态待核对' : 'Needs check')
+                        : (isZh ? '待双方确认' : 'Awaiting both');
+                      return `<div class="duo-coop-item" data-pending-request="${esc(it.clientRequestId || '')}" data-pending-state="${it.uncertain ? 'verify' : 'registered'}">
+                        <strong>${esc(actionZh)}</strong>
+                        <span class="duo-tag">${esc(stateZh)}</span>
+                        <span class="duo-muted">${isZh ? `登记 ${esc(age)} · 尚未建单` : `registered ${esc(age)} · no op yet`}</span>
+                      </div>`;
+                    }).join('');
+                    parts.push(`<div class="duo-coop-section" data-role="coop-pending">
+                      <div class="duo-muted">${isZh ? '已登记，待双方确认（尚未建单，不代表扣款或到账）' : 'Registered, awaiting both confirmations (no op/debit yet)'}</div>
+                      <div class="duo-coop-list">${items}</div>
+                    </div>`);
+                  }
+                  if (activeOps.length) {
+                    parts.push(`<div class="duo-coop-section" data-role="coop-active">
+                      <div class="duo-muted">${isZh ? '已建单，处理中（阶段状态不代表到账）' : 'Created, in progress (state is not proof of settlement)'}</div>
+                      <div class="duo-coop-list">${activeOps.slice(0, 5).map(renderOp).join('')}</div>
+                    </div>`);
+                  }
+                  if (doneOps.length) {
+                    parts.push(`<div class="duo-coop-section" data-role="coop-history">
+                      <div class="duo-muted">${isZh ? '历史终态（阶段状态不代表到账，以 Life 账本为准）' : 'Terminal history (not proof of settlement; see Life ledger)'}</div>
+                      <div class="duo-coop-list">${doneOps.slice(0, 5).map(renderOp).join('')}</div>
+                    </div>`);
+                  }
+                  return parts.join('');
+                })();
+                return `<h3 class="duo-card-title">
+                  <span class="duo-card-heading">${isZh ? '🤝 同居协作动态' : '🤝 Coop Activity'}</span>
+                  <span class="duo-tag">${tagText}</span>
+                </h3>
+                ${bodyHtml}`;
               })()}
             </section>
 
@@ -1285,22 +1397,29 @@ export default {
               const next = await ctx.invoke('snapshot', []);
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               const nextRoom = roomKeyOf(next);
-              const roomChanged = Boolean(prevRoom && nextRoom !== prevRoom);
-              if (roomChanged) {
-                resetFeedState();
-                feedError = '';
-              }
-              let feedOk = true;
-              let feedRes = null;
-              try {
-                feedRes = await ctx.invoke('humanFeed', [100]);
-              } catch (err) {
-                feedOk = false;
-                feedError = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
-                void err;
-              }
+              // 列表读取与列表自身房间身份核对：宿主在 humanFeed 返回 roomKey 时直接比对；
+              // 旧宿主未携带时，并发取一次读取时快照作为房间见证，再以读取后快照确认。
+              const feedPromise = ctx.invoke('humanFeed', [100]).then(
+                (res) => ({ ok: true, res }),
+                (err) => ({ ok: false, err }),
+              );
+              const midPromise = feedRoomIdentitySupported
+                ? Promise.resolve(null)
+                : ctx.invoke('snapshot', []).catch(() => null);
+              const feedOutcome = await feedPromise;
               if (ctx.signal.aborted || seq !== refreshSeq) return;
-              // 二次核对上下文：普通轮询与强刷都必须确认快照与列表属于同一 Hub/房 UUID/房代
+              const feedOk = Boolean(feedOutcome.ok);
+              const feedRes = feedOutcome.ok ? feedOutcome.res : null;
+              const feedIdentity = feedOk ? feedRoomKeyOf(feedRes) : '';
+              if (feedIdentity) feedRoomIdentitySupported = true;
+              const feedItemsOk = feedOk && Array.isArray(feedRes?.items);
+              const feedErrText = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
+              const midSnap = await midPromise;
+              if (ctx.signal.aborted || seq !== refreshSeq) return;
+              const midRoom = midSnap ? roomKeyOf(midSnap) : '';
+              // 过时列表/跨房组合不得写入画面、位置、读标或计数：整组丢弃后按当前上下文重取
+              if (feedOk && feedIdentity && feedIdentity !== nextRoom) continue;
+              if (feedOk && !feedIdentity && midRoom && midRoom !== nextRoom) continue;
               let confirm = null;
               try {
                 confirm = await ctx.invoke('snapshot', []);
@@ -1308,27 +1427,25 @@ export default {
                 confirm = null;
               }
               if (ctx.signal.aborted || seq !== refreshSeq) return;
-              if (confirm) {
-                const confirmRoom = roomKeyOf(confirm);
-                if (confirmRoom !== nextRoom) {
-                  // 列表请求期间已换房/换代：丢弃这组跨房组合，重置后按新上下文重取
-                  resetFeedState();
-                  feedError = '';
-                  continue;
-                }
-              }
               const finalSnap = confirm || next;
               const finalRoom = roomKeyOf(finalSnap);
-              if (finalRoom !== nextRoom) {
+              if (finalRoom !== nextRoom) continue;
+              if (feedOk && feedIdentity && feedIdentity !== finalRoom) continue;
+              if (feedOk && !feedIdentity && midRoom && midRoom !== finalRoom) continue;
+              // 全部一致后才提交状态；换房/换代时按房间键隔离并恢复该房自己的草稿与目标
+              const roomChanged = Boolean(prevRoom && finalRoom !== prevRoom);
+              if (roomChanged) {
+                saveRoomDraft(prevRoom);
                 resetFeedState();
+                loadRoomDraft(finalRoom, finalSnap, true);
                 feedError = '';
-                continue;
               }
-              if (feedOk && Array.isArray(feedRes?.items)) {
+              if (feedOk && feedItemsOk) {
                 feedError = '';
                 applyFeedItems(feedRes.items, { roomReset: roomChanged });
-              } else if (roomChanged) {
-                resetFeedState();
+              } else {
+                if (roomChanged) resetFeedState();
+                feedError = feedErrText;
               }
               currentRoomKey = finalRoom;
               const latestDigestId = safeNum(finalSnap?.snapshot?.latestDigestId);
@@ -1338,8 +1455,9 @@ export default {
                 roundNoticeId = latestDigestId;
               }
               const coolingNow = Boolean(finalSnap?.snapshot?.governance?.cooldownUntilMs > Date.now());
+              cooldownWasActive = coolingNow;
               const jsonKey = stableRenderKey(finalSnap, '', feedback, coolingNow);
-              if (!force && isEditingInput()) {
+              if (!force && !roomChanged && isEditingInput()) {
                 return;
               }
               // 快照与对应上下文的对话列表成对提交后再触发渲染
@@ -1364,7 +1482,6 @@ export default {
             }
           }
         }
-
         root.addEventListener('toggle', (e) => {
           const role = e.target?.getAttribute?.('data-role');
           if (role === 'fridge-wall') fridgeOpen = Boolean(e.target.open);
@@ -1489,9 +1606,15 @@ export default {
               lastKey = '';
               await refresh(true);
             } else if (action === 'fridge-post') {
+              const snapNow = state?.snapshot || null;
+              const myIdNow = state?.myPetId || '';
+              const otherNow = pickOtherPet((snapNow?.pets) || [], myIdNow);
+              const effectiveFridgeTarget = (fridgeTarget === 'all' || fridgeTarget === myIdNow || (otherNow && fridgeTarget === otherNow.petId))
+                ? fridgeTarget
+                : 'all';
               const res = await ctx.invoke('fridgePost', [{
                 text: fridgeDraft,
-                targetPetId: fridgeTarget === 'all' ? undefined : fridgeTarget,
+                targetPetId: effectiveFridgeTarget === 'all' ? undefined : effectiveFridgeTarget,
                 ttlHours: fridgeTtl,
               }]);
               if (ctx.signal.aborted) return;

@@ -123,7 +123,7 @@ function makeHarnessHtml() {
       firePoll() {
         for (const i of H.intervals) {
           if (i.ms >= 4000) {
-            if (H.realTimers) {}
+            if (H.realTimers) i.fn();
             else i.fn();
           }
         }

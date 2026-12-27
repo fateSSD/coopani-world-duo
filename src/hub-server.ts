@@ -259,7 +259,10 @@ export class DuoHubServer {
 
         if (req.method === 'GET' && u.pathname === '/api/human-feed') {
           const limit = Number(u.searchParams.get('limit') || 100);
-          sendJson(res, 200, { items: this.store.getHumanFeed(Number.isFinite(limit) ? limit : 100) });
+          sendJson(res, 200, {
+            items: this.store.getHumanFeed(Number.isFinite(limit) ? limit : 100),
+            hubMeta: this.store.coopEngine.getHubMeta(),
+          });
           return;
         }
 
@@ -794,8 +797,8 @@ export class DuoHubClient implements IDuoHubClient {
     return this.request<HumanSayResult>('POST', '/api/human-say', req);
   }
 
-  humanFeed(limit = 100): Promise<{ items: DuoMessage[] }> {
-    return this.request<{ items: DuoMessage[] }>('GET', `/api/human-feed?limit=${encodeURIComponent(String(limit))}`);
+  humanFeed(limit = 100): Promise<{ items: DuoMessage[]; hubMeta?: import('./coop-ops.ts').CoopHubMeta }> {
+    return this.request<{ items: DuoMessage[]; hubMeta?: import('./coop-ops.ts').CoopHubMeta }>('GET', `/api/human-feed?limit=${encodeURIComponent(String(limit))}`);
   }
 
   resetBurst(opts: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' } = {}): Promise<GovernanceState & { digest?: DuoDigest | null }> {
