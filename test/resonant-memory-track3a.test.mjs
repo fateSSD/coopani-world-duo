@@ -1238,3 +1238,87 @@ test('轨道三 A-13：v0.3.0 旧库升级回填当日主动记要次数，不�
     sb.cleanup();
   }
 });
+
+test('轨道三 A-14：旧版裸键元数据升级后直连新房保护旧承诺，撤销不误关且回旧房不重复插入', async () => {
+  const sb = makeSandbox();
+  const firstHub = sb.hubDir;
+  let homeA = null;
+  let homeB = null;
+  const stop = async () => {
+    await homeB?.world.stop().catch(() => {});
+    await homeA?.world.stop().catch(() => {});
+  };
+  try {
+    // n=1 房一：用新版产出一份完整旧房数据，再剥掉新版房间归属字段模拟 v0.4.0 旧元数据
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+    assert.equal((await tool(homeA, 'duo_digest').handler({
+      action: 'save', digest_key: 'same', summary: 'Room 1', tag_type: 'promise', due_local_date: '2026-12-29',
+    })).failed, undefined);
+    assert.equal((await tool(homeB, 'duo_digest').handler({ action: 'second', digest_key: 'same' })).failed, undefined);
+    await homeA.world.tick();
+    await homeB.world.tick();
+    await stop();
+    homeA = null;
+    homeB = null;
+
+    const metaFile = join(sb.a.data, 'duo-runtime-meta.json');
+    const legacyMeta = readMeta(sb, 'a');
+    delete legacyMeta.digestPrimaryRoomScope;
+    delete legacyMeta.digestRoomScope;
+    delete legacyMeta.digestLegacyPending;
+    writeFileSync(metaFile, JSON.stringify(legacyMeta, null, 2), 'utf8');
+    const inboxBefore = readFileSync(inboxPath(sb, 'a'), 'utf8');
+    assert.equal(inboxBefore.trimEnd().split('\n').length, 1);
+
+    // n=2 升级首次直接指向独立 hub2：同键不同内容应独立入库并加房间前缀
+    sb.hubDir = join(sb.base, 'hub2');
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+    assert.equal((await tool(homeA, 'duo_digest').handler({
+      action: 'save', digest_key: 'same', summary: 'Room 2', tag_type: 'promise', due_local_date: '2026-12-29',
+    })).failed, undefined);
+    assert.equal((await tool(homeB, 'duo_digest').handler({ action: 'second', digest_key: 'same' })).failed, undefined);
+    await homeA.world.tick();
+    const lines2 = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines2.length, 2, '旧元数据不得因裸键去重丢弃新房同键承诺');
+    assert.equal(lines2[0].sourceKey, 'same');
+    assert.match(lines2[1].sourceKey, /^room:[0-9a-f]{12}:same$/);
+    assert.ok(lines2[1].summary.includes('Room 2'));
+
+    // n=3 重启于 hub2 后撤销：只生成前缀目标撤销行，旧裸键不在撤销目标
+    await stop();
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+    assert.equal((await tool(homeA, 'duo_digest').handler({ action: 'supersede', digest_key: 'same' })).failed, undefined);
+    await homeA.world.tick();
+    const lines3 = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines3.length, 3);
+    assert.equal(lines3[2].op, 'supersede');
+    assert.equal(lines3[2].targetSourceKey, lines2[1].sourceKey);
+    assert.notEqual(lines3[2].targetSourceKey, 'same');
+
+    // n=4 回到旧房 hub1：识别旧裸键归属并恢复裸键，不重复插入房一记录
+    await stop();
+    sb.hubDir = firstHub;
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+    await homeA.world.tick();
+    const lines4 = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n');
+    assert.equal(lines4.length, 3, '重回旧房不得重复插入房一同键承诺');
+    const metaBack = readMeta(sb, 'a');
+    assert.ok(metaBack.digestPrimaryRoomScope && metaBack.digestPrimaryRoomScope.includes('hub'), '旧房恢复主房标记');
+    assert.equal(metaBack.digestLegacyPending, undefined);
+  } finally {
+    await stop();
+    sb.cleanup();
+  }
+});

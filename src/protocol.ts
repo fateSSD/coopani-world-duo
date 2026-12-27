@@ -478,6 +478,8 @@ export interface DuoRuntimeMeta {
   digestRoomScope?: string;
   /** 首次使用裸键导出的主房间标识；其余房间导出时带房间前缀以隔离同键条目。 */
   digestPrimaryRoomScope?: string;
+  /** 旧版元数据无主房归属时暂置 true：先保护旧裸键，探测到旧主房后再恢复裸键复用。 */
+  digestLegacyPending?: boolean;
   lastSyncedDigestId: number;
   /** 增量感知 T1→T2 晋升与 SUPERSEDED 状态变更的水位（对应 duo_digests.updated_at_ms）。 */
   lastSyncedDigestUpdatedAtMs: number;

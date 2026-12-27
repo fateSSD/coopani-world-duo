@@ -35,11 +35,14 @@ import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile } from './shared-l
 import {
   appendDuoDigestInbox,
   appendDuoDigestSupersedeInbox,
+  buildDuoDigestInboxRecord,
   CLOCK_ROLLBACK_TOLERANCE_MS,
   DIGEST_SYNCED_KEYS_MAX,
+  DUO_DIGEST_INBOX_FILE,
   isUnreadFridgeNote,
   clipChars,
   type DigestListFilter,
+  type DigestListResult,
   type DigestQueryOptions,
   type DuoDigest,
   FRIDGE_DAILY_CAP,
@@ -285,17 +288,112 @@ export class DuoWorld implements World {
     this.freezeAnnounced = frozen;
   }
 
+  private legacyBareDigestKeys(): string[] {
+    const meta = this.runtimeMeta;
+    return [...new Set([...meta.syncedResonantKeys, ...meta.syncedSupersededKeys])]
+      .filter((k) => !/^room:[0-9a-f]{12}:/.test(k));
+  }
+
+  private readLegacyBareInboxSignatures(): Map<string, Set<string>> | null {
+    try {
+      const fp = join(this.opts.dataDir, 'keepsake-inbox', DUO_DIGEST_INBOX_FILE);
+      if (!existsSync(fp)) return null;
+      const raw = readFileSync(fp, 'utf8');
+      const out = new Map<string, Set<string>>();
+      for (const line of raw.split(/\r?\n/)) {
+        const text = line.trim();
+        if (!text) continue;
+        try {
+          const rec = JSON.parse(text) as Record<string, unknown>;
+          if (!rec || typeof rec !== 'object' || rec.op) continue;
+          const key = typeof rec.sourceKey === 'string' ? rec.sourceKey : '';
+          const summary = typeof rec.summary === 'string' ? rec.summary : '';
+          const tsMs = typeof rec.tsMs === 'number' ? rec.tsMs : Number.NaN;
+          if (!key || !summary || !Number.isFinite(tsMs)) continue;
+          const set = out.get(key) ?? new Set<string>();
+          set.add(`${summary}\u0000${tsMs}`);
+          out.set(key, set);
+        } catch {
+          // ignore malformed legacy inbox lines
+        }
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+
+  private roomMatchesLegacyBareKeys(digests: readonly DuoDigest[]): boolean {
+    const meta = this.runtimeMeta;
+    const legacyKeys = new Set(this.legacyBareDigestKeys());
+    const bareSig = this.readLegacyBareInboxSignatures();
+    if (bareSig !== null) {
+      const candidates = digests.filter((d) => legacyKeys.has(d.digestKey));
+      if (candidates.length === 0) return false;
+      return candidates.some((d) => {
+        const sigs = bareSig.get(d.digestKey);
+        if (!sigs) return false;
+        const rec = buildDuoDigestInboxRecord(d);
+        return sigs.has(`${String(rec.summary ?? '')}\u0000${d.createdAtMs}`);
+      });
+    }
+    if (legacyKeys.size === 0) return false;
+    const maxId = digests.reduce((m, d) => Math.max(m, d.id), 0);
+    const maxUpdated = digests.reduce((m, d) => Math.max(m, d.updatedAtMs || d.createdAtMs || 0), 0);
+    return maxId <= meta.lastSyncedDigestId && maxUpdated <= meta.lastSyncedDigestUpdatedAtMs;
+  }
+
   /** 解析当前房间导出键前缀：主房间保持裸键，其余房间加稳定前缀避免跨房同键互相覆盖/误关。 */
-  private prepareDigestRoomScope(client: IDuoHubClient): string {
+  private async resolveDigestRoomScope(client: IDuoHubClient): Promise<{ roomToken: string; prefetched?: DigestListResult }> {
     const meta = this.runtimeMeta;
     const roomId = (client as { roomId?: string }).roomId || this.cloudRoom?.roomId || '';
     const identity = client.mode === 'cloud'
       ? `cloud:${roomId}`
       : `local:${this.connectedHubDir || this.resolveHubDir()}`;
+    const scopedToken = () => `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
+    if (!meta.digestPrimaryRoomScope && !meta.digestLegacyPending) {
+      const hasLegacy =
+        meta.syncedResonantKeys.length > 0
+        || meta.syncedSupersededKeys.length > 0
+        || meta.syncedDigestKeys.length > 0
+        || meta.lastSyncedDigestId > 0
+        || meta.lastSyncedDigestUpdatedAtMs > 0;
+      if (hasLegacy) {
+        meta.digestLegacyPending = true;
+      } else {
+        meta.digestPrimaryRoomScope = identity;
+        meta.digestRoomScope = identity;
+        return { roomToken: '' };
+      }
+    }
+    if (!meta.digestPrimaryRoomScope && meta.digestLegacyPending) {
+      if (meta.digestRoomScope === identity) {
+        return { roomToken: scopedToken() };
+      }
+      // 旧裸键归属未知：用旧收件箱内容签名探测当前房间是否旧主房；无法确认则先按新房前缀保护旧裸键
+      const probe = await client.listDigests({ afterId: 0, limit: 50 });
+      if (this.roomMatchesLegacyBareKeys(probe.items)) {
+        const wasSwitched = meta.digestRoomScope !== undefined && meta.digestRoomScope !== identity;
+        meta.digestPrimaryRoomScope = identity;
+        delete meta.digestLegacyPending;
+        meta.digestRoomScope = identity;
+        if (wasSwitched) {
+          meta.lastSyncedDigestId = 0;
+          meta.lastSyncedDigestUpdatedAtMs = 0;
+        }
+        this.saveRuntimeMeta(Date.now(), true);
+        return { roomToken: '' };
+      }
+      meta.digestRoomScope = identity;
+      meta.lastSyncedDigestId = 0;
+      meta.lastSyncedDigestUpdatedAtMs = 0;
+      this.saveRuntimeMeta(Date.now(), true);
+      return { roomToken: scopedToken(), prefetched: probe };
+    }
     if (!meta.digestPrimaryRoomScope) {
       meta.digestPrimaryRoomScope = identity;
       meta.digestRoomScope = identity;
-      return '';
+      return { roomToken: '' };
     }
     if (meta.digestRoomScope !== identity) {
       meta.digestRoomScope = identity;
@@ -303,8 +401,8 @@ export class DuoWorld implements World {
       meta.lastSyncedDigestUpdatedAtMs = 0;
       this.saveRuntimeMeta(Date.now(), true);
     }
-    if (identity === meta.digestPrimaryRoomScope) return '';
-    return `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
+    if (identity === meta.digestPrimaryRoomScope) return { roomToken: '' };
+    return { roomToken: scopedToken() };
   }
 
   /** 新云端 Hub 契约会在快照透出纪要更新水位；旧版云端缺失该字段即不支持共鸣分级/溯源。 */
@@ -319,7 +417,8 @@ export class DuoWorld implements World {
   /** 增量拉取变更纪要，严格过滤 T1_CANDIDATE，仅追加共振/自动纪要入库行与软失效事件行到私有 keepsake-inbox/duo-digest.jsonl。 */
   private async syncDigestsToInbox(client: IDuoHubClient, force = false): Promise<void> {
     const meta = this.runtimeMeta;
-    const roomToken = this.prepareDigestRoomScope(client);
+    const preflight = await this.resolveDigestRoomScope(client);
+    const roomToken = preflight.roomToken;
     const snapLatestId = this.lastSnapshot?.latestDigestId ?? 0;
     const snapLatestUpdated = this.lastSnapshot?.latestDigestUpdatedAtMs;
     // 本机 Hub、已有 updatedAtMs 水位、或快照带 latestDigestUpdatedAtMs 时一律走变更游标，防止首拍 lastSnapshot 为空时误退回 afterId 丢更新
@@ -327,7 +426,7 @@ export class DuoWorld implements World {
       snapLatestUpdated !== undefined
       || meta.lastSyncedDigestUpdatedAtMs > 0
       || client.mode === 'local';
-    if (!force) {
+    if (!preflight.prefetched && !force) {
       if (snapLatestUpdated !== undefined) {
         if (snapLatestUpdated <= meta.lastSyncedDigestUpdatedAtMs && snapLatestId <= meta.lastSyncedDigestId) {
           return;
@@ -337,9 +436,9 @@ export class DuoWorld implements World {
       }
     }
 
-    const res = supportsUpdatedCursor
+    const res = preflight.prefetched ?? (supportsUpdatedCursor
       ? await client.listDigests({ updatedAfterMs: meta.lastSyncedDigestUpdatedAtMs, limit: 50 })
-      : await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 50 });
+      : await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 50 }));
 
     const resonantSet = new Set(meta.syncedResonantKeys);
     const supersededSet = new Set(meta.syncedSupersededKeys);
