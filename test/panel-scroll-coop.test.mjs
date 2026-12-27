@@ -8,8 +8,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PKG_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const PANEL_JS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.1.js'), 'utf8');
-const PANEL_CSS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.1.css'), 'utf8');
+const PANEL_JS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.2.js'), 'utf8');
+const PANEL_CSS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.2.css'), 'utf8');
 
 function findChrome() {
   const candidates = [
@@ -49,7 +49,7 @@ function makeHarnessHtml() {
           { petId: 'petb', petName: '克罗艾', updatedAtMs: now, wakeTier: 'full', lifeCity: '兰州', journeyPhase: 'home', journeyCity: '', cash: 100, activityLabel: '在家', activityKind: 'idle', atHome: true },
         ];
         return {
-          version: '0.4.1', enabled: true, mode: 'local', myPetId: 'peta', myPetName: '小银鱼', hubDir: 'C:/tmp/hub-a',
+          version: '0.4.2', enabled: true, mode: 'local', myPetId: 'peta', myPetName: '小银鱼', hubDir: 'C:/tmp/hub-a',
           fridgeDailyCap: 5, fridgeMaxActive: 8,
           snapshot: {
             pets,
@@ -679,7 +679,7 @@ test('真无头 Chrome：四档视口 × 浅深色零横向溢出 + 协作动态
 });
 
 test('面板假 DOM：stableSnap 纳入消息文本/作者/sharedLease/coopOps 阶段与单龄并排除纯心跳时间戳', async () => {
-  const panel = (await import('../web/panel-0.4.1.js')).default;
+  const panel = (await import('../web/panel-0.4.2.js')).default;
   // 复用 panel-chat.test.mjs 同等最小 DOM 壳
   function makeEl(tag = 'div') {
     const el = {
@@ -720,7 +720,7 @@ test('面板假 DOM：stableSnap 纳入消息文本/作者/sharedLease/coopOps �
   Object.defineProperty(root, 'ownerDocument', { value: doc });
   const polls = [];
   const state = {
-    version: '0.4.1', enabled: true, mode: 'local', myPetId: 'peta', myPetName: '小银鱼', hubDir: 'C:/hub',
+    version: '0.4.2', enabled: true, mode: 'local', myPetId: 'peta', myPetName: '小银鱼', hubDir: 'C:/hub',
     fridgeDailyCap: 5, fridgeMaxActive: 8,
     snapshot: {
       pets: [

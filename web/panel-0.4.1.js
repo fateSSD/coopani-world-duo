@@ -103,38 +103,6 @@ const JOURNEY_ZH = { staying: '旅居中', traveling: '赶路中', idle: '在家
 const LEASE_STATUS_ZH = { NONE: '未合租', DRAFTING: '协商中', LOCKING: '扣押金中', ACTIVE: '合租中', DISSOLVED: '已退租' };
 const HOME_TIER_ZH = { 'urban-village': '城中村单间', old: '老小区', new: '新小区', villa: '小洋房' };
 const ROLE_ZH = { initiator: '主聊', reactor: '接梗' };
-const COOP_ACTION_ZH = {
-  share_meal: '拼桌共食',
-  care_sick: '生病照料',
-  gift_roommate: '同居互赠',
-  help_farm: '帮浇菜地',
-  help_pet: '代照宠物',
-};
-const COOP_STATE_ZH = {
-  OUT_PENDING: '等待发起方确认',
-  OUT_CANCEL_PENDING: '撤销核对中',
-  IN_PENDING: '等待室友接收',
-  IN_CANCEL_PENDING: '超时核对中',
-  REFUND_PENDING: '原路退回中',
-  REWARD_PENDING: '互助奖励结算中',
-  APPLIED: '已完成',
-  VOIDED: '已取消',
-  REFUNDED: '已原路退回',
-  FROZEN_RECONCILE: '暂停待核对',
-  CREATE_SEALED: '已封存',
-};
-const COOP_TERMINAL_ZH = new Set(['APPLIED', 'VOIDED', 'REFUNDED', 'CREATE_SEALED']);
-
-function formatCoopAge(ageMs, isZh) {
-  const ms = Math.max(0, Number(ageMs) || 0);
-  const min = Math.floor(ms / 60_000);
-  if (min < 1) return isZh ? '刚刚' : 'just now';
-  if (min < 60) return isZh ? `${min} 分钟` : `${min}m`;
-  const hrs = Math.floor(min / 60);
-  if (hrs < 24) return isZh ? `${hrs} 小时` : `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  return isZh ? `${days} 天` : `${days}d`;
-}
 
 function zhLabel(map, value, isZh, fallback) {
   if (!isZh) return value || fallback || '';
@@ -328,28 +296,6 @@ export default {
         let chatFeed = [];
         let roundNoticeId = 0;
         let seenDigestId = null;
-        // 3B：常驻消息容器、滑动截窗首可见锚定、双尾标、拖拽锁与换房重置
-        let feedEl = null;
-        let feedLastHtml = '';
-        let feedLastSig = '';
-        let feedDirty = false;
-        let feedForceBottom = false;
-        let feedAnchorNotice = '';
-        let feedError = '';
-        let feedKnownIds = new Set();
-        let feedUnseenIds = new Set();
-        let feedInitialized = false;
-        let readTailId = 0;
-        let countedTailId = 0;
-        let currentRoomKey = '';
-        let currentConnectionKey = '';
-        let refreshSeq = 0;
-        let feedRoomIdentitySupported = false;
-        let cooldownWasActive = false;
-        const roomDrafts = new Map();
-        let feedDragPointers = new Set();
-        let renderQueued = false;
-        let feedListenersAttached = false;
         // 🧊 冰箱贴状态
         let fridgeDraft = '';
         let fridgeTarget = 'all';
@@ -366,422 +312,6 @@ export default {
         function safeNum(v, fallback = 0) {
           const n = Number(v);
           return Number.isFinite(n) ? n : fallback;
-        }
-
-        function roomKeyOf(s) {
-          if (!s) return '';
-          const hm = (s.snapshot && s.snapshot.hubMeta) || s.hubMeta || {};
-          const ctxPart = `${hm.hubUuid || ''}:${hm.roomUuid || ''}:${hm.roomGeneration ?? ''}`;
-          if (s.mode === 'cloud') {
-            const room = s.cloudRoom || {};
-            return `cloud:${room.roomId || room.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}`;
-          }
-          return `local:${s.hubDir || ''}:${ctxPart}`;
-        }
-
-        function hubMetaKeyOf(source) {
-          const hm = source && typeof source === 'object'
-            ? (source.hubMeta || (source.snapshot && source.snapshot.hubMeta) || null)
-            : null;
-          if (!hm || typeof hm !== 'object') return '';
-          const hub = String(hm.hubUuid || '');
-          const room = String(hm.roomUuid || '');
-          if (!hub && !room) return '';
-          return `${hub}:${room}:${hm.roomGeneration ?? ''}`;
-        }
-
-        function connectionKeyOf(s) {
-          if (!s) return '';
-          const pid = s?.snapshot?.hubPid ?? s?.hubPid ?? '';
-          return `${roomKeyOf(s)}|pid:${pid}`;
-        }
-
-        function identityKeyOf(s) {
-          if (!s) return '';
-          // 在途响应一致性：同时绑定完整房间键与连接代次（PID 等），旧进程迟返必须作废
-          return `${roomKeyOf(s)}|${connectionKeyOf(s)}`;
-        }
-
-        function completeStableRoomKeyOf(s) {
-          if (!s) return '';
-          const hm = (s.snapshot && s.snapshot.hubMeta) || s.hubMeta || null;
-          const isCloud = s.mode === 'cloud';
-          const room = s.cloudRoom || null;
-          const hmComplete = Boolean(hm && hm.hubUuid && hm.roomUuid && hm.roomGeneration !== undefined && hm.roomGeneration !== null && hm.roomGeneration !== '');
-          if (hmComplete) {
-            const ctxPart = `${hm.hubUuid}:${hm.roomUuid}:${hm.roomGeneration}`;
-            if (isCloud) {
-              return `stable:cloud:${room?.roomId || room?.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}:${room?.memberCount ?? ''}:${s.myPetId || ''}`;
-            }
-            return `stable:local:${s.hubDir || ''}:${ctxPart}`;
-          }
-          if (isCloud && room && (room.roomId || room.inviteCode)) {
-            return `stable:cloud:${room.roomId || room.inviteCode}:${s.cloudHubUrl || ''}:::${room.memberCount ?? ''}:${s.myPetId || ''}`;
-          }
-          return '';
-        }
-
-        function stateRoomKeyOf(s) {
-          if (!s) return '';
-          // 稿件/位置/未读按稳定的同房同代身份保留；仅 PID 变化不换房；无完整房间标记的旧端退化为连接身份隔离
-          const complete = completeStableRoomKeyOf(s);
-          return complete || `weak:${connectionKeyOf(s)}`;
-        }
-
-        function feedIdentityOf(res) {
-          if (!res || typeof res !== 'object') {
-            return { kind: '', metaKey: '', roomKey: '', connKey: '', present: false, unstable: false, comparableRoomKey: false, hasConnKey: false };
-          }
-          const kind = typeof res.roomKeyKind === 'string' ? res.roomKeyKind : '';
-          const roomKey = typeof res.roomKey === 'string' ? res.roomKey : '';
-          const metaKey = hubMetaKeyOf(res);
-          const connKey = typeof res.connectionKey === 'string' ? res.connectionKey : '';
-          if (kind === 'unstable') {
-            return { kind, metaKey, roomKey, connKey, present: false, unstable: true, comparableRoomKey: false, hasConnKey: false };
-          }
-          // 只要列表带有明确房间键（包括 connection 类型但无独立 connectionKey 的云端旧响应），键不同就必须丢弃重取
-          const comparableRoomKey = Boolean(roomKey && kind !== 'directory-only');
-          const hasConnKey = Boolean(connKey);
-          const present = Boolean(metaKey || comparableRoomKey || hasConnKey);
-          return { kind, metaKey, roomKey, connKey, present, unstable: false, comparableRoomKey, hasConnKey };
-        }
-
-        function validRoomTarget(target, snapData) {
-          const myId = snapData?.myPetId || '';
-          const other = pickOtherPet((snapData?.snapshot?.pets) || [], myId);
-          return target === 'all' || Boolean(target && target === myId) || Boolean(other && target === other.petId);
-        }
-
-        function normalizeRoomTargets(snapData) {
-          if (!validRoomTarget(chatTarget, snapData)) chatTarget = 'all';
-          if (!validRoomTarget(fridgeTarget, snapData)) fridgeTarget = 'all';
-        }
-
-        function saveRoomDraft(roomKey) {
-          if (!roomKey) return;
-          roomDrafts.set(roomKey, { chatDraft, chatTarget, fridgeDraft, fridgeTarget, fridgeTtl });
-        }
-
-        function loadRoomDraft(roomKey, snapData, resetTransient) {
-          const saved = roomKey ? roomDrafts.get(roomKey) : null;
-          if (saved) {
-            chatDraft = saved.chatDraft || '';
-            chatTarget = saved.chatTarget || 'all';
-            fridgeDraft = saved.fridgeDraft || '';
-            fridgeTarget = saved.fridgeTarget || 'all';
-            fridgeTtl = saved.fridgeTtl || 72;
-          } else {
-            chatDraft = '';
-            chatTarget = 'all';
-            fridgeDraft = '';
-            fridgeTarget = 'all';
-            fridgeTtl = 72;
-          }
-          normalizeRoomTargets(snapData);
-          if (resetTransient) {
-            leaseDissolveArmed = false;
-            roundNoticeId = 0;
-            seenDigestId = null;
-            feedback = null;
-          }
-        }
-        function feedIdKey(m) {
-          if (!m) return '';
-          return String(m.id ?? m.eventId ?? `${m.tsLocal || ''}|${m.originPetId || ''}|${m.text || ''}`);
-        }
-
-        function feedNumericId(m) {
-          const n = Number(m?.id);
-          return Number.isFinite(n) ? n : 0;
-        }
-
-        function maxFeedId(items) {
-          let mx = 0;
-          for (const m of items || []) mx = Math.max(mx, feedNumericId(m));
-          return mx;
-        }
-
-        function resetFeedState(nextItems = []) {
-          feedKnownIds = new Set();
-          feedUnseenIds = new Set();
-          readTailId = 0;
-          countedTailId = 0;
-          feedInitialized = false;
-          feedAnchorNotice = '';
-          feedError = '';
-          feedForceBottom = true;
-          feedLastSig = '';
-          chatFeed = [];
-          feedDirty = true;
-          if (nextItems && nextItems.length) applyFeedItems(nextItems, { immediateInit: true });
-        }
-
-        function markFeedRead(items = chatFeed) {
-          const mx = Math.max(readTailId, maxFeedId(items), countedTailId);
-          readTailId = mx;
-          countedTailId = Math.max(countedTailId, readTailId);
-          feedUnseenIds.clear();
-          syncFeedAttrs();
-          updateNewBadgeDom();
-        }
-
-        function applyFeedItems(items, opts = {}) {
-          const normalized = (Array.isArray(items) ? items : []).map((m) => ({ ...(m || {}) }));
-          const sig = JSON.stringify(normalized.map((m) => [
-            feedIdKey(m), m.originKind || '', m.originPetId || '', m.originPetName || '',
-            m.targetPetId || '', m.text || '', m.tsLocal || '', m.role || '', m.burstTurn ?? 0, m.finalTurn ? 1 : 0,
-          ]));
-          const wasNearBottom = (() => {
-            if (!feedEl || typeof feedEl.scrollHeight !== 'number') return true;
-            if (!feedEl.querySelectorAll) return true;
-            let nodeCount = 0;
-            try { nodeCount = feedEl.querySelectorAll('[data-msg-id]').length; } catch { nodeCount = 0; }
-            if (nodeCount === 0) return true;
-            return feedEl.scrollHeight - feedEl.scrollTop - (feedEl.clientHeight || 0) <= 24;
-          })();
-          const firstLoad = !feedInitialized;
-          if (opts.immediateInit || !feedInitialized) {
-            feedKnownIds = new Set(normalized.map(feedIdKey));
-            feedUnseenIds = new Set();
-            const tail = maxFeedId(normalized);
-            readTailId = tail;
-            countedTailId = tail;
-            feedInitialized = true;
-          } else {
-            const fresh = normalized.filter((m) => !feedKnownIds.has(feedIdKey(m)));
-            for (const m of fresh) {
-              const key = feedIdKey(m);
-              feedKnownIds.add(key);
-              feedUnseenIds.add(key);
-              countedTailId = Math.max(countedTailId, feedNumericId(m));
-              // 非连续/迟显消息用显式集合计数，绝不用 ID 差推算未读
-            }
-            if (fresh.length && wasNearBottom && feedDragPointers.size === 0) {
-              markFeedRead(normalized);
-            }
-            // 窗口内已认识的消息集合做有界裁剪（保留当前窗口 + 最近新增），防止长时间运行无限增长
-            if (feedKnownIds.size > 800) {
-              const keep = new Set(normalized.map(feedIdKey));
-              for (const k of feedUnseenIds) keep.add(k);
-              if (feedKnownIds.size > 800) {
-                const arr = [...feedKnownIds];
-                feedKnownIds = new Set(arr.slice(Math.max(0, arr.length - 600)).concat([...keep]));
-              }
-            }
-          }
-          const changed = sig !== feedLastSig;
-          chatFeed = normalized;
-          if (changed) {
-            feedLastSig = sig;
-            feedDirty = true;
-          }
-          if (opts.roomReset || opts.immediateInit || firstLoad) feedForceBottom = true;
-          syncFeedAttrs();
-          updateNewBadgeDom();
-          return changed;
-        }
-
-        function buildChatFeedHtml(items) {
-          const pets = state?.snapshot?.pets || [];
-          const petNameById = (id) => (pets.find((p) => p.petId === id)?.petName) || id || '';
-          if (!items.length) {
-            return `<div class="duo-chat-empty">${isZh ? '还没有对话，输入一句话开始跟两只桌宠同聊吧。' : 'No messages yet — say something to both companions.'}</div>
-               <div class="duo-icebreakers">
-                 ${(isZh ? ['今晚一起吃什么？', '周末去哪个城市玩？', '互相夸对方一句'] : ['What should we have for dinner?', 'Which city this weekend?', 'Compliment each other']).map((text) => `<button type="button" class="duo-chat-cap" data-action="icebreaker" data-text="${esc(text)}">${esc(text)}</button>`).join('')}
-               </div>`;
-          }
-          return items.map((m) => {
-            const human = m.originKind === 'human' || m.originPetId === 'human';
-            const time = String(m.tsLocal || '').slice(11, 16);
-            const label = human ? (m.originPetName || '主人') : (m.originPetName || petNameById(m.originPetId));
-            const targetTag = human ? (m.targetPetId ? `@${esc(petNameById(m.targetPetId))}` : '@全员') : '';
-            return `<div class="duo-chat-msg ${human ? 'is-human' : 'is-pet'}" data-msg-id="${esc(feedIdKey(m))}">
-              <span class="duo-chat-avatar">${human ? '👤' : '🐟'}</span>
-              <div class="duo-chat-bubble">
-                <div class="duo-chat-meta"><strong>${esc(label)}</strong>${targetTag ? ` <span class="duo-chat-target">${targetTag}</span>` : ''} <span class="duo-chat-time">${esc(time)}</span></div>
-                <div class="duo-chat-text">${esc(m.text)}</div>
-              </div>
-            </div>`;
-          }).join('');
-        }
-
-        function feedNodeTop(feedNode, msgNode) {
-          try {
-            if (typeof feedNode.getBoundingClientRect === 'function' && typeof msgNode.getBoundingClientRect === 'function') {
-              const fr = feedNode.getBoundingClientRect();
-              const mr = msgNode.getBoundingClientRect();
-              if (fr && mr && Number.isFinite(fr.top) && Number.isFinite(mr.top)) {
-                return mr.top - fr.top + feedNode.scrollTop;
-              }
-            }
-          } catch { /* ignore */ }
-          return Number(msgNode.offsetTop) || 0;
-        }
-
-        function findFeedMsgEl(msgId) {
-          if (!feedEl || typeof feedEl.querySelectorAll !== 'function') return null;
-          const target = String(msgId);
-          try {
-            const nodes = feedEl.querySelectorAll('[data-msg-id]');
-            for (const n of nodes) {
-              if (String(n.getAttribute?.('data-msg-id') ?? '') === target) return n;
-            }
-          } catch { /* ignore */ }
-          return null;
-        }
-
-        function captureFeedAnchor() {
-          if (!feedEl || typeof feedEl.querySelectorAll !== 'function') return { first: null, atBottom: true };
-          let nodes = [];
-          try { nodes = [...feedEl.querySelectorAll('[data-msg-id]')]; } catch { nodes = []; }
-          if (!nodes.length) return { first: null, atBottom: true };
-          const scrollTop = Number(feedEl.scrollTop) || 0;
-          let first = null;
-          for (const n of nodes) {
-            const top = feedNodeTop(feedEl, n);
-            const height = Number(n.offsetHeight) || 0;
-            if (top + Math.max(height, 1) > scrollTop + 1) {
-              first = { id: n.getAttribute?.('data-msg-id') || '', delta: top - scrollTop };
-              break;
-            }
-          }
-          const dist = (Number(feedEl.scrollHeight) || 0) - scrollTop - (Number(feedEl.clientHeight) || 0);
-          return { first, atBottom: dist <= 24 };
-        }
-
-        function syncFeedAttrs() {
-          if (!feedEl || typeof feedEl.setAttribute !== 'function') return;
-          try {
-            feedEl.setAttribute('data-counted-tail-id', String(countedTailId));
-            feedEl.setAttribute('data-read-tail-id', String(readTailId));
-            feedEl.setAttribute('data-unseen-count', String(feedUnseenIds.size));
-          } catch { /* ignore */ }
-        }
-
-        function updateNewBadgeDom() {
-          const badge = root.querySelector?.('[data-role="chat-new-badge"]');
-          if (!badge) return;
-          const n = feedUnseenIds.size;
-          if (n > 0) {
-            badge.hidden = false;
-            if (typeof badge.removeAttribute === 'function') badge.removeAttribute('hidden');
-            badge.textContent = isZh ? `↓ 有 ${n} 条新消息` : `↓ ${n} new message${n === 1 ? '' : 's'}`;
-          } else {
-            badge.hidden = true;
-            if (typeof badge.setAttribute === 'function') badge.setAttribute('hidden', '');
-          }
-        }
-
-        function applyFeedDomUpdate() {
-          if (!feedEl) return 0;
-          const prevScroll = Number(feedEl.scrollTop) || 0;
-          const newHtml = buildChatFeedHtml(chatFeed);
-          if (newHtml === feedLastHtml) {
-            feedDirty = false;
-            return prevScroll;
-          }
-          const anchor = captureFeedAnchor();
-          feedEl.innerHTML = newHtml;
-          feedLastHtml = newHtml;
-          let targetScroll = prevScroll;
-          if (feedForceBottom || anchor.atBottom) {
-            targetScroll = Number(feedEl.scrollHeight) || 0;
-            feedAnchorNotice = '';
-            markFeedRead();
-            feedForceBottom = false;
-          } else if (anchor.first) {
-            const found = findFeedMsgEl(anchor.first.id);
-            if (found) {
-              targetScroll = Math.max(0, feedNodeTop(feedEl, found) - anchor.first.delta);
-              feedAnchorNotice = '';
-            } else {
-              // 首条锚点被滑出截窗：顺延到最近存活行并提示，绝不跳底
-              const nearest = chatFeed[0] || null;
-              const nearEl = nearest ? findFeedMsgEl(feedIdKey(nearest)) : null;
-              targetScroll = nearEl ? Math.max(0, feedNodeTop(feedEl, nearEl)) : 0;
-              feedAnchorNotice = isZh
-                ? '原阅读位置的消息已滑出窗口，已顺延到最早可读的一条（没有跳到底部）。'
-                : 'The message you were reading left the sliding window; moved to the earliest available message instead of jumping to the bottom.';
-            }
-          }
-          feedEl.scrollTop = targetScroll;
-          feedDirty = false;
-          syncFeedAttrs();
-          return targetScroll;
-        }
-
-        function flushAfterFeedDrag() {
-          if (feedDragPointers.size > 0) return;
-          if (renderQueued && !ctx.signal.aborted) {
-            renderQueued = false;
-            lastKey = '';
-            render();
-          }
-        }
-
-        function attachFeedListeners(node) {
-          if (!node || feedListenersAttached) return;
-          feedListenersAttached = true;
-          try {
-            node.addEventListener('pointerdown', (e) => {
-              const pid = e?.pointerId ?? 0;
-              feedDragPointers.add(pid);
-            }, { signal: ctx.signal });
-            node.addEventListener('pointerup', (e) => {
-              const pid = e?.pointerId ?? 0;
-              if (feedDragPointers.delete(pid)) flushAfterFeedDrag();
-            }, { signal: ctx.signal });
-            node.addEventListener('pointercancel', (e) => {
-              const pid = e?.pointerId ?? 0;
-              if (feedDragPointers.delete(pid)) flushAfterFeedDrag();
-            }, { signal: ctx.signal });
-            node.addEventListener('scroll', () => {
-              if (!feedEl || feedEl !== node) return;
-              const dist = (Number(feedEl.scrollHeight) || 0) - (Number(feedEl.scrollTop) || 0) - (Number(feedEl.clientHeight) || 0);
-              if (dist <= 24 && feedUnseenIds.size > 0) {
-                markFeedRead();
-              }
-            }, { signal: ctx.signal });
-            node.addEventListener('click', (e) => {
-              if (e?.target?.closest?.('[data-action="chat-jump-new"]')) {
-                e.preventDefault?.();
-                markFeedRead();
-                feedForceBottom = true;
-                feedDirty = true;
-                lastKey = '';
-                render();
-              }
-            }, { signal: ctx.signal });
-          } catch { /* ignore listener failures on minimal DOM */ }
-          const docObj = ctx.root?.ownerDocument;
-          const winObj = docObj?.defaultView;
-          const bindWindow = (target, evt, handler) => {
-            try { target?.addEventListener?.(evt, handler, { signal: ctx.signal }); } catch { /* ignore */ }
-          };
-          bindWindow(winObj, 'pointerup', (e) => {
-            const pid = e?.pointerId ?? 0;
-            if (feedDragPointers.delete(pid)) flushAfterFeedDrag();
-          });
-          bindWindow(winObj, 'pointercancel', (e) => {
-            const pid = e?.pointerId ?? 0;
-            if (feedDragPointers.delete(pid)) flushAfterFeedDrag();
-          });
-          bindWindow(winObj, 'blur', () => {
-            if (feedDragPointers.size > 0) {
-              feedDragPointers.clear();
-              flushAfterFeedDrag();
-            }
-          });
-          bindWindow(docObj, 'pointerup', (e) => {
-            const pid = e?.pointerId ?? 0;
-            if (feedDragPointers.delete(pid)) flushAfterFeedDrag();
-          });
-          try {
-            ctx.signal?.addEventListener?.('abort', () => {
-              feedDragPointers.clear();
-              renderQueued = false;
-            });
-          } catch { /* ignore */ }
         }
 
         function setActionButtonsDisabled(disabled) {
@@ -805,31 +335,11 @@ export default {
         function stableRenderKey(next, errStr, fbObj, coolingNow) {
           const snap = next?.snapshot;
           const now = Date.now();
-          const stableLease = snap?.sharedLease
-            ? {
-                netDebtBToA: snap.sharedLease.netDebtBToA,
-                cooldownUntilMs: snap.sharedLease.cooldownUntilMs,
-                counterLimit: snap.sharedLease.counterLimit,
-                lease: snap.sharedLease.lease
-                  ? (() => {
-                      const { updatedAtMs: _lu, ...restLease } = snap.sharedLease.lease;
-                      return restLease;
-                    })()
-                  : null,
-                debts: (snap.sharedLease.debts || []).map((d) => ({
-                  debtId: d.debtId, leaseId: d.leaseId, debtorPetId: d.debtorPetId, creditorPetId: d.creditorPetId,
-                  amountCents: d.amountCents, remainingCents: d.remainingCents, reason: d.reason, status: d.status,
-                })),
-              }
-            : null;
           const stableSnap = snap
             ? {
                 hubUrl: snap.hubUrl,
                 hubPid: snap.hubPid,
                 latestDigestId: snap.latestDigestId,
-                hubMeta: snap.hubMeta
-                  ? { hubUuid: snap.hubMeta.hubUuid, roomUuid: snap.hubMeta.roomUuid, roomGeneration: snap.hubMeta.roomGeneration }
-                  : null,
                 pets: (snap.pets || []).map((p) => {
                   const { updatedAtMs: _u, updatedAtLocal: _ul, ...rest } = p;
                   return { ...rest, peerOnline: now - (p.updatedAtMs || 0) <= 60_000 };
@@ -838,35 +348,10 @@ export default {
                   ? { ...snap.household, updatedAtMs: 0, updatedAtLocal: '' }
                   : null,
                 trip: snap.trip,
-                sharedLease: stableLease,
-                coopOps: (snap.coopOps || []).map((o) => ({
-                  opId: o.opId,
-                  actionType: o.actionType,
-                  state: o.state,
-                  phase: o.state,
-                  frozenFromState: o.frozenFromState || null,
-                  frozenReason: o.frozenReason || null,
-                  serviceDate: o.serviceDate,
-                  createdAtMs: o.createdAtMs,
-                  ageMin: Math.max(0, Math.floor((now - (o.createdAtMs || 0)) / 60_000)),
-                })),
                 governance: snap.governance,
-                recentMessages: (snap.recentMessages || []).map((m) => ({
-                  id: m.id, originKind: m.originKind, originPetId: m.originPetId, originPetName: m.originPetName,
-                  targetPetId: m.targetPetId, text: m.text, tsLocal: m.tsLocal, burstTurn: m.burstTurn, finalTurn: m.finalTurn,
-                })),
+                recentMessages: snap.recentMessages,
               }
             : null;
-          const stablePending = (Array.isArray(next?.pendingCoopIntents) ? next.pendingCoopIntents : []).map((it) => ({
-            clientRequestId: it.clientRequestId || '',
-            actionType: it.actionType || '',
-            targetDuoId: it.targetDuoId || '',
-            serviceDate: it.serviceDate || '',
-            trustedAmountCents: Number(it.trustedAmountCents) || 0,
-            createdAtMs: Number(it.createdAtMs) || 0,
-            updatedAtMs: Number(it.updatedAtMs) || 0,
-            uncertain: Boolean(it.uncertain),
-          }));
           return JSON.stringify({
             version: next?.version,
             enabled: next?.enabled,
@@ -883,19 +368,10 @@ export default {
             clockRollbackAlert: next?.clockRollbackAlert,
             fridgeDailyCap: next?.fridgeDailyCap,
             fridgeMaxActive: next?.fridgeMaxActive,
-            pendingCoopIntents: stablePending,
             chatTarget,
             chatDraft,
             chatSending,
-            chatFeed: chatFeed.map((m) => ({
-              id: m.id, originKind: m.originKind, originPetId: m.originPetId, originPetName: m.originPetName,
-              targetPetId: m.targetPetId, text: m.text, tsLocal: m.tsLocal, role: m.role,
-              burstTurn: m.burstTurn, finalTurn: m.finalTurn,
-            })),
-            feedMeta: {
-              countedTailId, readTailId, unseen: feedUnseenIds.size,
-              anchorNotice: feedAnchorNotice, error: feedError,
-            },
+            chatFeed: chatFeed.map((m) => ({ id: m.id, originKind: m.originKind, targetPetId: m.targetPetId })),
             fridgeDraft,
             fridgeTarget,
             fridgeTtl,
@@ -917,16 +393,9 @@ export default {
           const gov = state?.snapshot?.governance;
           if (!badge || !gov) return false;
           const rem = (gov.cooldownUntilMs || 0) - Date.now();
-          if (rem > 0) {
-            cooldownWasActive = true;
-            badge.textContent = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
-            return false;
-          }
-          if (!cooldownWasActive) return false;
-          // 只在冷却由正转零的那一次触发强刷，避免空闲时每秒重绘丢弃选择框焦点
-          cooldownWasActive = false;
-          badge.textContent = isZh ? '清空冷却' : 'Clear cooldown';
-          return true;
+          if (rem <= 0) return true;
+          badge.textContent = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
+          return false;
         }
 
         async function submitChat() {
@@ -937,20 +406,14 @@ export default {
             render();
             return;
           }
-          const snapNow = state?.snapshot || null;
-          const myIdNow = state?.myPetId || '';
-          const otherNow = pickOtherPet((snapNow?.pets) || [], myIdNow);
-          const effectiveTarget = (chatTarget === 'all' || chatTarget === myIdNow || (otherNow && chatTarget === otherNow.petId))
-            ? chatTarget
-            : 'all';
           chatSending = true;
           render();
           try {
-            await ctx.invoke('humanSay', [chatDraft, effectiveTarget]);
+            await ctx.invoke('humanSay', [chatDraft, chatTarget]);
             chatDraft = '';
             setFeedback(false, isZh
-              ? `已向${effectiveTarget === 'all' ? '全员' : '指定宠物'}发送，双宠可直接回复。`
-              : `Sent to ${effectiveTarget === 'all' ? 'all companions' : 'one companion'}.`, 'chat');
+              ? `已向${chatTarget === 'all' ? '全员' : '指定宠物'}发送，双宠可直接回复。`
+              : `Sent to ${chatTarget === 'all' ? 'all companions' : 'one companion'}.`, 'chat');
             lastKey = '';
             await refresh(true);
           } catch (err) {
@@ -964,7 +427,7 @@ export default {
           }
         }
 
-        function renderInner() {
+        function render() {
           if (ctx.signal.aborted) return;
           if (!state) {
             root.innerHTML = `<div class="duo-card"><p class="duo-muted">${esc(
@@ -981,10 +444,7 @@ export default {
           const snap = state.snapshot;
           const pets = snap?.pets || [];
           const me = pets.find((p) => p.petId === state.myPetId) || null;
-          const myPetId = state.myPetId;
-          const other = pickOtherPet(pets, myPetId);
-          const effectiveChatTarget = (chatTarget === 'all' || chatTarget === myPetId || (other && chatTarget === other.petId)) ? chatTarget : 'all';
-          const effectiveFridgeTarget = (fridgeTarget === 'all' || fridgeTarget === myPetId || (other && fridgeTarget === other.petId)) ? fridgeTarget : 'all';
+          const other = pickOtherPet(pets, state.myPetId);
           const peerOnline = Boolean(other && Date.now() - other.updatedAtMs <= 60_000);
           const gov = snap?.governance;
           const h = snap?.household;
@@ -1003,7 +463,24 @@ export default {
 
           const petNameById = (id) => (pets.find((p) => p.petId === id)?.petName) || id || '';
           const wakeLabel = (tier) => zhLabel(WAKE_ZH, tier || 'digest', isZh);
-          const chatFeedHtml = buildChatFeedHtml(chatFeed);
+          const chatFeedHtml = chatFeed.length
+            ? chatFeed.map((m) => {
+                const human = m.originKind === 'human' || m.originPetId === 'human';
+                const time = String(m.tsLocal || '').slice(11, 16);
+                const label = human ? (m.originPetName || '主人') : (m.originPetName || petNameById(m.originPetId));
+                const targetTag = human ? (m.targetPetId ? `@${esc(petNameById(m.targetPetId))}` : '@全员') : '';
+                return `<div class="duo-chat-msg ${human ? 'is-human' : 'is-pet'}">
+                  <span class="duo-chat-avatar">${human ? '👤' : '🐟'}</span>
+                  <div class="duo-chat-bubble">
+                    <div class="duo-chat-meta"><strong>${esc(label)}</strong>${targetTag ? ` <span class="duo-chat-target">${targetTag}</span>` : ''} <span class="duo-chat-time">${esc(time)}</span></div>
+                    <div class="duo-chat-text">${esc(m.text)}</div>
+                  </div>
+                </div>`;
+              }).join('')
+            : `<div class="duo-chat-empty">${isZh ? '还没有对话，输入一句话开始跟两只桌宠同聊吧。' : 'No messages yet — say something to both companions.'}</div>
+               <div class="duo-icebreakers">
+                 ${(isZh ? ['今晚一起吃什么？', '周末去哪个城市玩？', '互相夸对方一句'] : ['What should we have for dinner?', 'Which city this weekend?', 'Compliment each other']).map((text) => `<button type="button" class="duo-chat-cap" data-action="icebreaker" data-text="${esc(text)}">${esc(text)}</button>`).join('')}
+               </div>`;
 
           const isEnabled = state.enabled !== false;
           const activeWakeTier = me?.wakeTier || state.wakeTier || 'digest';
@@ -1071,14 +548,6 @@ export default {
             </article>`;
           };
 
-          // 常驻消息节点：在重建外壳前先就地应用最新消息帧（保留首可见锚点/拖拽安全），重建后再挂回同一节点
-          const feedBefore = feedEl;
-          let feedTargetScroll = null;
-          if (feedEl && feedDirty) {
-            feedTargetScroll = applyFeedDomUpdate();
-          } else if (feedEl) {
-            feedTargetScroll = Number(feedEl.scrollTop) || 0;
-          }
           root.innerHTML = `
             <header class="duo-topbar">
               <div class="duo-title-wrap">
@@ -1168,19 +637,14 @@ export default {
             <section class="duo-card duo-chat-card">
               <h3 class="duo-card-title">
                 <span class="duo-card-heading">${isZh ? '💬 双宠同聊控制台' : '💬 Duo Group Chat Console'}${help.button('chat', isZh ? '双宠同聊控制台' : 'Chat console')}</span>
-                <span class="duo-tag">${effectiveChatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
+                <span class="duo-tag">${chatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
               </h3>
               <div class="duo-chat-targets" role="group" aria-label="${isZh ? '发言目标' : 'Chat target'}">
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">@全员（同时指挥）</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">@${esc(me?.petName || '宠物A')}（本宠）</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>@${esc(other?.petName || '宠物B')}（室友）</button>
+                <button type="button" class="duo-chat-cap${chatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">@全员（同时指挥）</button>
+                <button type="button" class="duo-chat-cap${chatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">@${esc(me?.petName || '宠物A')}（本宠）</button>
+                <button type="button" class="duo-chat-cap${chatTarget === other?.petId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>@${esc(other?.petName || '宠物B')}（室友）</button>
               </div>
-              <div class="duo-chat-feed-wrap">
-                <div class="duo-chat-feed" data-role="chat-feed">${chatFeedHtml}</div>
-                <button type="button" class="duo-chat-new-badge" data-role="chat-new-badge" data-action="chat-jump-new"${feedUnseenIds.size > 0 ? '' : ' hidden'}>${isZh ? `↓ 有 ${feedUnseenIds.size} 条新消息` : `↓ ${feedUnseenIds.size} new message${feedUnseenIds.size === 1 ? '' : 's'}`}</button>
-              </div>
-              ${feedAnchorNotice ? `<div class="duo-anchor-notice" data-role="chat-anchor-notice">${esc(feedAnchorNotice)}</div>` : ''}
-              ${feedError ? `<div class="duo-feedback is-err" data-role="chat-feed-error">${esc(feedError)}</div>` : ''}
+              <div class="duo-chat-feed" data-role="chat-feed">${chatFeedHtml}</div>
               ${roundNoticeId ? `<div class="duo-round-notice" data-role="round-notice">
                 <span>${isZh ? '本轮已收束为同居纪要（可切到顶部「同居纪要」页签查看）' : 'This round was saved as a duo digest (see the Digests tab).'}</span>
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="notice-dismiss">${isZh ? '知道了' : 'Dismiss'}</button>
@@ -1205,9 +669,9 @@ export default {
                 <div class="duo-fridge-tools">
                   <span class="duo-muted duo-fridge-count${fridgeCount > 120 ? ' is-over' : ''}" data-role="fridge-count">${fridgeCount}/120</span>
                   <select class="duo-input" data-role="fridge-target"${(!isEnabled || !snap) ? ' disabled' : ''}>
-                    <option value="all"${effectiveFridgeTarget === 'all' ? ' selected' : ''}>${isZh ? '贴给全员' : 'To everyone'}</option>
-                    <option value="${esc(state.myPetId)}"${effectiveFridgeTarget === state.myPetId ? ' selected' : ''}>${isZh ? '只贴给本宠' : 'To this companion'}</option>
-                    <option value="${esc(other?.petId || '')}"${effectiveFridgeTarget === other?.petId && other ? ' selected' : ''}${other ? '' : ' disabled'}>${isZh ? '只贴给室友' : 'To roommate'}</option>
+                    <option value="all"${fridgeTarget === 'all' ? ' selected' : ''}>${isZh ? '贴给全员' : 'To everyone'}</option>
+                    <option value="${esc(state.myPetId)}"${fridgeTarget === state.myPetId ? ' selected' : ''}>${isZh ? '只贴给本宠' : 'To this companion'}</option>
+                    <option value="${esc(other?.petId || '')}"${fridgeTarget === other?.petId && other ? ' selected' : ''}${other ? '' : ' disabled'}>${isZh ? '只贴给室友' : 'To roommate'}</option>
                   </select>
                   <select class="duo-input" data-role="fridge-ttl"${(!isEnabled || !snap) ? ' disabled' : ''}>
                     <option value="72"${fridgeTtl === 72 ? ' selected' : ''}>${isZh ? '72 小时（默认）' : '72 hours (default)'}</option>
@@ -1288,73 +752,6 @@ export default {
               </div>
             </section>
 
-            <section class="duo-card" data-card="coop-ops">
-              ${(() => {
-                const ops = Array.isArray(snap?.coopOps) ? snap.coopOps : [];
-                const pendingIntents = Array.isArray(state?.pendingCoopIntents) ? state.pendingCoopIntents : [];
-                const activeOps = ops.filter((o) => !COOP_TERMINAL_ZH.has(o.state));
-                const doneOps = ops.filter((o) => COOP_TERMINAL_ZH.has(o.state));
-                const tagText = isZh
-                  ? `待确认 ${pendingIntents.length} · 进行中 ${activeOps.length} 条`
-                  : `pending ${pendingIntents.length} · ${activeOps.length} active`;
-                const bodyHtml = (() => {
-                  if (!pendingIntents.length && !ops.length) {
-                    return `<p class="duo-muted">${isZh ? '当前暂无已登记或已建单的同居协作记录（拼桌、照料、互赠、帮浇水、代照宠会静默同步到这里）。' : 'No coop activity yet.'}</p>`;
-                  }
-                  const nowMs = Date.now();
-                  const renderOp = (o) => {
-                    const actionZh = zhLabel(COOP_ACTION_ZH, o.actionType, isZh);
-                    const stateZh = zhLabel(COOP_STATE_ZH, o.state, isZh);
-                    const age = formatCoopAge(nowMs - (Number(o.createdAtMs) || 0), isZh);
-                    const fromZh = o.frozenFromState ? zhLabel(COOP_STATE_ZH, o.frozenFromState, isZh) : '';
-                    const amt = Number(o.trustedAmountCents || 0) > 0 ? ` · ¥${(Number(o.trustedAmountCents) / 100).toFixed(2)}` : '';
-                    return `<div class="duo-coop-item" data-op-id="${esc(o.opId || '')}" data-op-state="${esc(o.state || '')}">
-                      <strong>${esc(actionZh)}</strong>
-                      <span class="duo-tag">${esc(stateZh)}</span>
-                      <span class="duo-muted">${isZh ? `单龄 ${esc(age)}` : `age ${esc(age)}`}${fromZh ? (isZh ? ` · 原阶段：${esc(fromZh)}` : ` · from ${esc(fromZh)}`) : ''}${amt}</span>
-                    </div>`;
-                  };
-                  const parts = [];
-                  if (pendingIntents.length) {
-                    const items = pendingIntents.slice(0, 5).map((it) => {
-                      const actionZh = zhLabel(COOP_ACTION_ZH, it.actionType, isZh);
-                      const age = formatCoopAge(nowMs - (Number(it.createdAtMs) || 0), isZh);
-                      const stateZh = it.uncertain
-                        ? (isZh ? '状态待核对' : 'Needs check')
-                        : (isZh ? '待双方确认' : 'Awaiting both');
-                      return `<div class="duo-coop-item" data-pending-request="${esc(it.clientRequestId || '')}" data-pending-state="${it.uncertain ? 'verify' : 'registered'}">
-                        <strong>${esc(actionZh)}</strong>
-                        <span class="duo-tag">${esc(stateZh)}</span>
-                        <span class="duo-muted">${isZh ? `登记 ${esc(age)} · 尚未建单` : `registered ${esc(age)} · no op yet`}</span>
-                      </div>`;
-                    }).join('');
-                    parts.push(`<div class="duo-coop-section" data-role="coop-pending">
-                      <div class="duo-muted">${isZh ? '已登记，待双方确认（尚未建单，不代表扣款或到账）' : 'Registered, awaiting both confirmations (no op/debit yet)'}</div>
-                      <div class="duo-coop-list">${items}</div>
-                    </div>`);
-                  }
-                  if (activeOps.length) {
-                    parts.push(`<div class="duo-coop-section" data-role="coop-active">
-                      <div class="duo-muted">${isZh ? '已建单，处理中（阶段状态不代表到账）' : 'Created, in progress (state is not proof of settlement)'}</div>
-                      <div class="duo-coop-list">${activeOps.slice(0, 5).map(renderOp).join('')}</div>
-                    </div>`);
-                  }
-                  if (doneOps.length) {
-                    parts.push(`<div class="duo-coop-section" data-role="coop-history">
-                      <div class="duo-muted">${isZh ? '历史终态（阶段状态不代表到账，以 Life 账本为准）' : 'Terminal history (not proof of settlement; see Life ledger)'}</div>
-                      <div class="duo-coop-list">${doneOps.slice(0, 5).map(renderOp).join('')}</div>
-                    </div>`);
-                  }
-                  return parts.join('');
-                })();
-                return `<h3 class="duo-card-title">
-                  <span class="duo-card-heading">${isZh ? '🤝 同居协作动态' : '🤝 Coop Activity'}</span>
-                  <span class="duo-tag">${tagText}</span>
-                </h3>
-                ${bodyHtml}`;
-              })()}
-            </section>
-
             <details class="duo-card duo-details"${logOpen ? ' open' : ''}>
               <summary>${isZh ? '最近联机对话' : 'Recent Duo Messages'}</summary>
               <ul class="duo-list">
@@ -1389,189 +786,45 @@ export default {
               </div>
             </section>
           `;
-          const placeholder = root.querySelector('[data-role="chat-feed"]');
-          if (placeholder) {
-            if (feedBefore && placeholder !== feedBefore && placeholder.parentNode && typeof placeholder.parentNode.replaceChild === 'function') {
-              placeholder.parentNode.replaceChild(feedBefore, placeholder);
-              feedEl = feedBefore;
-            } else if (!feedEl) {
-              feedEl = placeholder;
-              feedLastHtml = chatFeedHtml;
-              attachFeedListeners(feedEl);
-              if (feedForceBottom) {
-                feedEl.scrollTop = Number(feedEl.scrollHeight) || 0;
-                feedForceBottom = false;
-              }
-            }
-          }
-          if (feedEl) {
-            if (feedTargetScroll !== null && Number.isFinite(feedTargetScroll)) {
-              feedEl.scrollTop = feedTargetScroll;
-            }
-            if (feedForceBottom) {
-              feedEl.scrollTop = Number(feedEl.scrollHeight) || 0;
-              feedForceBottom = false;
-            }
-            syncFeedAttrs();
-            updateNewBadgeDom();
-          }
+          const feedEl = root.querySelector('[data-role="chat-feed"]');
+          if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
           help.reattach();
-        }
-
-        function captureSelectFocusRole() {
-          const activeEl = doc.activeElement;
-          if (!activeEl || !root.contains(activeEl)) return '';
-          if (String(activeEl.tagName || '').toUpperCase() !== 'SELECT') return '';
-          return activeEl.getAttribute?.('data-role') || '';
-        }
-
-        function render(opts = {}) {
-          if (ctx.signal.aborted) return;
-          if (feedDragPointers.size > 0) {
-            renderQueued = true;
-            return;
-          }
-          renderQueued = false;
-          const focusRole = opts?.preserveFocus !== false ? captureSelectFocusRole() : '';
-          try {
-            renderInner();
-            if (focusRole) {
-              const el = root.querySelector?.(`[data-role="${focusRole}"]`);
-              if (el && !el.disabled && typeof el.focus === 'function') {
-                try { el.focus(); } catch { /* ignore */ }
-              }
-            }
-          } catch (err) {
-            try {
-              const preservedFeed = feedEl;
-              errorMsg = err instanceof Error ? err.message : String(err);
-              root.innerHTML = `<div class="duo-card"><p class="duo-feedback is-err" data-role="render-error">${esc(
-                isZh ? '面板渲染出现异常，已保留原有对话流。' : 'Panel render failed; the existing chat feed was preserved.',
-              )}</p></div>`;
-              if (preservedFeed && typeof root.appendChild === 'function') {
-                try { root.appendChild(preservedFeed); } catch { /* ignore */ }
-              }
-            } catch { /* ignore fallback failures */ }
-          }
         }
 
         async function refresh(force = false) {
           if (ctx.signal.aborted) return;
           if (refreshing) {
-            if (force) {
-              // 强刷即声明旧在途响应全部作废：递增序号丢弃过期 snapshot/feed，结束后立刻按新上下文重取
-              pendingRefresh = true;
-              refreshSeq += 1;
-            }
+            if (force) pendingRefresh = true;
             return;
           }
           refreshing = true;
-          const seq = ++refreshSeq;
           try {
-            let attempts = 0;
-            while (attempts < 3 && !ctx.signal.aborted && seq === refreshSeq) {
-              attempts += 1;
-              const prevRoom = currentRoomKey;
-              const next = await ctx.invoke('snapshot', []);
-              if (ctx.signal.aborted || seq !== refreshSeq) return;
-              const nextRoom = roomKeyOf(next);
-              const nextMeta = hubMetaKeyOf(next);
-              const nextConn = connectionKeyOf(next);
-              const nextIdentity = identityKeyOf(next);
-              // 列表读取与列表房间身份核对：优先同响应 hubMeta/强 roomKey/连接身份；无身份时并发取读取时快照作见证
-              const feedPromise = ctx.invoke('humanFeed', [100]).then(
-                (res) => ({ ok: true, res }),
-                (err) => ({ ok: false, err }),
-              );
-              const midPromise = feedRoomIdentitySupported
-                ? Promise.resolve(null)
-                : ctx.invoke('snapshot', []).catch(() => null);
-              const feedOutcome = await feedPromise;
-              if (ctx.signal.aborted || seq !== refreshSeq) return;
-              const feedOk = Boolean(feedOutcome.ok);
-              const feedRes = feedOutcome.ok ? feedOutcome.res : null;
-              const fId = feedOk ? feedIdentityOf(feedRes) : feedIdentityOf(null);
-              if (feedOk && fId.present) feedRoomIdentitySupported = true;
-              const feedItemsOk = feedOk && Array.isArray(feedRes?.items);
-              const feedErrText = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
-              const midSnap = await midPromise;
-              if (ctx.signal.aborted || seq !== refreshSeq) return;
-              const midIdentity = midSnap ? identityKeyOf(midSnap) : '';
-              const midRoom = midSnap ? roomKeyOf(midSnap) : '';
-              // 过时/身份不符/不稳定列表与跨房组合不得写入画面、位置、读标、计数或草稿：整组丢弃后重取
-              if (feedOk) {
-                if (fId.unstable) continue;
-                if (fId.metaKey && nextMeta && fId.metaKey !== nextMeta) continue;
-                if (fId.metaKey && !nextMeta) continue;
-                if (fId.comparableRoomKey && fId.roomKey !== nextRoom) continue;
-                if (fId.hasConnKey && fId.connKey !== nextConn) continue;
-                if (midSnap && midIdentity && midIdentity !== nextIdentity) continue;
-              }
-              let confirm = null;
-              try {
-                confirm = await ctx.invoke('snapshot', []);
-              } catch {
-                confirm = null;
-              }
-              if (ctx.signal.aborted || seq !== refreshSeq) return;
-              const finalSnap = confirm || next;
-              const finalRoom = roomKeyOf(finalSnap);
-              const finalMeta = hubMetaKeyOf(finalSnap);
-              const finalConn = connectionKeyOf(finalSnap);
-              const finalIdentity = identityKeyOf(finalSnap);
-              if (finalIdentity !== nextIdentity) continue;
-              if (feedOk) {
-                if (fId.metaKey && finalMeta !== fId.metaKey) continue;
-                if (fId.comparableRoomKey && fId.roomKey !== finalRoom) continue;
-                if (fId.hasConnKey && fId.connKey !== finalConn) continue;
-              }
-              // 全部一致后才提交状态；换房/换代按稳定房间身份隔离并恢复该房草稿；仅连接代次(PID)变化不清同房草稿
-              const finalStateRoom = stateRoomKeyOf(finalSnap);
-              const roomChanged = Boolean(prevRoom && finalStateRoom !== prevRoom);
-              const connChanged = Boolean(currentConnectionKey && finalConn !== currentConnectionKey);
-              if (roomChanged) {
-                saveRoomDraft(prevRoom);
-                resetFeedState();
-                loadRoomDraft(finalStateRoom, finalSnap, true);
-                feedError = '';
-              } else {
-                normalizeRoomTargets(finalSnap);
-              }
-              if (feedOk && feedItemsOk) {
-                feedError = '';
-                applyFeedItems(feedRes.items, { roomReset: roomChanged });
-              } else {
-                if (roomChanged) resetFeedState();
-                feedError = feedErrText;
-              }
-              currentRoomKey = finalStateRoom;
-              currentConnectionKey = finalConn;
-              const latestDigestId = safeNum(finalSnap?.snapshot?.latestDigestId);
-              if (seenDigestId === null) seenDigestId = latestDigestId;
-              else if (latestDigestId > seenDigestId) {
-                seenDigestId = latestDigestId;
-                roundNoticeId = latestDigestId;
-              }
-              const coolingNow = Boolean(finalSnap?.snapshot?.governance?.cooldownUntilMs > Date.now());
-              cooldownWasActive = coolingNow;
-              const jsonKey = stableRenderKey(finalSnap, '', feedback, coolingNow);
-              if (!force && !roomChanged && isEditingInput()) {
-                return;
-              }
-              // 快照与对应上下文的对话列表成对提交后再触发渲染
-              if (force || roomChanged || connChanged || jsonKey !== lastKey || errorMsg !== '') {
-                state = finalSnap;
-                if (!urlDirty) urlDraft = finalSnap?.cloudHubUrl || '';
-                lastKey = jsonKey;
-                errorMsg = '';
-                render({ preserveFocus: !roomChanged });
-              }
+            const next = await ctx.invoke('snapshot', []);
+            if (ctx.signal.aborted) return;
+            const feedRes = await ctx.invoke('humanFeed', [100]).catch(() => ({ items: [] }));
+            chatFeed = Array.isArray(feedRes?.items) ? feedRes.items : [];
+            const latestDigestId = safeNum(next?.snapshot?.latestDigestId);
+            if (seenDigestId === null) seenDigestId = latestDigestId;
+            else if (latestDigestId > seenDigestId) {
+              seenDigestId = latestDigestId;
+              roundNoticeId = latestDigestId;
+            }
+            const coolingNow = Boolean(next?.snapshot?.governance?.cooldownUntilMs > Date.now());
+            const jsonKey = stableRenderKey(next, '', feedback, coolingNow);
+            if (!force && isEditingInput()) {
               return;
+            }
+            if (force || jsonKey !== lastKey || errorMsg !== '') {
+              state = next;
+              if (!urlDirty) urlDraft = next?.cloudHubUrl || '';
+              lastKey = jsonKey;
+              errorMsg = '';
+              render();
             }
           } catch (err) {
             if (ctx.signal.aborted || err?.name === 'AbortError') return;
             errorMsg = err instanceof Error ? err.message : String(err);
-            if ((force || !isEditingInput()) && seq === refreshSeq) render();
+            if (force || !isEditingInput()) render();
           } finally {
             refreshing = false;
             if (pendingRefresh && !ctx.signal.aborted) {
@@ -1580,6 +833,7 @@ export default {
             }
           }
         }
+
         root.addEventListener('toggle', (e) => {
           const role = e.target?.getAttribute?.('data-role');
           if (role === 'fridge-wall') fridgeOpen = Boolean(e.target.open);
@@ -1644,7 +898,7 @@ export default {
           }
           // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
           const isLightAction = action === 'copy-invite-code' || action === 'copy-diag' || action === 'copy-suggest' || action === 'copy-qq' || action === 'copy-email'
-            || action === 'toggle-drawer' || action === 'icebreaker' || action === 'notice-dismiss' || action === 'chat-jump-new';
+            || action === 'toggle-drawer' || action === 'icebreaker' || action === 'notice-dismiss';
           if (!isLightAction) {
             if (actionBusy) return;
             actionBusy = true;
@@ -1673,13 +927,6 @@ export default {
               lastKey = '';
               render();
               return;
-            } else if (action === 'chat-jump-new') {
-              markFeedRead();
-              feedForceBottom = true;
-              feedDirty = true;
-              lastKey = '';
-              render();
-              return;
             } else if (action === 'clear-clock-alert') {
               await ctx.invoke('clearClockRollbackAlert', []);
               if (ctx.signal.aborted) return;
@@ -1704,15 +951,9 @@ export default {
               lastKey = '';
               await refresh(true);
             } else if (action === 'fridge-post') {
-              const snapNow = state?.snapshot || null;
-              const myIdNow = state?.myPetId || '';
-              const otherNow = pickOtherPet((snapNow?.pets) || [], myIdNow);
-              const effectiveFridgeTarget = (fridgeTarget === 'all' || fridgeTarget === myIdNow || (otherNow && fridgeTarget === otherNow.petId))
-                ? fridgeTarget
-                : 'all';
               const res = await ctx.invoke('fridgePost', [{
                 text: fridgeDraft,
-                targetPetId: effectiveFridgeTarget === 'all' ? undefined : effectiveFridgeTarget,
+                targetPetId: fridgeTarget === 'all' ? undefined : fridgeTarget,
                 ttlHours: fridgeTtl,
               }]);
               if (ctx.signal.aborted) return;
