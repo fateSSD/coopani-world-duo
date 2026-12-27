@@ -1061,6 +1061,12 @@ export class DuoHubStore {
         return { ok: false, error: `E_DIGEST_NOT_FOUND 未找到目标同居纪要（${digestId ?? digestKey}）。` };
       }
 
+      const registeredPets = this.listPets();
+      // 已有登记名册时只允许已登记室友身份附议（保留无名册的纯 Store 单测/旧用法）
+      if (registeredPets.length > 0 && !registeredPets.some((p) => p.petId === petId)) {
+        return failAndRecord('E_UNREGISTERED_PET', '附议者身份未在本机 Hub 登记，不能作为室友附议共鸣。');
+      }
+
       const authorPetId = String(row.author_pet_id || '');
       if (authorPetId === petId) {
         return failAndRecord('E_SELF_SECOND_FORBIDDEN', '不能附议自己发起的记忆便签，须由室友独立共鸣确认。');

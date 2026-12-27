@@ -100,8 +100,9 @@ function httpStatusForError(msg: string): number {
   const head = msg.split(/\s/)[0];
   if (
     head === 'FRIDGE_REMOVE_FORBIDDEN'
-    || head === 'FRIDGE_ACK_FORBIDDEN'
+    ||     head === 'FRIDGE_ACK_FORBIDDEN'
     || head === 'E_SELF_SECOND_FORBIDDEN'
+    || head === 'E_UNREGISTERED_PET'
     || head === 'E_META_PIN_FORBIDDEN'
   ) return 403;
   if (

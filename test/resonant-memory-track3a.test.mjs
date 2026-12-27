@@ -1129,3 +1129,27 @@ test('轨道三 A-10：旧云端 Hub 拒绝保存新契约纪要与列表误报�
     sbNew.cleanup();
   }
 });
+
+test('轨道三 A-11：本机 Hub 拒绝未登记身份附议，已登记室友附议仍正常晋升', async () => {
+  const sb = makeSandbox();
+  const server = new DuoHubServer(sb.hubDir, 'yinyu', 'test', { digestWriteCooldownMs: 0, dailyPinCap: 8 });
+  try {
+    const client = new DuoHubClient(await server.start());
+    server.store.upsertPet(petProjection('yinyu', NAMES.yinyu));
+    server.store.upsertPet(petProjection('chloe', NAMES.chloe));
+    const saved = await client.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '已登记双宠的约定' });
+    await assert.rejects(
+      () => client.secondDigest({ petId: 'unregistered', petName: '陌生人', digestId: saved.digest.id }),
+      /E_UNREGISTERED_PET/,
+    );
+    const listed = await client.listDigests({});
+    assert.equal(listed.items[0].tier, 'T1_CANDIDATE', '未登记附议不得晋升');
+    assert.equal(listed.items[0].secondedByPetId, null);
+    const ok = await client.secondDigest({ petId: 'chloe', petName: NAMES.chloe, digestId: saved.digest.id });
+    assert.equal(ok.digest.tier, 'T2_RESONANT');
+    assert.equal(ok.digest.secondedByPetId, 'chloe');
+  } finally {
+    await server.stop();
+    sb.cleanup();
+  }
+});
