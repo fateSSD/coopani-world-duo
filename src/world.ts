@@ -306,6 +306,15 @@ export class DuoWorld implements World {
     return `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
   }
 
+  /** 新云端 Hub 契约会在快照透出纪要更新水位；旧版云端缺失该字段即不支持共鸣分级/溯源。 */
+  private async cloudDigestContractSupported(client: IDuoHubClient): Promise<boolean> {
+    if (client.mode !== 'cloud') return true;
+    if (this.lastSnapshot && typeof this.lastSnapshot.latestDigestUpdatedAtMs === 'number') return true;
+    const snap = await client.snapshot();
+    this.lastSnapshot = snap;
+    return typeof snap.latestDigestUpdatedAtMs === 'number';
+  }
+
   /** 增量拉取变更纪要，严格过滤 T1_CANDIDATE，仅追加共振/自动纪要入库行与软失效事件行到私有 keepsake-inbox/duo-digest.jsonl。 */
   private async syncDigestsToInbox(client: IDuoHubClient, force = false): Promise<void> {
     const meta = this.runtimeMeta;
@@ -411,7 +420,10 @@ export class DuoWorld implements World {
       excludeAuthorPetId: myId,
       limit: 2,
     });
-    this.pendingSecondHints = pending.items.slice(0, 2);
+    // 旧版云端会忽略 filter/excludeAuthorPetId 且不返回 tier，必须在客户端二次过滤防误报待附议
+    this.pendingSecondHints = pending.items
+      .filter((d) => d.tier === 'T1_CANDIDATE' && d.authorPetId !== myId)
+      .slice(0, 2);
   }
 
   /** 冰箱贴两条搭车通知：待读便签快照（投递时二次校验）与室友已读/揭下动态。 */
@@ -2006,10 +2018,19 @@ export class DuoWorld implements World {
                 filter,
                 limit: typeof args?.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : undefined,
               });
-              if (res.items.length === 0) return { text: '暂时没有符合条件的同居纪要。' };
-              const lines = res.items.map((d) => {
-                const statusLabel = tierZh(d.tier);
-                const catLabel = tagTypeZh(d.tagType);
+              let items = res.items;
+              let total = res.total;
+              if (client.mode === 'cloud') {
+                // 旧版云端会忽略 filter 并把未分级纪要当普通纪要返回，客户端按 tier 二次过滤
+                if (filter === 'pending_second') items = items.filter((d) => d.tier === 'T1_CANDIDATE');
+                else if (filter === 'resonant') items = items.filter((d) => d.tier === 'T2_RESONANT');
+                else if (filter === 'superseded') items = items.filter((d) => d.tier === 'SUPERSEDED');
+                if (filter && items.length !== res.items.length) total = items.length;
+              }
+              if (items.length === 0) return { text: '暂时没有符合条件的同居纪要。' };
+              const lines = items.map((d) => {
+                const statusLabel = d.tier ? tierZh(d.tier) : '状态未知（旧版云端不支持共鸣分级）';
+                const catLabel = d.tagType ? tagTypeZh(d.tagType) : '未分类';
                 const duePart = d.dueLocalDate ? ` · 约定日期 ${d.dueLocalDate}` : '';
                 const secondPart = d.secondedNote ? ` · 共鸣附言「${d.secondedNote}」` : '';
                 const actionHint = d.tier === 'T1_CANDIDATE'
@@ -2017,7 +2038,7 @@ export class DuoWorld implements World {
                   : '';
                 return `- [#${d.id} · ${d.createdAtLocal.slice(0, 16).replace('T', ' ')}] ${d.source === 'auto' ? '自动收束' : '桌宠手记'} · ${statusLabel} · ${catLabel}${duePart} · ${d.title}：${d.summary}${secondPart}${actionHint}`;
               });
-              return { text: `同居纪要（共 ${res.total} 条，显示 ${res.items.length} 条）：\n${lines.join('\n')}` };
+              return { text: `同居纪要（共 ${total} 条，显示 ${items.length} 条）：\n${lines.join('\n')}` };
             }
             if (action === 'save') {
               if (this.inActiveRun && this.digestSavedInTurnSeq === this.digestTurnSeq) {
@@ -2028,6 +2049,12 @@ export class DuoWorld implements World {
               }
               const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
               if (!summary) return { text: '记要失败：summary 不能为空。', failed: true };
+              if (client.mode === 'cloud' && !(await this.cloudDigestContractSupported(client))) {
+                return {
+                  text: '记要失败（CLOUD_DIGEST_UNSUPPORTED）：当前云端 Hub 版本暂不支持同居纪要共鸣分级与来源校验契约，已拒绝保存；请升级云端总服或切回本机模式。',
+                  failed: true,
+                };
+              }
               const res = await client.saveDigest({
                 petId: myId,
                 petName: myName,

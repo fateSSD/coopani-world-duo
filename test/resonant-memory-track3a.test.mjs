@@ -937,3 +937,195 @@ test('轨道三 A-9：断写半行残尾后正常追加自动补换行封口，�
     sb.cleanup();
   }
 });
+
+async function startMockCloudDigestHub(mode) {
+  const state = { items: [], saveCalls: 0, latestDigestId: 0, latestDigestUpdatedAtMs: 0, newH: mode === 'new' };
+  const room = { roomId: 'room-1', inviteCode: 'CODE1234', role: 'owner', memberCount: 1, createdAt: new Date().toISOString() };
+  const snapshotOf = (pets) => {
+    const snap = {
+      hubUrl: '', hubPid: 0, mode: 'cloud', room, pets,
+      household: { fridgeNotes: [] }, trip: null, governance: {}, recentMessages: [],
+      latestDigestId: state.latestDigestId, tsMs: Date.now(), tsLocal: localIso(Date.now()),
+    };
+    if (state.newH) snap.latestDigestUpdatedAtMs = state.latestDigestUpdatedAtMs;
+    return snap;
+  };
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const body = raw ? JSON.parse(raw) : {};
+    const u = new URL(req.url || '/', 'http://127.0.0.1');
+    const send = (status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    const ok = (data) => send(200, { ok: true, data });
+    if (req.method === 'POST' && u.pathname === '/v1/core/pets/register') {
+      return ok({ petId: 'cloud-pet', token: 'tok-cloud', displayName: '云宠' });
+    }
+    if (req.method === 'GET' && u.pathname === '/v1/duo/rooms/me') {
+      return ok({ room });
+    }
+    if (req.method === 'POST' && u.pathname === '/v1/duo/rooms/room-1/sync') {
+      const proj = body.projection;
+      return ok({ pet: proj, room, snapshot: snapshotOf([proj]), unreadItems: [] });
+    }
+    if (req.method === 'GET' && u.pathname === '/v1/duo/rooms/room-1/snapshot') {
+      return ok(snapshotOf([]));
+    }
+    if (req.method === 'GET' && u.pathname === '/v1/duo/rooms/room-1/digests') {
+      let items = state.items;
+      if (state.newH) {
+        const filter = u.searchParams.get('filter');
+        if (filter === 'pending_second') items = items.filter((d) => d.tier === 'T1_CANDIDATE');
+        else if (filter === 'resonant') items = items.filter((d) => d.tier === 'T2_RESONANT');
+        else if (filter === 'superseded') items = items.filter((d) => d.tier === 'SUPERSEDED');
+        const exclude = u.searchParams.get('excludeAuthorPetId');
+        if (exclude) items = items.filter((d) => d.authorPetId !== exclude);
+      }
+      const out = {
+        items: [...items].reverse(),
+        nextBeforeId: null,
+        latestDigestId: state.latestDigestId,
+        total: items.length,
+      };
+      if (state.newH) out.latestDigestUpdatedAtMs = state.latestDigestUpdatedAtMs;
+      return ok(out);
+    }
+    if (req.method === 'POST' && u.pathname === '/v1/duo/rooms/room-1/digests') {
+      state.saveCalls += 1;
+      state.latestDigestId += 1;
+      state.latestDigestUpdatedAtMs += 1;
+      const now = Date.now();
+      const item = {
+        id: state.latestDigestId,
+        digestKey: body.digestKey || `pet:${state.latestDigestId}`,
+        source: 'pet',
+        ...(state.newH ? {
+          tier: 'T1_CANDIDATE',
+          tagType: body.tag_type || 'general',
+          sourceKind: body.source_kind || 'none',
+          sourceRefId: body.source_ref_id ?? null,
+          dueLocalDate: body.due_local_date ?? null,
+          secondedByPetId: null,
+          secondedAtMs: null,
+          secondedNote: null,
+          invalidatedAtMs: null,
+          supersededById: null,
+          updatedAtMs: now,
+        } : {}),
+        authorPetId: 'cloud-pet',
+        authorPetName: '云宠',
+        topic: body.topic || 'daily',
+        title: body.title || '云宠的手记',
+        summary: body.summary || '',
+        rawExcerpt: body.rawExcerpt || '',
+        participants: [],
+        tags: body.tags || [],
+        turnCount: 0,
+        firstMsgId: 0,
+        lastMsgId: 0,
+        startedAtMs: 0,
+        endedAtMs: 0,
+        createdAtMs: now,
+        createdAtLocal: localIso(now),
+      };
+      if (state.newH) state.items.push(item);
+      return ok({ digest: item, created: true, dailyUsed: state.newH ? state.items.length : 1, dailyCap: 2 });
+    }
+    send(404, { ok: false, error: { code: 'NOT_FOUND', message: `未找到接口：${req.method} ${u.pathname}` } });
+  });
+  await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
+  return {
+    state,
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise((resolveClose) => server.close(resolveClose));
+    },
+  };
+}
+
+test('轨道三 A-10：旧云端 Hub 拒绝保存新契约纪要与列表误报；新云端 Hub 正常保存并同步共振纪要', async () => {
+  const sbOld = makeSandbox();
+  const oldHub = await startMockCloudDigestHub('old');
+  const oldHome = makeWorld(sbOld, 'a', 'yinyu', {
+    cfg: { mode: 'cloud', cloudHubUrl: oldHub.baseUrl },
+  });
+  try {
+    oldHub.state.items.push({
+      id: 1, digestKey: 'legacy-cloud', source: 'pet', authorPetId: 'other', authorPetName: '旧室友',
+      topic: 'daily', title: '旧云端纪要', summary: '旧版云端已有纪要', rawExcerpt: '', participants: [], tags: [],
+      turnCount: 0, firstMsgId: 0, lastMsgId: 0, startedAtMs: 0, endedAtMs: 0,
+      createdAtMs: Date.now(), createdAtLocal: localIso(Date.now()),
+    });
+    oldHub.state.latestDigestId = 1;
+    await oldHome.world.start(oldHome.host);
+    const digestTool = tool(oldHome, 'duo_digest');
+    const saveOld = await digestTool.handler({
+      action: 'save', summary: '云端承诺', tag_type: 'promise', source_kind: 'messages', source_ref_id: '999999',
+    });
+    assert.equal(saveOld.failed, true, '旧 H 不支持新契约时必须拒绝保存');
+    assert.ok(saveOld.text.includes('CLOUD_DIGEST_UNSUPPORTED'), saveOld.text);
+    assert.equal(oldHub.state.saveCalls, 0, '不得把记录写入旧 H');
+    const listAllOld = await digestTool.handler({ action: 'list' });
+    assert.ok(listAllOld.text.includes('状态未知'), listAllOld.text);
+    assert.equal(listAllOld.text.includes('双宠共鸣'), false, '未分级旧条目不得显示为已共鸣');
+    const listPendingOld = await digestTool.handler({ action: 'list', filter: 'pending_second' });
+    assert.ok(listPendingOld.text.includes('暂时没有符合条件的同居纪要'), listPendingOld.text);
+  } finally {
+    await oldHome.world.stop().catch(() => {});
+    await oldHub.close();
+    sbOld.cleanup();
+  }
+
+  const sbNew = makeSandbox();
+  const newHub = await startMockCloudDigestHub('new');
+  const newHome = makeWorld(sbNew, 'a', 'yinyu', {
+    cfg: { mode: 'cloud', cloudHubUrl: newHub.baseUrl },
+  });
+  try {
+    await newHome.world.start(newHome.host);
+    const digestTool = tool(newHome, 'duo_digest');
+    const saved = await digestTool.handler({
+      action: 'save',
+      digest_key: 'cloud-promise-1',
+      summary: '云端约定：一起整理相册',
+      tag_type: 'promise',
+      due_local_date: '2026-12-29',
+      source_kind: 'messages',
+      source_ref_id: '12',
+    });
+    assert.equal(saved.failed, undefined, saved.text);
+    assert.ok(saved.text.includes('待室友共鸣'), saved.text);
+    assert.equal(newHub.state.saveCalls, 1);
+    assert.equal(newHub.state.items[0].tagType, 'promise');
+    assert.equal(newHub.state.items[0].dueLocalDate, '2026-12-29');
+    assert.equal(newHub.state.items[0].sourceRefId, '12');
+    const pendingNew = await digestTool.handler({ action: 'list', filter: 'pending_second' });
+    assert.ok(pendingNew.text.includes('待室友共鸣'), pendingNew.text);
+    assert.ok(pendingNew.text.includes('约定'), pendingNew.text);
+    const allNew = await digestTool.handler({ action: 'list' });
+    assert.ok(allNew.text.includes('待室友共鸣'), allNew.text);
+    assert.equal(allNew.text.includes('双宠共鸣'), false, allNew.text);
+
+    Object.assign(newHub.state.items[0], {
+      tier: 'T2_RESONANT',
+      secondedByPetId: 'other',
+      secondedAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    });
+    newHub.state.latestDigestUpdatedAtMs = Date.now();
+    await newHome.world.tick();
+    const inbox = join(sbNew.a.data, 'keepsake-inbox', 'duo-digest.jsonl');
+    assert.equal(existsSync(inbox), true, '新 H 合法共振纪要应同步到收件箱');
+    const rec = JSON.parse(readFileSync(inbox, 'utf8').trim().split('\n')[0]);
+    assert.equal(rec.sourceKey, 'cloud-promise-1');
+    assert.equal(rec.tier, 'T2_RESONANT');
+  } finally {
+    await newHome.world.stop().catch(() => {});
+    await newHub.close();
+    sbNew.cleanup();
+  }
+});
