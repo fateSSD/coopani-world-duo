@@ -366,11 +366,13 @@ export default {
 
         function roomKeyOf(s) {
           if (!s) return '';
+          const hm = (s.snapshot && s.snapshot.hubMeta) || s.hubMeta || {};
+          const ctxPart = `${hm.hubUuid || ''}:${hm.roomUuid || ''}:${hm.roomGeneration ?? ''}`;
           if (s.mode === 'cloud') {
             const room = s.cloudRoom || {};
-            return `cloud:${room.roomId || room.inviteCode || ''}:${s.cloudHubUrl || ''}`;
+            return `cloud:${room.roomId || room.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}`;
           }
-          return `local:${s.hubDir || ''}`;
+          return `local:${s.hubDir || ''}:${ctxPart}`;
         }
 
         function feedIdKey(m) {
@@ -427,6 +429,7 @@ export default {
             if (nodeCount === 0) return true;
             return feedEl.scrollHeight - feedEl.scrollTop - (feedEl.clientHeight || 0) <= 24;
           })();
+          const firstLoad = !feedInitialized;
           if (opts.immediateInit || !feedInitialized) {
             feedKnownIds = new Set(normalized.map(feedIdKey));
             feedUnseenIds = new Set();
@@ -462,7 +465,7 @@ export default {
             feedLastSig = sig;
             feedDirty = true;
           }
-          if (opts.roomReset || opts.immediateInit) feedForceBottom = true;
+          if (opts.roomReset || opts.immediateInit || firstLoad) feedForceBottom = true;
           syncFeedAttrs();
           updateNewBadgeDom();
           return changed;
@@ -1265,7 +1268,11 @@ export default {
         async function refresh(force = false) {
           if (ctx.signal.aborted) return;
           if (refreshing) {
-            if (force) pendingRefresh = true;
+            if (force) {
+              // 强刷即声明旧在途响应全部作废：递增序号丢弃过期 snapshot/feed，结束后立刻按新上下文重取
+              pendingRefresh = true;
+              refreshSeq += 1;
+            }
             return;
           }
           refreshing = true;
@@ -1306,7 +1313,8 @@ export default {
             if (!force && isEditingInput()) {
               return;
             }
-            if (force || jsonKey !== lastKey || errorMsg !== '') {
+            // 快照与对应上下文的对话列表成对提交后再触发渲染
+            if (force || roomChanged || jsonKey !== lastKey || errorMsg !== '') {
               state = next;
               if (!urlDirty) urlDraft = next?.cloudHubUrl || '';
               lastKey = jsonKey;
@@ -1316,7 +1324,7 @@ export default {
           } catch (err) {
             if (ctx.signal.aborted || err?.name === 'AbortError') return;
             errorMsg = err instanceof Error ? err.message : String(err);
-            if (force || !isEditingInput()) render();
+            if ((force || !isEditingInput()) && seq === refreshSeq) render();
           } finally {
             refreshing = false;
             if (pendingRefresh && !ctx.signal.aborted) {
