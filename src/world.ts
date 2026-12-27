@@ -3023,6 +3023,7 @@ export class DuoWorld implements World {
         ackedReceipts: [],
         serviceDate: serviceDate || undefined,
         updatedAtMs: nowMs,
+        ...this.leaseActionProjection(),
       });
     } catch { /* ignore transient disk errors */ }
   }
@@ -3394,7 +3395,30 @@ export class DuoWorld implements World {
       this.writeCoopHoldActions(reason, this.lastCoopHubMeta, holdFloor, lifeMeta.serviceDate, nowMs);
       return;
     }
-    const localLegacyHold = this.getLegacyEscrowHold(saveInstanceId, saveGeneration);
+    const currentHubDir = this.connectedHubDir || this.resolveHubDir();
+    const currentHubUuid = this.lastCoopHubMeta?.hubUuid || snap?.hubMeta?.hubUuid || '';
+    const probeLegacy = (activeStagedHubUuid?: string) => probeAndMergeLegacySaveFloors({
+      dataDir: this.opts.dataDir!,
+      currentHubUuid,
+      currentHubDir,
+      saveInstanceId,
+      saveGeneration,
+      ...(activeStagedHubUuid ? { activeStagedHubUuid } : {}),
+      nowMs,
+    });
+    // 首次直入新库、尚未接触过原库时，也必须先读取已登记历史库的同档同代旧异常；
+    // 只上报隔离留证，不写历史库、不自动翻案/退款，也不把其他库的临时 floor_hold 当成本异常。
+    let legacyFloorCheck = probeLegacy();
+    const probedLegacyAnomaly = legacyFloorCheck?.legacyEscrowAnomaly;
+    const localLegacyHold = this.getLegacyEscrowHold(saveInstanceId, saveGeneration)
+      || (probedLegacyAnomaly?.opId && probedLegacyAnomaly.source !== 'legacy_hold_evidence' ? {
+        saveInstanceId,
+        saveGeneration,
+        opId: probedLegacyAnomaly.opId,
+        terminalReason: probedLegacyAnomaly.terminalReason,
+        escrowDigest: probedLegacyAnomaly.escrowDigest,
+        hubUuid: probedLegacyAnomaly.hubUuid || '',
+      } : null);
     if (localLegacyHold) {
       const reason = `同档同代存在历史异常终单 ${localLegacyHold.opId} 仍留存源托管实扣证据（${localLegacyHold.terminalReason}），已隔离留证待独立对账，不因换库/重启/新约消除，不自动翻转终态或退款。`;
       this.lastHubError = reason;
@@ -3402,17 +3426,7 @@ export class DuoWorld implements World {
       const prevFloor = Math.max(0, Math.floor(Number(prev?.effectiveFloor) || 0));
       this.lastCoopReconcileHold = true;
       this.lastCoopReconcileHoldReason = reason;
-      // 仍登记当前库到本地历史登记表（只登记/读取，不写历史 Hub DB），并携带同档同代留证持续隔离
-      try {
-        probeAndMergeLegacySaveFloors({
-          dataDir: this.opts.dataDir!,
-          currentHubUuid: this.lastCoopHubMeta?.hubUuid || snap?.hubMeta?.hubUuid || '',
-          currentHubDir: this.connectedHubDir || this.resolveHubDir(),
-          saveInstanceId,
-          saveGeneration,
-          nowMs,
-        });
-      } catch { /* ignore */ }
+      // 当前库已在探测时登记；携带同档同代留证持续隔离，不依赖本地 sidecar 是否写入成功
       const holdRes = await this.reportLocalHoldToHub(client, sessionToken, lifeMeta, reason, nowMs, {
         saveInstanceId,
         saveGeneration,
@@ -3430,19 +3444,6 @@ export class DuoWorld implements World {
       ? rcFile.receipts
       : [];
     const reportedStateSeq = lifeMeta.stateSeq;
-    const currentHubDir = this.connectedHubDir || this.resolveHubDir();
-    const currentHubUuid = this.lastCoopHubMeta?.hubUuid || snap?.hubMeta?.hubUuid || '';
-
-    const probeLegacy = (activeStagedHubUuid?: string) => probeAndMergeLegacySaveFloors({
-      dataDir: this.opts.dataDir!,
-      currentHubUuid,
-      currentHubDir,
-      saveInstanceId,
-      saveGeneration,
-      ...(activeStagedHubUuid ? { activeStagedHubUuid } : {}),
-      nowMs,
-    });
-    let legacyFloorCheck = probeLegacy();
     if (legacyFloorCheck?.needsRepairLegacyHubUuids?.length) {
       // 历史库水位只能由原 Hub 经 HTTP floor-sync 写入；当前 Hub 的自家 pending 不抢跑，交由随后两阶段确认落库
       const hasOwnPending = legacyFloorCheck.needsRepairLegacyHubUuids.includes(currentHubUuid);
@@ -3617,7 +3618,7 @@ export class DuoWorld implements World {
           break;
         }
         try {
-          res = await runSync({ ...basePayload, receipts: [], pendingAckId, nowMs });
+          res = await runSync({ ...basePayload, receipts: [], pendingAckId, nowMs: Math.max(nowMs, Date.now()) });
         } catch (err) {
           hold = true;
           holdReason = `Hub 确认同步失败（${err instanceof Error ? err.message : String(err)}），独立水位已确认但 ACK 未完成，将重试幂等收敛。`;
@@ -3693,6 +3694,7 @@ export class DuoWorld implements World {
         uploadError: uploadError || undefined,
         serviceDate: finalMeta.serviceDate || undefined,
         updatedAtMs: nowMs,
+        ...this.leaseActionProjection(),
       });
     } catch (err) {
       this.lastHubError = `写入协作动态文件失败：${err instanceof Error ? err.message : String(err)}`;
@@ -3819,6 +3821,24 @@ export class DuoWorld implements World {
     } catch {
       return null;
     }
+  }
+
+  /** 当前权威共享租约投影（来自最近一次 pumpLeaseFromHub 落盘的票据；只作只读字段随 actions 带给 Life）。 */
+  private leaseActionProjection(): { leaseStatus?: string; leaseId?: string; leaseUpdatedAtMs?: number; leaseHubUuid?: string } {
+    if (!this.opts.dataDir) return {};
+    try {
+      const raw = readJsonSafe(join(this.opts.dataDir, 'duo-shared-lease.json'));
+      if (!raw || typeof raw !== 'object') return {};
+      const a = (raw as Record<string, unknown>).activeLease;
+      const lease = a && typeof a === 'object' ? a as Record<string, unknown> : null;
+      const updatedAtMs = Number((raw as Record<string, unknown>).updatedAtMs);
+      return {
+        leaseStatus: lease ? String(lease.status || '') : 'NONE',
+        leaseId: lease ? String(lease.leaseId || '') : '',
+        ...(Number.isFinite(updatedAtMs) && updatedAtMs > 0 ? { leaseUpdatedAtMs: updatedAtMs } : {}),
+        leaseHubUuid: this.lastCoopHubMeta?.hubUuid || this.lastSnapshot?.hubMeta?.hubUuid || '',
+      };
+    } catch { return {}; }
   }
 
   /** 当前 Hub/档代下已在本机登记但尚未建单的待确认意图（供 coop_status 与面板分列展示，绝不当作已完成）。 */
@@ -4017,6 +4037,27 @@ export class DuoWorld implements World {
     }
     const hubMeta = this.lastCoopHubMeta ?? snap.hubMeta ?? null;
     const currentHubDir = this.connectedHubDir || this.resolveHubDir();
+    // 新单前先核对同档同代历史库旧异常（含首次直入新库、Life 只走文件桥、对其他库读写能力受限时）：
+    // 查到即隔离留证并明确提示，本次不预占、不建单、不扣款；不依赖 Life 二次读库，也不把其他库临时 floor_hold 当异常。
+    let actionLegacyAnomaly: ReturnType<typeof probeAndMergeLegacySaveFloors>['legacyEscrowAnomaly'] = undefined;
+    try {
+      actionLegacyAnomaly = probeAndMergeLegacySaveFloors({
+        dataDir: this.opts.dataDir,
+        currentHubUuid: hubMeta?.hubUuid || '',
+        currentHubDir,
+        saveInstanceId: lifeMeta.saveInstanceId,
+        saveGeneration: lifeMeta.saveGeneration,
+        nowMs,
+      }).legacyEscrowAnomaly;
+    } catch { /* 探测异常按原流程由后续水位核对隔离 */ }
+    const actionLegacyHold = this.getLegacyEscrowHold(lifeMeta.saveInstanceId, lifeMeta.saveGeneration)
+      || (actionLegacyAnomaly?.opId ? actionLegacyAnomaly : null);
+    if (actionLegacyHold?.opId) {
+      return {
+        text: `发起协作失败：COOP_RECONCILE_HOLD 同档同代历史库存在异常终单 ${actionLegacyHold.opId} 仍留存源托管实扣证据（${actionLegacyHold.terminalReason || 'legacy_voided'}），已隔离留证待独立对账，不自动翻转终态或退款；本次未预占、未建单也未扣款。`,
+        failed: true,
+      };
+    }
 
     // 统一参数校验与权威定价（与 Life/Hub 同一套业务守卫与金额规则）
     let params: Record<string, unknown> = {};

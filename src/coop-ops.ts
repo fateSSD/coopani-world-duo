@@ -396,6 +396,14 @@ export interface DuoCoopSaveFloorsFile {
   corrupt?: boolean;
 }
 
+export interface LegacyEscrowAnomaly {
+  hubUuid?: string;
+  opId: string;
+  terminalReason: string;
+  escrowDigest: string;
+  source?: 'ops' | 'legacy_hold_evidence' | string;
+}
+
 export interface LegacyHubFloorCheckInput {
   /** 已核验的历史库最高确认下界 */
   mergedLegacyFloor: number;
@@ -411,6 +419,8 @@ export interface LegacyHubFloorCheckInput {
   registryCorrupt?: boolean;
   /** 需要由 Hub HTTP 补写到历史库的水位 UUID */
   needsRepairLegacyHubUuids?: string[];
+  /** 同档同代历史库中已存在的旧版异常终单（VOIDED 仍留源托管实扣证据或旧库隔离留证）；只做隔离留证，不翻案退款 */
+  legacyEscrowAnomaly?: LegacyEscrowAnomaly;
 }
 
 export interface CoopDailyUsageEntry {
@@ -969,6 +979,7 @@ export function probeAndMergeLegacySaveFloors(params: {
     minReceiptSeq: number;
     pendingFloorSeq?: number;
     pendingConfirmationSeq?: number;
+    legacyEscrowAnomaly?: LegacyEscrowAnomaly;
   };
   /** 检测到文件有 pendingFloor 且旧库已恢复在线时，自动补写旧库完成中断恢复 */
   repairHubFloor?: (hubDir: string, hubUuid: string, saveInstanceId: string, saveGeneration: number, floorSeq: number) => boolean;
@@ -1025,6 +1036,7 @@ export function probeAndMergeLegacySaveFloors(params: {
   const missing: string[] = [];
   const needsRepair: string[] = [];
   const unconfirmed: string[] = [];
+  let legacyEscrowAnomaly: LegacyEscrowAnomaly | undefined;
   let dirty = false;
   // 登记当前库（即使尚未产生水位），保证崩溃/切库后仍可按历史库探测其最新 DB 下界
   if (params.currentHubUuid && !rec.hubs[params.currentHubUuid]) {
@@ -1070,11 +1082,55 @@ export function probeAndMergeLegacySaveFloors(params: {
           } catch { /* ignore */ }
         }
       } catch { /* table absent in old hub */ }
+      // 同档同代历史异常：旧版已 VOIDED 却仍留源托管实扣证据（或旧版仅写入的隔离留证）。
+      // 只读探测、只上报隔离证据；另一库/其他原因的临时 floor_hold 等不得当成此异常，也不得据此阻止原单核销。
+      let legacyEscrowAnomaly: LegacyEscrowAnomaly | undefined;
+      try {
+        const bad = db.prepare(
+          `SELECT op_id, terminal_reason, escrow_digest FROM duo_coop_ops
+           WHERE state = 'VOIDED'
+             AND ((escrow_digest IS NOT NULL AND escrow_digest != '') OR (escrow_payload_json IS NOT NULL AND escrow_payload_json != ''))
+             AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
+           ORDER BY rowid ASC LIMIT 1`,
+        ).get(saveId, saveGen, saveId, saveGen) as { op_id?: string; terminal_reason?: string | null; escrow_digest?: string | null } | undefined;
+        if (bad?.op_id) {
+          legacyEscrowAnomaly = {
+            opId: String(bad.op_id),
+            terminalReason: String(bad.terminal_reason || 'legacy_voided'),
+            escrowDigest: String(bad.escrow_digest || ''),
+            source: 'ops',
+          };
+        }
+      } catch { /* legacy table absent */ }
+      if (!legacyEscrowAnomaly) {
+        try {
+          const holdRows = db.prepare(
+            'SELECT evidence_json FROM duo_coop_save_holds WHERE save_instance_id = ? AND save_generation = ?',
+          ).all(saveId, saveGen) as Array<{ evidence_json?: string }>;
+          for (const hr of holdRows) {
+            let ev: Record<string, unknown> | null = null;
+            try {
+              const parsed = JSON.parse(String(hr.evidence_json || '{}'));
+              ev = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+            } catch { ev = null; }
+            if (ev && String(ev.kind || '') === 'legacy_voided_escrow_reconcile') {
+              legacyEscrowAnomaly = {
+                opId: String(ev.opId || ev.op_id || 'legacy_voided_escrow'),
+                terminalReason: String(ev.terminalReason || ev.terminal_reason || 'legacy_voided'),
+                escrowDigest: String(ev.escrowDigest || ev.escrow_digest || ''),
+                source: 'legacy_hold_evidence',
+              };
+              break;
+            }
+          }
+        } catch { /* holds table absent in old hub */ }
+      }
       return {
         reachable: true,
         minReceiptSeq: Number(row?.m ?? 0),
         pendingFloorSeq: Number(row?.p ?? 0),
         pendingConfirmationSeq,
+        ...(legacyEscrowAnomaly ? { legacyEscrowAnomaly } : {}),
       };
     } catch {
       return { reachable: false, minReceiptSeq: 0, pendingFloorSeq: 0 };
@@ -1119,6 +1175,9 @@ export function probeAndMergeLegacySaveFloors(params: {
       missing.push(entry.hubUuid);
       continue;
     }
+    if (res.legacyEscrowAnomaly?.opId && !legacyEscrowAnomaly) {
+      legacyEscrowAnomaly = { ...res.legacyEscrowAnomaly, hubUuid: entry.hubUuid };
+    }
     const dbFloor = Math.max(res.minReceiptSeq || 0, res.pendingFloorSeq || 0);
     if (Number(res.pendingConfirmationSeq || 0) > 0) {
       // 历史库仍有未确认落盘（preview/ACK 未完成）：隔离待原库核对，不得以新库复用序号或业务放行
@@ -1161,11 +1220,12 @@ export function probeAndMergeLegacySaveFloors(params: {
 
   return {
     mergedLegacyFloor: mergedFloor,
-    legacyProofComplete: allVerified && remainingPending === 0 && needsRepair.length === 0 && unconfirmed.length === 0,
+    legacyProofComplete: allVerified && remainingPending === 0 && needsRepair.length === 0 && unconfirmed.length === 0 && !legacyEscrowAnomaly,
     missingLegacyHubUuids: missing,
     unconfirmedLegacyHubUuids: unconfirmed,
     hasPendingFloorUpdate: remainingPending > 0 || needsRepair.length > 0 || unconfirmed.length > 0,
     needsRepairLegacyHubUuids: needsRepair,
+    ...(legacyEscrowAnomaly ? { legacyEscrowAnomaly } : {}),
   };
 }
 
@@ -1472,6 +1532,11 @@ export function writeDuoCoopActionsFile(
     uploadError?: string;
     serviceDate?: string;
     updatedAtMs?: number;
+    /** 权威共享租约投影（供 Life 首次执行前在仅文件桥场景复核租约是否已 DISSOLVED；缺省保持向后兼容） */
+    leaseStatus?: string;
+    leaseId?: string;
+    leaseUpdatedAtMs?: number;
+    leaseHubUuid?: string;
   },
 ): string {
   const fp = join(dataDir, COOP_ACTIONS_FILE);
@@ -1501,6 +1566,10 @@ export function writeDuoCoopActionsFile(
         roomUuid: payload.hubMeta.roomUuid,
         roomGeneration: payload.hubMeta.roomGeneration,
         selfPetId: payload.selfPetId,
+        ...(payload.leaseStatus !== undefined ? { leaseStatus: payload.leaseStatus } : {}),
+        ...(payload.leaseId !== undefined ? { leaseId: payload.leaseId } : {}),
+        ...(payload.leaseUpdatedAtMs !== undefined ? { leaseUpdatedAtMs: payload.leaseUpdatedAtMs } : {}),
+        ...(payload.leaseHubUuid !== undefined ? { leaseHubUuid: payload.leaseHubUuid } : {}),
         effectiveFloor: payload.effectiveFloor,
         reconcileHold: payload.reconcileHold,
         ...(payload.reconcileHoldReason ? { reconcileHoldReason: payload.reconcileHoldReason } : {}),
@@ -1854,10 +1923,13 @@ export function initCoopTables(db: DatabaseSync): void {
 
   // 旧库迁移（可中断续跑）：为既有 outbox 补齐投递时间列；旧表既有 out/in 票投递史不可考，
   // 单独用迁移标记记录“已完成保守回填”，不能仅凭列存在判定已完成；结构/回填/标记同事务。
-  try {
-    db.exec('CREATE TABLE IF NOT EXISTS duo_coop_migrations (name TEXT PRIMARY KEY, applied_at_ms INTEGER NOT NULL)');
+  // 写锁/瞬时 IO 失败先回滚重试；仍失败则抛出阻止 Hub 打开账务（绝不吞错后继续发牌/VOID/ACK/清理），
+  // 下次启动只要标记未落盘就会重新进入同一事务，已完成则直接跳过。
+  db.exec('CREATE TABLE IF NOT EXISTS duo_coop_migrations (name TEXT PRIMARY KEY, applied_at_ms INTEGER NOT NULL)');
+  for (let attempt = 0; ; attempt += 1) {
     const migrated = db.prepare('SELECT 1 AS x FROM duo_coop_migrations WHERE name = ?').get('stage_outbox_delivery_unknown_v1');
-    if (!migrated) {
+    if (migrated) break;
+    try {
       db.exec('BEGIN IMMEDIATE');
       try {
         const cols = db.prepare('PRAGMA table_info(duo_coop_stage_outbox)').all() as Array<{ name?: string }>;
@@ -1872,12 +1944,17 @@ export function initCoopTables(db: DatabaseSync): void {
         db.prepare('INSERT OR REPLACE INTO duo_coop_migrations (name, applied_at_ms) VALUES (?, ?)')
           .run('stage_outbox_delivery_unknown_v1', Date.now());
         db.exec('COMMIT');
+        break;
       } catch (err) {
         try { db.exec('ROLLBACK'); } catch { /* ignore */ }
         throw err;
       }
+    } catch (err) {
+      if (attempt >= 2) throw err;
+      // 让持锁的短事务完成释放；下一次重试仍从标记与列现状重新判定，可中断续跑
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 80);
     }
-  } catch { /* ignore */ }
+  }
   try {
     const opCols = db.prepare('PRAGMA table_info(duo_coop_ops)').all() as Array<{ name?: string }>;
     if (!opCols.some((c) => c.name === 'target_service_date')) {
@@ -2265,7 +2342,7 @@ export class DuoCoopEngine {
         if (this.isPreExecutionEligibleInTx(op)) continue;
         if (op.inPublishedAtMs !== null) {
           // 已发布（含旧表未知投递史）：撤回 in 并等目标持久决策（迟到 committed 胜出，目标封票/拒收后才退款）
-          this.transitionToInCancelPendingInTx(op, nowMs);
+          this.transitionToInCancelPendingInTx(op, nowMs, true);
           continue;
         }
         if (isTransferCoopAction(op.actionType)) {
@@ -2283,10 +2360,10 @@ export class DuoCoopEngine {
       if (this.isPreExecutionEligibleInTx(op)) continue;
       if (ticketPossiblyDelivered) {
         // 原 out 票可能已交付：撤回并等迟到 committed / 取消证据，不直接作废释额
-        this.transitionToOutCancelPendingInTx(op, nowMs);
+        this.transitionToOutCancelPendingInTx(op, nowMs, true);
       } else if (ticket) {
         // 源扣款票可能已交付但尚未执行：转撤销核对，迟到 committed 仍走退款，不吞钱
-        this.transitionToOutCancelPendingInTx(op, nowMs);
+        this.transitionToOutCancelPendingInTx(op, nowMs, true);
       } else {
         this.transitionToVoidedInTx(op, 'lease_capability_availability_lost_before_out_delivery', nowMs);
       }
@@ -4096,7 +4173,27 @@ export class DuoCoopEngine {
     });
   }
 
-  private transitionToOutCancelPendingInTx(op: CoopOpRecord, nowMs: number): void {
+  /**
+   * 租约/能力失效或超时撤回已交付执行票时，给执行端档代加临时隔离，直到其本人同步拿到撤销票：
+   * 防止执行端 Life 在尚未同步前仅凭本地旧票就首次转托管/进食（旧票已作废但本地文件未更新）。
+   * 已有隔离（floor_hold/legacy 留证等）保留原文证据，不覆盖；执行端干净同步时按既有 ownHold 规则自动清除。
+   */
+  private pauseExecutorForCancelPendingInTx(op: CoopOpRecord, stage: 'out' | 'in', nowMs: number): void {
+    const execSaveId = stage === 'in' ? op.targetSaveId : op.initiatorSaveId;
+    const execSaveGen = stage === 'in' ? op.targetSaveGen : op.initiatorSaveGen;
+    if (!execSaveId || !(execSaveGen >= 1)) return;
+    if (this.getSaveHoldInTx(execSaveId, execSaveGen)) return;
+    this.setSaveHoldInTx(
+      execSaveId,
+      execSaveGen,
+      'cancel_hold',
+      `协作单 ${op.opId} 已进入撤销核对（租约/能力失效或超时），暂停执行端旧票首次执行，待同步撤销票后恢复。`,
+      { kind: 'cancel_pending_hold', opId: op.opId, stage: stage === 'in' ? 'cancel_in' : 'cancel_out' },
+      nowMs,
+    );
+  }
+
+  private transitionToOutCancelPendingInTx(op: CoopOpRecord, nowMs: number, pauseExecutor = false): void {
     // 铁律：进入 OUT_CANCEL_PENDING 必须同事务核实 in_published_at_ms IS NULL 并原子置 in_never_published = 1
     const res = this.db
       .prepare(
@@ -4107,6 +4204,7 @@ export class DuoCoopEngine {
       .run(nowMs, op.opId);
     if (Number(res.changes || 0) === 0) return;
     this.withdrawPendingTicketsInTx(op.opId, ['out'], nowMs);
+    if (pauseExecutor) this.pauseExecutorForCancelPendingInTx(op, 'out', nowMs);
     this.enqueueStageTicketInTx({
       protocolVersion: 2,
       schemaVersion: 1,
@@ -4132,7 +4230,7 @@ export class DuoCoopEngine {
     });
   }
 
-  private transitionToInCancelPendingInTx(op: CoopOpRecord, nowMs: number): void {
+  private transitionToInCancelPendingInTx(op: CoopOpRecord, nowMs: number, pauseExecutor = false): void {
     // 铁律：已发 `in`（in_published_at_ms IS NOT NULL）必走 IN_CANCEL_PENDING，严禁直接退款！
     const res = this.db
       .prepare(
@@ -4143,6 +4241,7 @@ export class DuoCoopEngine {
       .run(nowMs, op.opId);
     if (Number(res.changes || 0) === 0) return;
     this.withdrawPendingTicketsInTx(op.opId, ['in'], nowMs);
+    if (pauseExecutor) this.pauseExecutorForCancelPendingInTx(op, 'in', nowMs);
     this.enqueueStageTicketInTx({
       protocolVersion: 2,
       schemaVersion: 1,
@@ -4711,7 +4810,9 @@ export class DuoCoopEngine {
 
   /** 两阶段同步确认：独立水位文件已确认后，由 Hub 在单一事务内落业务状态、ACK 与库水位。 */
   confirmPendingSync(session: CoopHubSession, pendingAckId: string, req: CoopSyncRequest): CoopSyncResult {
-    const nowMs = req.nowMs ?? Date.now();
+    // 过期以到达 Hub 的实际时间为准，不因报文中 nowMs 较旧（在途延迟）而接受已过期确认
+    const reqNow = Number(req.nowMs);
+    const nowMs = Math.max(Number.isFinite(reqNow) ? reqNow : 0, Date.now());
     return this.withTx(() => {
       const row = this.db.prepare('SELECT * FROM duo_coop_pending_sync WHERE pending_id = ?').get(pendingAckId) as Record<string, unknown> | undefined;
       if (!row) throw new CoopError('COOP_PENDING_ACK_NOT_FOUND', '待确认同步不存在、已过期或已确认。', 409);
@@ -4734,7 +4835,10 @@ export class DuoCoopEngine {
         nowMs: Number(row.now_ms) || nowMs,
       };
       const result = this.syncReceiptsApplyInTx(session, storedReq, Number(row.now_ms) || nowMs);
-      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(pendingAckId);
+      // 对端/本地隔离导致本次未落任何确认时，未确认预览必须保留到票据全部被覆盖核实后再清理
+      if (!result.reconcileHold) {
+        this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(pendingAckId);
+      }
       return result;
     });
   }
@@ -4786,22 +4890,8 @@ export class DuoCoopEngine {
       return this.holdResult(session, `本地档案待核：${localHoldReason}`, 0, ['local_hold'], meta);
     }
     const floorEval = this.evaluateEffectiveFloorInTx(saveId, saveGen, reportedSeq, req.legacyFloorCheck, nowMs);
-    if (floorEval.reconcileHold) {
-      const reason = floorEval.reconcileHoldReason || 'reconcile_hold';
-      this.setSaveHoldInTx(saveId, saveGen, 'floor_hold', reason, {
-        reportedSeq,
-        effectiveFloor: floorEval.effectiveFloor,
-        missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
-      }, nowMs);
-      this.freezeOpsForFloorHoldInTx(saveId, saveGen, reason, {
-        reportedSeq,
-        effectiveFloor: floorEval.effectiveFloor,
-        missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
-        reason,
-      }, nowMs);
-      return this.holdResult(session, reason, floorEval.effectiveFloor, floorEval.missingLegacyHubUuids, meta);
-    }
-    // 旧版异常终态 VOIDED 仍留有源托管实扣：仅隔离留证供独立对账，绝不翻转终态或批退
+    // 旧版异常终态 VOIDED 仍留有源托管实扣：仅隔离留证供独立对账，绝不翻转终态或批退。
+    // 先于 floor_hold 判定返回，以便原库自身遇到旧异常时带出准确来源证据，不被另一库临时 floor_hold 掩盖。
     const legacyVoidedBad = this.db
       .prepare(
         `SELECT op_id, terminal_reason, escrow_digest, escrow_payload_json FROM duo_coop_ops
@@ -4830,6 +4920,21 @@ export class DuoCoopEngine {
           escrowDigest: String(legacyVoidedBad.escrow_digest || ''),
         },
       };
+    }
+    if (floorEval.reconcileHold) {
+      const reason = floorEval.reconcileHoldReason || 'reconcile_hold';
+      this.setSaveHoldInTx(saveId, saveGen, 'floor_hold', reason, {
+        reportedSeq,
+        effectiveFloor: floorEval.effectiveFloor,
+        missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
+      }, nowMs);
+      this.freezeOpsForFloorHoldInTx(saveId, saveGen, reason, {
+        reportedSeq,
+        effectiveFloor: floorEval.effectiveFloor,
+        missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
+        reason,
+      }, nowMs);
+      return this.holdResult(session, reason, floorEval.effectiveFloor, floorEval.missingLegacyHubUuids, meta);
     }
 
     const receipts = Array.isArray(req.receipts) ? req.receipts : [];

@@ -1335,3 +1335,62 @@ test('第七轮迁移：已有列未完成回填仍保守标记；完成标记�
     rmSync(freshDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('第八轮回归：历史库同档同代旧异常只读探测隔离；异库临时 floor_hold 不误判；原库旧异常优先于水位隔离', () => {
+  const oldEnv = makeEnv();
+  const env2 = makeEnv();
+  const probeDir = mkdtempSync(join(tmpdir(), 'duo-coop-probe-'));
+  const newDir = join(probeDir, 'newhub');
+  try {
+    mkdirSync(newDir, { recursive: true });
+    const created = createWithPreauth(oldEnv, { clientRequestId: 'legacy-probe' });
+    const oldUuid = oldEnv.store.coopEngine.getHubMeta().hubUuid;
+    const oldDb = oldEnv.store.db;
+    oldDb.prepare("UPDATE duo_coop_ops SET state='VOIDED', terminal_reason='legacy_bug', escrow_digest='d-probe', escrow_payload_json=? WHERE op_id=?")
+      .run(JSON.stringify({ kind: 'cash', cents: 1000 }), created.op.opId);
+    oldDb.prepare('INSERT OR REPLACE INTO duo_coop_save_floors (save_instance_id, save_generation, origin_hub_uuid, min_receipt_seq, pending_floor_seq, updated_at_ms) VALUES (?,?,?,?,?,?)')
+      .run('saveA', 1, oldUuid, 1, 0, oldEnv.now);
+
+    stageSaveFloorPending({ dataDir: probeDir, hubDir: newDir, hubUuid: 'hub-new', saveInstanceId: 'saveA', saveGeneration: 1, seq: 1, nowMs: oldEnv.now });
+    commitSaveFloorConfirmed({ dataDir: probeDir, hubDir: newDir, hubUuid: 'hub-new', saveInstanceId: 'saveA', saveGeneration: 1, seq: 1, nowMs: oldEnv.now });
+    const reg = loadSaveFloorsFile(probeDir);
+    reg.saves['saveA:1'].hubs[oldUuid] = { hubUuid: oldUuid, hubDir: oldEnv.dir, confirmedFloor: 1, pendingFloor: 0, lastVerifiedAtMs: oldEnv.now };
+    writeFileSync(join(probeDir, COOP_SAVE_FLOORS_FILE), JSON.stringify(reg));
+    const probe = probeAndMergeLegacySaveFloors({
+      dataDir: probeDir, currentHubUuid: 'hub-new', currentHubDir: newDir, saveInstanceId: 'saveA', saveGeneration: 1, nowMs: oldEnv.now,
+    });
+    assert.equal(probe.legacyProofComplete, false, '历史库旧异常必须使新库证明不完整');
+    assert.equal(probe.legacyEscrowAnomaly?.opId, created.op.opId);
+    assert.equal(probe.legacyEscrowAnomaly?.hubUuid, oldUuid);
+    assert.equal(probe.legacyEscrowAnomaly?.source, 'ops');
+
+    // 另一库仅残留临时 floor_hold（非旧异常）：不得误判为旧异常，也不借机阻断历史库核验
+    oldDb.prepare("UPDATE duo_coop_ops SET state='APPLIED', terminal_reason='applied', escrow_digest='', escrow_payload_json='' WHERE op_id=?").run(created.op.opId);
+    oldDb.prepare('INSERT OR REPLACE INTO duo_coop_save_holds (save_instance_id, save_generation, kind, reason, evidence_json, updated_at_ms) VALUES (?,?,?,?,?,?)')
+      .run('saveA', 1, 'floor_hold', 'temporary', JSON.stringify({ kind: 'floor_hold', reportedSeq: 1 }), oldEnv.now);
+    const cleanProbe = probeAndMergeLegacySaveFloors({
+      dataDir: probeDir, currentHubUuid: 'hub-new', currentHubDir: newDir, saveInstanceId: 'saveA', saveGeneration: 1, nowMs: oldEnv.now + 5,
+    });
+    assert.equal(cleanProbe.legacyEscrowAnomaly, undefined, '异库临时 floor_hold 不得当成旧异常');
+    assert.equal(cleanProbe.legacyProofComplete, true, '仅有异库临时 floor_hold 且水位一致时应能完成历史核验');
+
+    // 原库自身旧异常先于 floor_hold 返回准确证据，不被水位隔离原因覆盖
+    const legacy = createWithPreauth(env2, { clientRequestId: 'legacy-precedence' });
+    env2.store.db.prepare("UPDATE duo_coop_ops SET state='VOIDED', terminal_reason='legacy_bug', escrow_digest='d-prec', escrow_payload_json=? WHERE op_id=?")
+      .run(JSON.stringify({ kind: 'cash', cents: 1000 }), legacy.op.opId);
+    const held = env2.engine.syncReceipts(env2.sessionA, {
+      saveInstanceId: 'saveA', saveGeneration: 1, reportedStateSeq: 10_000, currentServiceDate: SERVICE_DATE,
+      receipts: [], legacyFloorCheck: { ...FLOOR_OK, legacyProofComplete: false, missingLegacyHubUuids: ['legacy-missing'] }, nowMs: env2.now + 500,
+    });
+    assert.equal(held.reconcileHold, true);
+    assert.equal(held.legacyEscrowHold?.opId, legacy.op.opId);
+    assert.equal(held.legacyEscrowHold?.escrowDigest, 'd-prec');
+    const holdRow = env2.store.db.prepare("SELECT kind, evidence_json FROM duo_coop_save_holds WHERE save_instance_id='saveA' AND save_generation=1").get();
+    assert.equal(holdRow.kind, 'local_hold');
+    assert.equal(JSON.parse(holdRow.evidence_json).kind, 'legacy_voided_escrow_reconcile');
+  } finally {
+    oldEnv.close();
+    env2.close();
+    rmSync(probeDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
