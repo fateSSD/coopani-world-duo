@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type DuoMode = 'local' | 'cloud';
@@ -1047,6 +1047,29 @@ const isSymlink = (p: string): boolean => {
   }
 };
 
+/** 整行追加：若上次断写留下无换行的残尾，先补一个换行封口，避免新行与残尾粘连导致整行 JSON 解析失败丢事件。 */
+function appendInboxLine(fp: string, line: string): void {
+  let prefix = '';
+  try {
+    if (existsSync(fp)) {
+      const fd = openSync(fp, 'r');
+      try {
+        const size = fstatSync(fd).size;
+        if (size > 0) {
+          const last = Buffer.alloc(1);
+          readSync(fd, last, 0, 1, size - 1);
+          if (last[0] !== 0x0a) prefix = '\n';
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+  } catch {
+    // 探测失败时按普通追加，让真正的写入错误照常暴露
+  }
+  appendFileSync(fp, `${prefix}${line}\n`, 'utf8');
+}
+
 /**
  * 各实例只向自己私有的 <dataDir>/keepsake-inbox/duo-digest.jsonl 整行追加（单次 appendFileSync，
  * 绝不全量重写，避免破坏 keepsake-memory 的 byte offset 游标）；目录或文件是符号链接时拒绝写入。
@@ -1060,7 +1083,7 @@ export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDiges
   mkdirSync(inboxDir, { recursive: true });
   let written = 0;
   for (const d of digests) {
-    appendFileSync(fp, `${JSON.stringify(buildDuoDigestInboxRecord(d, roomToken))}\n`, 'utf8');
+    appendInboxLine(fp, JSON.stringify(buildDuoDigestInboxRecord(d, roomToken)));
     written += 1;
   }
   return written;
@@ -1081,7 +1104,7 @@ export function appendDuoDigestSupersedeInbox(
   let written = 0;
   for (const entry of entries) {
     const rec = buildDuoDigestSupersedeRecord(entry.digest, entry.supersededBySourceKey, roomToken);
-    appendFileSync(fp, `${JSON.stringify(rec)}\n`, 'utf8');
+    appendInboxLine(fp, JSON.stringify(rec));
     written += 1;
   }
   return written;

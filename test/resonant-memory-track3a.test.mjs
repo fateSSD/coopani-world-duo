@@ -15,6 +15,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  appendDuoDigestInbox,
+  appendDuoDigestSupersedeInbox,
   CloudDuoHubClient,
   CloudHubHttpError,
   DUO_DEFAULTS,
@@ -875,6 +877,63 @@ test('轨道三 A-8：换房同键按房间维度隔离，撤销只作用本房�
     assert.notEqual(sups[0].targetSourceKey, 'same', '不得误关主房间旧键');
   } finally {
     await stop();
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-9：断写半行残尾后正常追加自动补换行封口，不粘连新事件，正常换行追加不多空行', () => {
+  const sb = makeSandbox();
+  try {
+    const digest = {
+      digestKey: 'book',
+      source: 'pet',
+      tier: 'T2_RESONANT',
+      tagType: 'promise',
+      sourceKind: 'none',
+      sourceRefId: null,
+      dueLocalDate: '2026-12-29',
+      secondedByPetId: 'chloe',
+      secondedAtMs: Date.now(),
+      secondedNote: null,
+      invalidatedAtMs: null,
+      supersededById: null,
+      updatedAtMs: Date.now(),
+      authorPetId: 'yinyu',
+      authorPetName: '小银鱼',
+      topic: 'daily',
+      title: '小银鱼的手记',
+      summary: '博物馆约定',
+      rawExcerpt: '',
+      participants: [],
+      tags: [],
+      createdAtMs: Date.now(),
+      createdAtLocal: localIso(Date.now()),
+    };
+    const first = JSON.stringify({
+      sourceWorld: 'duo-digest',
+      summary: '博物馆约定',
+      sourceKey: 'book',
+    });
+    const inboxDir = join(sb.a.data, 'keepsake-inbox');
+    mkdirSync(inboxDir, { recursive: true });
+    const fp = join(inboxDir, 'duo-digest.jsonl');
+    writeFileSync(fp, `${first}\n{"op":"super`, 'utf8');
+
+    appendDuoDigestSupersedeInbox(sb.a.data, [{ digest, supersededBySourceKey: null }]);
+    const lines = readFileSync(fp, 'utf8').split('\n').filter(Boolean);
+    assert.equal(lines.length, 3);
+    assert.equal(lines[0], first);
+    assert.equal(lines[1], '{"op":"super', '残尾保留为独立损坏行，不粘连新行');
+    const sup = JSON.parse(lines[2]);
+    assert.equal(sup.op, 'supersede');
+    assert.equal(sup.targetSourceKey, 'book');
+
+    // 已带尾换行时再次正常追加：不插入空行
+    appendDuoDigestInbox(sb.a.data, [digest]);
+    const all = readFileSync(fp, 'utf8').split('\n').filter(Boolean);
+    assert.equal(all.length, 4);
+    assert.equal(JSON.parse(all[3]).sourceKey, 'book');
+  } finally {
     sb.cleanup();
   }
 });
