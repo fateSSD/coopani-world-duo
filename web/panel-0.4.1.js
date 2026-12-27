@@ -1278,48 +1278,79 @@ export default {
           refreshing = true;
           const seq = ++refreshSeq;
           try {
-            const prevRoom = currentRoomKey;
-            const next = await ctx.invoke('snapshot', []);
-            if (ctx.signal.aborted || seq !== refreshSeq) return;
-            const nextRoom = roomKeyOf(next);
-            const roomChanged = Boolean(prevRoom && nextRoom !== prevRoom);
-            if (roomChanged) {
-              resetFeedState();
-              feedError = '';
-            }
-            currentRoomKey = nextRoom;
-            let feedOk = true;
-            let feedRes = null;
-            try {
-              feedRes = await ctx.invoke('humanFeed', [100]);
-            } catch (err) {
-              feedOk = false;
-              feedError = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
-              void err;
-            }
-            if (ctx.signal.aborted || seq !== refreshSeq) return;
-            if (feedOk && Array.isArray(feedRes?.items)) {
-              feedError = '';
-              applyFeedItems(feedRes.items, { roomReset: roomChanged });
-            }
-            const latestDigestId = safeNum(next?.snapshot?.latestDigestId);
-            if (seenDigestId === null) seenDigestId = latestDigestId;
-            else if (latestDigestId > seenDigestId) {
-              seenDigestId = latestDigestId;
-              roundNoticeId = latestDigestId;
-            }
-            const coolingNow = Boolean(next?.snapshot?.governance?.cooldownUntilMs > Date.now());
-            const jsonKey = stableRenderKey(next, '', feedback, coolingNow);
-            if (!force && isEditingInput()) {
+            let attempts = 0;
+            while (attempts < 3 && !ctx.signal.aborted && seq === refreshSeq) {
+              attempts += 1;
+              const prevRoom = currentRoomKey;
+              const next = await ctx.invoke('snapshot', []);
+              if (ctx.signal.aborted || seq !== refreshSeq) return;
+              const nextRoom = roomKeyOf(next);
+              const roomChanged = Boolean(prevRoom && nextRoom !== prevRoom);
+              if (roomChanged) {
+                resetFeedState();
+                feedError = '';
+              }
+              let feedOk = true;
+              let feedRes = null;
+              try {
+                feedRes = await ctx.invoke('humanFeed', [100]);
+              } catch (err) {
+                feedOk = false;
+                feedError = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
+                void err;
+              }
+              if (ctx.signal.aborted || seq !== refreshSeq) return;
+              // 二次核对上下文：普通轮询与强刷都必须确认快照与列表属于同一 Hub/房 UUID/房代
+              let confirm = null;
+              try {
+                confirm = await ctx.invoke('snapshot', []);
+              } catch {
+                confirm = null;
+              }
+              if (ctx.signal.aborted || seq !== refreshSeq) return;
+              if (confirm) {
+                const confirmRoom = roomKeyOf(confirm);
+                if (confirmRoom !== nextRoom) {
+                  // 列表请求期间已换房/换代：丢弃这组跨房组合，重置后按新上下文重取
+                  resetFeedState();
+                  feedError = '';
+                  continue;
+                }
+              }
+              const finalSnap = confirm || next;
+              const finalRoom = roomKeyOf(finalSnap);
+              if (finalRoom !== nextRoom) {
+                resetFeedState();
+                feedError = '';
+                continue;
+              }
+              if (feedOk && Array.isArray(feedRes?.items)) {
+                feedError = '';
+                applyFeedItems(feedRes.items, { roomReset: roomChanged });
+              } else if (roomChanged) {
+                resetFeedState();
+              }
+              currentRoomKey = finalRoom;
+              const latestDigestId = safeNum(finalSnap?.snapshot?.latestDigestId);
+              if (seenDigestId === null) seenDigestId = latestDigestId;
+              else if (latestDigestId > seenDigestId) {
+                seenDigestId = latestDigestId;
+                roundNoticeId = latestDigestId;
+              }
+              const coolingNow = Boolean(finalSnap?.snapshot?.governance?.cooldownUntilMs > Date.now());
+              const jsonKey = stableRenderKey(finalSnap, '', feedback, coolingNow);
+              if (!force && isEditingInput()) {
+                return;
+              }
+              // 快照与对应上下文的对话列表成对提交后再触发渲染
+              if (force || roomChanged || jsonKey !== lastKey || errorMsg !== '') {
+                state = finalSnap;
+                if (!urlDirty) urlDraft = finalSnap?.cloudHubUrl || '';
+                lastKey = jsonKey;
+                errorMsg = '';
+                render();
+              }
               return;
-            }
-            // 快照与对应上下文的对话列表成对提交后再触发渲染
-            if (force || roomChanged || jsonKey !== lastKey || errorMsg !== '') {
-              state = next;
-              if (!urlDirty) urlDraft = next?.cloudHubUrl || '';
-              lastKey = jsonKey;
-              errorMsg = '';
-              render();
             }
           } catch (err) {
             if (ctx.signal.aborted || err?.name === 'AbortError') return;
