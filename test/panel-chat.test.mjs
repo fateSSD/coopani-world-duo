@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import pkgMeta from '../package.json' with { type: 'json' };
-import panel from '../web/panel-0.4.0.js';
+import panel from '../web/panel-0.4.1.js';
 
 const PANEL_PATH = fileURLToPath(new URL('../' + pkgMeta.cortico.webUiClient, import.meta.url)).replace(/\\/g, '/');
 const PANEL_CODE = readFileSync(PANEL_PATH, 'utf8');
@@ -153,7 +153,7 @@ function snapshotOf(over = {}) {
 
 function stateOf(over = {}, snapOver = {}) {
   return {
-    version: '0.4.0',
+    version: '0.4.1',
     enabled: true,
     mode: 'local',
     myPetId: 'peta',
@@ -244,13 +244,13 @@ function keydownEnter(inner, value, shiftKey = false) {
   });
 }
 
-test('面板 0.4.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染', async () => {
+test('面板 0.4.1：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染', async () => {
   const feedItems = [
     { id: 1, originKind: 'human', originPetId: 'human', originPetName: '主人', targetPetId: '', text: '你们俩一起喝下午茶吧', tsLocal: '2026-12-15T20:00:00+08:00' },
     { id: 2, originKind: 'pet', originPetId: 'petb', originPetName: '克罗艾', targetPetId: 'peta', text: '我来啦，带了小饼干', tsLocal: '2026-12-15T20:00:05+08:00' },
   ];
   const h = makeCtx({ feedItems });
-  assert.ok(PANEL_PATH.endsWith('web/panel-0.4.0.js'));
+  assert.ok(PANEL_PATH.endsWith('web/panel-0.4.1.js'));
   panel.panels.main.mount(h.ctx);
   await flush();
   const inner = h.inner;
@@ -319,7 +319,7 @@ test('面板 0.4.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
   await flush();
 });
 
-test('面板 0.4.0：「？」帮助弹窗挂在 ctx.root 内，支持关闭按钮 / Esc / 遮罩关闭并归还焦点', async () => {
+test('面板 0.4.1：「？」帮助弹窗挂在 ctx.root 内，支持关闭按钮 / Esc / 遮罩关闭并归还焦点', async () => {
   const h = makeCtx();
   panel.panels.main.mount(h.ctx);
   await flush();
@@ -370,7 +370,7 @@ test('面板 0.4.0：「？」帮助弹窗挂在 ctx.root 内，支持关闭按�
   assert.equal(inner.children[0], kept, '重绘后仍是同一个弹窗节点');
 });
 
-test('面板 0.4.0：冰箱贴 fridgePost / fridgeRemove 与 0/120 实时计数', async () => {
+test('面板 0.4.1：冰箱贴 fridgePost / fridgeRemove 与 0/120 实时计数', async () => {
   const h = makeCtx({ state: stateOf({}, snapshotOf({
     household: { homeCity: '兰州', sharedSavings: 0, fridgeNotes: [
       { id: 'fn-1', authorKind: 'pet', authorPetId: 'petb', authorPetName: '克罗艾', targetPetId: 'all', text: '锅里留了一碗汤', readByPetIds: ['petb'], expiresAtMs: Date.now() + 68 * 3_600_000 },
@@ -413,7 +413,7 @@ test('面板 0.4.0：冰箱贴 fridgePost / fridgeRemove 与 0/120 实时计数'
   assert.deepEqual(h.calls.find((c) => c.method === 'fridgeRemove').args, ['fn-1']);
 });
 
-test('面板 0.4.0：「结束本轮并记要」按连麦轮数条件可点，调用 closeRoundWithDigest 并提示纪要', async () => {
+test('面板 0.4.1：「结束本轮并记要」按连麦轮数条件可点，调用 closeRoundWithDigest 并提示纪要', async () => {
   const h = makeCtx({ state: stateOf({}, snapshotOf({ governance: { burstTurns: 1, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 } })) });
   panel.panels.main.mount(h.ctx);
   await flush();
@@ -445,7 +445,7 @@ test('面板 0.4.0：「结束本轮并记要」按连麦轮数条件可点，�
   assert.ok(!inner2.innerHTML.includes('data-role="round-notice"'), '可关闭轻提示条');
 });
 
-test('面板 0.4.0：时钟回拨黄色告警条与 clearClockRollbackAlert', async () => {
+test('面板 0.4.1：时钟回拨黄色告警条与 clearClockRollbackAlert', async () => {
   const h = makeCtx({ state: stateOf({ clockRollbackAlert: { active: true, deltaMs: 60 * 60_000 } }) });
   panel.panels.main.mount(h.ctx);
   await flush();
@@ -467,7 +467,7 @@ test('面板 0.4.0：时钟回拨黄色告警条与 clearClockRollbackAlert', as
   assert.ok(!calm.inner.innerHTML.includes('data-action="clear-clock-alert"'), '无告警时不渲染告警条');
 });
 
-test('面板 0.4.0：联机抽屉默认收起，异常 / 未进云端房时自动展开', async () => {
+test('面板 0.4.1：联机抽屉默认收起，异常 / 未进云端房时自动展开', async () => {
   const ok = makeCtx();
   panel.panels.main.mount(ok.ctx);
   await flush();
@@ -484,7 +484,7 @@ test('面板 0.4.0：联机抽屉默认收起，异常 / 未进云端房时自�
   }
 });
 
-test('面板 0.4.0：裸英文代码全部映射为中文人话', async () => {
+test('面板 0.4.1：裸英文代码全部映射为中文人话', async () => {
   const h = makeCtx({ state: stateOf({ wakeTier: 'digest' }, snapshotOf({
     pets: [
       { ...PETS[0], wakeTier: 'digest', journeyPhase: 'staying', journeyCity: '兰州' },
@@ -509,7 +509,7 @@ test('面板 0.4.0：裸英文代码全部映射为中文人话', async () => {
   }
 });
 
-test('面板 0.4.0：「同居纪要」页签渲染时间线、筛选与游标加载更多', async () => {
+test('面板 0.4.1：「同居纪要」页签渲染时间线、筛选与游标加载更多', async () => {
   const dayA = '2026-12-25T14:10:00+08:00';
   const dayB = '2026-12-24T09:00:00+08:00';
   const item = (id, over) => ({ id, source: 'auto', title: `纪要 ${id}`, summary: `摘要 ${id}`, rawExcerpt: `原文 ${id}`, tags: ['双宠同居', '日常', '自动收束'], turnCount: 4, participants: ['小银鱼', '克罗艾'], startedAtMs: Date.parse(dayA), endedAtMs: Date.parse(dayA) + 360_000, createdAtLocal: dayA, ...over });
@@ -571,7 +571,7 @@ test('面板 0.4.0：「同居纪要」页签渲染时间线、筛选与游标�
   assert.equal(inner.children.length, 0);
 });
 
-test('面板 0.4.0：「同居纪要」共振状态纯中文徽标、附言转义防 XSS，不泄露裸英文枚举', async () => {
+test('面板 0.4.1：「同居纪要」共振状态纯中文徽标、附言转义防 XSS，不泄露裸英文枚举', async () => {
   const dayA = '2026-12-27T11:00:00+08:00';
   const listDigests = {
     items: [
@@ -600,7 +600,7 @@ test('面板 0.4.0：「同居纪要」共振状态纯中文徽标、附言转�
   }
 });
 
-test('面板 0.4.0：输入冰箱贴后「贴上冰箱」就地解禁；任何操作结束都不整体解禁按钮', async () => {
+test('面板 0.4.1：输入冰箱贴后「贴上冰箱」就地解禁；任何操作结束都不整体解禁按钮', async () => {
   const h = makeCtx();
   panel.panels.main.mount(h.ctx);
   await flush();
@@ -631,7 +631,7 @@ test('面板 0.4.0：输入冰箱贴后「贴上冰箱」就地解禁；任何�
   assert.deepEqual(inner.blanketEnabled, []);
 });
 
-test('面板 0.4.0：复制类与破冰等轻操作结束后不整屏重绘（「已复制」提示与输入框焦点保留）', async () => {
+test('面板 0.4.1：复制类与破冰等轻操作结束后不整屏重绘（「已复制」提示与输入框焦点保留）', async () => {
   const h = makeCtx({ state: stateOf({ cloudRoom: { inviteCode: 'ABCD1234' } }) });
   panel.panels.main.mount(h.ctx);
   await flush();
@@ -660,7 +660,7 @@ test('面板 0.4.0：复制类与破冰等轻操作结束后不整屏重绘（�
   assert.ok(inner.children.includes(sentinel), '破冰胶囊结束后不再整屏重绘');
 });
 
-test('面板 0.4.0：便签对象按 targetPetId 显示并转义，宠物名带 HTML 标签不注入', async () => {
+test('面板 0.4.1：便签对象按 targetPetId 显示并转义，宠物名带 HTML 标签不注入', async () => {
   const evil = '<img src=x onerror=alert(1)>';
   const notes = [
     // 主人贴给室友：不能因为「是我贴的」就显示成「贴给你」
@@ -694,7 +694,7 @@ test('面板 0.4.0：便签对象按 targetPetId 显示并转义，宠物名带 
   assert.ok(!enHtml.includes('<img'), '英文界面不产生 img 节点');
 });
 
-test('面板 0.4.0：纪要页轮询不打断「加载更多」与展开的摘录；读取失败明确报错', async () => {
+test('面板 0.4.1：纪要页轮询不打断「加载更多」与展开的摘录；读取失败明确报错', async () => {
   let failing = false;
   const d = (id) => ({ id, title: `纪要 ${id}`, summary: `摘要 ${id}`, tags: ['约定'], turnCount: 2 });
   const first = { items: [d(2), d(1)], nextBeforeId: 1, total: 12 };
