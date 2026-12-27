@@ -315,10 +315,17 @@ export class DuoHubServer {
           const saveId = (u.searchParams.get('sourceSaveInstanceId') || '').trim();
           const saveGen = Number(u.searchParams.get('sourceSaveGeneration') || 0);
           const reqId = (u.searchParams.get('clientRequestId') || '').trim();
+          if (!sess.saveInstanceId || sess.saveInstanceId !== saveId || Number(sess.saveGeneration) !== saveGen) {
+            sendJson(res, 403, { error: 'COOP_SAVE_GEN_MISMATCH lookup 指定档代与会话登记档代不一致。' });
+            return;
+          }
           const op = saveId && reqId
             ? this.store.coopEngine.lookupOpByClientRequest(saveId, saveGen, reqId)
             : null;
-          sendJson(res, 200, { ok: true, op });
+          const links = saveId && reqId
+            ? this.store.coopEngine.lookupPreauthLinksByRequest(saveId, saveGen, reqId)
+            : [];
+          sendJson(res, 200, { ok: true, op, links });
           return;
         }
 
@@ -379,14 +386,30 @@ export class DuoHubServer {
             return;
           }
           if (u.pathname === '/api/coop/sync') {
-            const out = this.store.coopEngine.syncReceipts(sess, body as unknown as CoopSyncRequest);
+            if (body.pendingAckId && String(body.pendingAckId).trim()) {
+              const out = this.store.coopEngine.confirmPendingSync(sess, String(body.pendingAckId).trim(), body as unknown as import('./coop-ops.ts').CoopSyncRequest);
+              sendJson(res, 200, out);
+              return;
+            }
+            if (Array.isArray(body.receipts) && body.receipts.length > 0) {
+              const out = this.store.coopEngine.previewSync(sess, body as unknown as import('./coop-ops.ts').CoopSyncRequest);
+              sendJson(res, 200, out);
+              return;
+            }
+            const out = this.store.coopEngine.syncReceipts(sess, body as unknown as import('./coop-ops.ts').CoopSyncRequest);
             sendJson(res, 200, out);
             return;
           }
           if (u.pathname === '/api/coop/floor-sync') {
+            const saveId = String(body.saveInstanceId || sess.saveInstanceId || '').trim();
+            const saveGen = body.saveGeneration !== undefined ? Number(body.saveGeneration) : Number(sess.saveGeneration) || 0;
+            if (!sess.saveInstanceId || saveId !== sess.saveInstanceId || saveGen !== Number(sess.saveGeneration)) {
+              sendJson(res, 403, { error: 'COOP_SAVE_GEN_MISMATCH floor-sync 指定档代与会话登记档代不一致。' });
+              return;
+            }
             const floor = this.store.coopEngine.upsertHubSaveFloor(
-              String(body.saveInstanceId || sess.saveInstanceId || ''),
-              body.saveGeneration !== undefined ? Number(body.saveGeneration) : sess.saveGeneration,
+              saveId,
+              saveGen,
               Number(body.minReceiptSeq) || 0,
               typeof body.originHubUuid === 'string' ? body.originHubUuid : undefined,
               body.nowMs !== undefined ? Number(body.nowMs) : undefined,
@@ -878,7 +901,11 @@ export class DuoHubClient implements IDuoHubClient {
   coopLookup(
     sessionToken: string,
     params: { sourceSaveInstanceId: string; sourceSaveGeneration: number; clientRequestId: string },
-  ): Promise<{ ok: true; op: CoopOpRecord | null }> {
+  ): Promise<{
+    ok: true;
+    op: CoopOpRecord | null;
+    links?: Array<{ role: string; preauthKey: string; preauthId: string; status: string; opId: string | null; envelope: import('./coop-ops.ts').CoopPreauthEnvelope }>;
+  }> {
     const q = new URLSearchParams({
       sourceSaveInstanceId: params.sourceSaveInstanceId,
       sourceSaveGeneration: String(params.sourceSaveGeneration),

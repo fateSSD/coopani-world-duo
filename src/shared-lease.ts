@@ -843,7 +843,9 @@ export class SharedLeaseEngine {
       ? Number(input.decorSampledAtMs)
       : 0;
     const isFutureSample = sharingEnabled && rawSampled > nowMs;
-    if (!sharingEnabled) {
+    // 未来样本不可信：不覆盖既有可信缓存（保留上次快照）；关共享/缺采样才显式清空
+    if (!sharingEnabled || rawSampled <= 0) {
+      // 关共享 / 缺采样：显式清空旧缓存，绝不保留废家具或伪造采样时间
       this.db.prepare(
         `INSERT INTO shared_lease_public_decor (
           pet_id, decor_json, heartbeat_at_ms, updated_at_ms,
@@ -868,7 +870,7 @@ export class SharedLeaseEngine {
       );
     } else if (!isFutureSample) {
       const decor = sanitizeDecorList(input.publicDecor);
-      const sampledAtMs = Number.isFinite(rawSampled) && rawSampled >= 0 ? Math.floor(rawSampled) : nowMs;
+      const sampledAtMs = Math.floor(rawSampled);
       this.db.prepare(
         `INSERT INTO shared_lease_public_decor (
           pet_id, decor_json, heartbeat_at_ms, updated_at_ms,
@@ -893,13 +895,6 @@ export class SharedLeaseEngine {
         Number.isInteger(Number(input.sourceSaveGen)) ? Number(input.sourceSaveGen) : 0,
         String(input.leaseId ?? '').slice(0, 64),
       );
-    } else {
-      // 未来时间戳仅更新心跳，绝不采信非法装饰快照
-      this.db.prepare(
-        `INSERT INTO shared_lease_public_decor (pet_id, decor_json, heartbeat_at_ms, updated_at_ms, sharing_enabled)
-         VALUES (?, '[]', ?, ?, 0)
-         ON CONFLICT(pet_id) DO UPDATE SET heartbeat_at_ms = excluded.heartbeat_at_ms, updated_at_ms = excluded.updated_at_ms`,
-      ).run(petId, hb, nowMs);
     }
 
     this.leaseTick(nowMs);

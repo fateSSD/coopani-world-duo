@@ -29,6 +29,7 @@ export const COOP_RECEIPTS_FILE = 'duo-coop-receipts.json';
 export const COOP_GUARD_FILE = 'duo-coop-guard.json';
 export const COOP_SAVE_FLOORS_FILE = 'duo-coop-save-floors.json';
 export const COOP_PENDING_INTENTS_FILE = 'duo-coop-pending-intents.json';
+export const COOP_DAILY_USAGE_FILE = 'duo-coop-daily-usage.json';
 export const DUO_PUBLIC_FILE = 'duo-public.json';
 
 export const COOP_UPLOAD_MAX_BYTES = 180 * 1024;
@@ -374,6 +375,8 @@ export interface DuoCoopSaveFloorsFile {
   schemaVersion: 1;
   updatedAtMs: number;
   saves: Record<string, SaveFloorRecord>;
+  /** 文件存在但损坏/截断：绝不当成首次使用，必须隔离待核。 */
+  corrupt?: boolean;
 }
 
 export interface LegacyHubFloorCheckInput {
@@ -385,6 +388,19 @@ export interface LegacyHubFloorCheckInput {
   missingLegacyHubUuids?: string[];
   /** 是否存在未完成写入的挂起水位 */
   hasPendingFloorUpdate?: boolean;
+  /** 独立登记表损坏/截断 */
+  registryCorrupt?: boolean;
+  /** 需要由 Hub HTTP 补写到历史库的水位 UUID */
+  needsRepairLegacyHubUuids?: string[];
+}
+
+export interface CoopDailyUsageEntry {
+  originHubUuid: string;
+  saveInstanceId: string;
+  saveGeneration: number;
+  serviceDate: string;
+  bucket: string;
+  opId: string;
 }
 
 export interface CoopSyncRequest {
@@ -394,6 +410,8 @@ export interface CoopSyncRequest {
   currentServiceDate?: string;
   receipts?: CoopReceiptInput[];
   legacyFloorCheck?: LegacyHubFloorCheckInput;
+  /** 两阶段确认：预览阶段返回 pendingAckId，客户端写完独立水位后再确认 ACK */
+  pendingAckId?: string;
   nowMs?: number;
 }
 
@@ -405,6 +423,9 @@ export interface CoopSyncResult {
   missingLegacyHubUuids: string[];
   ackedTicketIds: string[];
   ackedSeqs: number[];
+  ackedReceipts?: Array<{ ticketId: string; receiptSeq: number | null }>;
+  /** 两阶段同步：预览阶段返回，确认完成后不再返回 */
+  pendingAckId?: string;
   rejectedReceipts: Array<{ ticketId: string; receiptSeq: number; code: string; reason: string }>;
   tickets: CoopStageTicket[];
   opsSummary: CoopOpSummaryItem[];
@@ -438,11 +459,13 @@ export interface CoopCreateRequest {
   targetDuoId: string;
   targetSaveId?: string;
   targetSaveGen?: number;
+  targetServiceDate?: string;
   trustedAmountCents?: number;
   initiatorPreauth?: CoopPreauthInput;
   targetPreauth?: CoopPreauthInput;
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   reportedStateSeq?: number;
+  externalDailyUsage?: CoopDailyUsageEntry[];
   nowMs?: number;
 }
 
@@ -458,6 +481,7 @@ export interface CoopPreparePreauthRequest {
   trustedAmountCents?: number;
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   reportedStateSeq?: number;
+  externalDailyUsage?: CoopDailyUsageEntry[];
   nowMs?: number;
 }
 
@@ -646,7 +670,10 @@ export function loadSaveFloorsFile(dataDir: string): DuoCoopSaveFloorsFile {
   if (existsSync(fp)) {
     try {
       const parsed = JSON.parse(readFileSync(fp, 'utf8')) as DuoCoopSaveFloorsFile;
-      if (parsed && typeof parsed === 'object' && parsed.saves && typeof parsed.saves === 'object') {
+      if (
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && parsed.saves && typeof parsed.saves === 'object' && !Array.isArray(parsed.saves)
+      ) {
         return {
           protocolVersion: 2,
           schemaVersion: 1,
@@ -654,8 +681,10 @@ export function loadSaveFloorsFile(dataDir: string): DuoCoopSaveFloorsFile {
           saves: parsed.saves,
         };
       }
+      // 文件存在但形状损坏/被截断：绝不能当首次使用（水位 0）放行
+      return { protocolVersion: 2, schemaVersion: 1, updatedAtMs: 0, saves: {}, corrupt: true };
     } catch {
-      // fall through to fresh
+      return { protocolVersion: 2, schemaVersion: 1, updatedAtMs: 0, saves: {}, corrupt: true };
     }
   }
   return {
@@ -664,6 +693,91 @@ export function loadSaveFloorsFile(dataDir: string): DuoCoopSaveFloorsFile {
     updatedAtMs: 0,
     saves: {},
   };
+}
+
+function ensureFloorRecordForWrite(file: DuoCoopSaveFloorsFile, saveInstanceId: string, saveGeneration: number, nowMs: number): SaveFloorRecord {
+  if (file.corrupt) throw new Error('COOP_SAVE_FLOORS_CORRUPT 独立水位登记表损坏，拒绝覆盖，请人工核对。');
+  const key = saveKeyOf(saveInstanceId, saveGeneration);
+  const rec: SaveFloorRecord = file.saves[key] ?? {
+    saveInstanceId,
+    saveGeneration,
+    globalConfirmedFloor: 0,
+    pendingFloor: 0,
+    hubs: {},
+    updatedAtMs: nowMs,
+  };
+  file.saves[key] = rec;
+  return rec;
+}
+
+/** 独立水位预写：先把待确认水位写入 Duo 自有文件（Hub 未确认前不得结束 ACK）。 */
+export function stageSaveFloorPending(params: {
+  dataDir: string;
+  hubDir: string;
+  hubUuid: string;
+  saveInstanceId: string;
+  saveGeneration: number;
+  seq: number;
+  nowMs?: number;
+}): { pendingFloor: number; globalConfirmedFloor: number } {
+  const nowMs = params.nowMs ?? Date.now();
+  const file = loadSaveFloorsFile(params.dataDir);
+  const rec = ensureFloorRecordForWrite(file, params.saveInstanceId, params.saveGeneration, nowMs);
+  const seq = Math.max(0, Math.floor(Number(params.seq) || 0));
+  const prevHub = rec.hubs[params.hubUuid] ?? {
+    hubUuid: params.hubUuid,
+    hubDir: resolve(params.hubDir),
+    confirmedFloor: 0,
+    pendingFloor: 0,
+    lastVerifiedAtMs: nowMs,
+  };
+  prevHub.hubDir = resolve(params.hubDir);
+  prevHub.pendingFloor = Math.max(prevHub.pendingFloor || 0, prevHub.confirmedFloor || 0, seq);
+  prevHub.lastVerifiedAtMs = nowMs;
+  rec.hubs[params.hubUuid] = prevHub;
+  rec.globalConfirmedFloor = Math.max(rec.globalConfirmedFloor || 0, seq);
+  rec.pendingFloor = Math.max(rec.globalConfirmedFloor || 0, ...Object.values(rec.hubs).map((h) => Math.max(h.pendingFloor || 0, h.confirmedFloor || 0)));
+  rec.updatedAtMs = nowMs;
+  file.updatedAtMs = nowMs;
+  saveSaveFloorsFile(params.dataDir, file);
+  return { pendingFloor: rec.pendingFloor, globalConfirmedFloor: rec.globalConfirmedFloor || 0 };
+}
+
+/** 独立水位确认落地：独立文件先确认后，才允许 Hub 确认 ACK 与写自己的水位。 */
+export function commitSaveFloorConfirmed(params: {
+  dataDir: string;
+  hubDir: string;
+  hubUuid: string;
+  saveInstanceId: string;
+  saveGeneration: number;
+  seq: number;
+  nowMs?: number;
+}): { globalConfirmedFloor: number; pendingFloor: number } {
+  const nowMs = params.nowMs ?? Date.now();
+  const file = loadSaveFloorsFile(params.dataDir);
+  const rec = ensureFloorRecordForWrite(file, params.saveInstanceId, params.saveGeneration, nowMs);
+  const seq = Math.max(0, Math.floor(Number(params.seq) || 0));
+  const prevHub = rec.hubs[params.hubUuid] ?? {
+    hubUuid: params.hubUuid,
+    hubDir: resolve(params.hubDir),
+    confirmedFloor: 0,
+    pendingFloor: 0,
+    lastVerifiedAtMs: nowMs,
+  };
+  prevHub.hubDir = resolve(params.hubDir);
+  prevHub.confirmedFloor = Math.max(prevHub.confirmedFloor || 0, prevHub.pendingFloor || 0, seq);
+  prevHub.pendingFloor = 0;
+  prevHub.lastVerifiedAtMs = nowMs;
+  rec.hubs[params.hubUuid] = prevHub;
+  rec.globalConfirmedFloor = Math.max(
+    rec.globalConfirmedFloor || 0,
+    ...Object.values(rec.hubs).map((h) => Math.max(h.confirmedFloor || 0, h.pendingFloor || 0)),
+  );
+  rec.pendingFloor = Object.values(rec.hubs).reduce((m, h) => Math.max(m, h.pendingFloor || 0), 0);
+  rec.updatedAtMs = nowMs;
+  file.updatedAtMs = nowMs;
+  saveSaveFloorsFile(params.dataDir, file);
+  return { globalConfirmedFloor: rec.globalConfirmedFloor, pendingFloor: rec.pendingFloor };
 }
 
 export function saveSaveFloorsFile(dataDir: string, file: DuoCoopSaveFloorsFile): string {
@@ -766,10 +880,22 @@ export function probeAndMergeLegacySaveFloors(params: {
   };
   /** 检测到文件有 pendingFloor 且旧库已恢复在线时，自动补写旧库完成中断恢复 */
   repairHubFloor?: (hubDir: string, hubUuid: string, saveInstanceId: string, saveGeneration: number, floorSeq: number) => boolean;
+  /** 两阶段确认中：当前 Hub 的 pendingFloor 是本轮刚预写的待确认值（由调用方随后确认/回滚），不要当历史缺口 */
+  activeStagedHubUuid?: string;
   nowMs?: number;
 }): LegacyHubFloorCheckInput {
   const nowMs = params.nowMs ?? Date.now();
   const file = loadSaveFloorsFile(params.dataDir);
+  if (file.corrupt) {
+    return {
+      mergedLegacyFloor: 0,
+      legacyProofComplete: false,
+      missingLegacyHubUuids: ['registry_corrupt'],
+      hasPendingFloorUpdate: true,
+      registryCorrupt: true,
+      needsRepairLegacyHubUuids: [],
+    };
+  }
   const key = saveKeyOf(params.saveInstanceId, params.saveGeneration);
   const rec = file.saves[key];
   if (!rec) {
@@ -805,6 +931,7 @@ export function probeAndMergeLegacySaveFloors(params: {
   let mergedFloor = Math.max(rec.globalConfirmedFloor || 0, rec.pendingFloor || 0);
   let allVerified = true;
   const missing: string[] = [];
+  const needsRepair: string[] = [];
   let dirty = false;
   // 登记当前库（即使尚未产生水位），保证崩溃/切库后仍可按历史库探测其最新 DB 下界
   if (params.currentHubUuid && !rec.hubs[params.currentHubUuid]) {
@@ -848,44 +975,21 @@ export function probeAndMergeLegacySaveFloors(params: {
     }
   };
 
-  const defaultRepair = (hubDir: string, hubUuid: string, saveId: string, saveGen: number, floorSeq: number): boolean => {
-    const dbPath = join(hubDir, 'duo-hub.sqlite');
-    if (!existsSync(dbPath)) return false;
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(dbPath);
-      db.exec('PRAGMA busy_timeout = 2000;');
-      withSqliteBusyRetry(() => {
-        db!.exec('BEGIN IMMEDIATE;');
-        try {
-          db!.prepare(
-            `INSERT INTO duo_coop_save_floors (save_instance_id, save_generation, origin_hub_uuid, min_receipt_seq, pending_floor_seq, updated_at_ms)
-             VALUES (?, ?, ?, ?, 0, ?)
-             ON CONFLICT(save_instance_id, save_generation, origin_hub_uuid) DO UPDATE SET
-               min_receipt_seq = MAX(min_receipt_seq, excluded.min_receipt_seq),
-               pending_floor_seq = 0,
-               updated_at_ms = excluded.updated_at_ms`,
-          ).run(saveId, saveGen, hubUuid, floorSeq, nowMs);
-          db!.exec('COMMIT;');
-        } catch (err) {
-          try { db!.exec('ROLLBACK;'); } catch { /* ignore */ }
-          throw err;
-        }
-      });
-      return true;
-    } catch {
-      return false;
-    } finally {
-      try { db?.close(); } catch { /* ignore */ }
-    }
-  };
+  // 铁律：Duo 绝不直接打开历史 Hub SQLite 写入；历史库水位只能由该 Hub 自己通过 HTTP floor-sync 持久化。
+  // 未提供修复回调（或回调声明修复失败）时保持缺证隔离，由上层异步 HTTP 修复后再探测。
+  const defaultRepair = (_hubDir: string, _hubUuid: string, _saveId: string, _saveGen: number, _floorSeq: number): boolean => false;
 
   const probe = params.probeHubFloor ?? defaultProbe;
   const repair = params.repairHubFloor ?? defaultRepair;
 
+  const desiredFloor = Math.max(rec.globalConfirmedFloor || 0, rec.pendingFloor || 0);
   for (const entry of Object.values(rec.hubs)) {
     mergedFloor = Math.max(mergedFloor, entry.confirmedFloor || 0, entry.pendingFloor || 0);
     if (entry.hubUuid === params.currentHubUuid) {
+      if (params.activeStagedHubUuid && params.activeStagedHubUuid === entry.hubUuid) {
+        // 本轮两阶段预写：独立登记已 staged，随后由 Hub 单写者确认/回滚
+        continue;
+      }
       if ((entry.pendingFloor || 0) > (entry.confirmedFloor || 0)) {
         // 当前库自身的未完成水位更新先尝试补齐
         if (repair(entry.hubDir || params.currentHubDir, entry.hubUuid, params.saveInstanceId, params.saveGeneration, entry.pendingFloor)) {
@@ -895,7 +999,7 @@ export function probeAndMergeLegacySaveFloors(params: {
           dirty = true;
         } else {
           allVerified = false;
-          missing.push(entry.hubUuid);
+          needsRepair.push(entry.hubUuid);
         }
       }
       continue;
@@ -908,15 +1012,15 @@ export function probeAndMergeLegacySaveFloors(params: {
       continue;
     }
     const dbFloor = Math.max(res.minReceiptSeq || 0, res.pendingFloorSeq || 0);
-    const targetFloor = Math.max(entry.confirmedFloor || 0, entry.pendingFloor || 0, dbFloor);
+    const targetFloor = Math.max(entry.confirmedFloor || 0, entry.pendingFloor || 0, dbFloor, desiredFloor);
     mergedFloor = Math.max(mergedFloor, targetFloor);
-    // 如果文件或旧库存在未闭环的 pendingFloor 或文件>旧库，自动补写修复后再放行
+    // 如果文件或旧库存在未闭环的 pendingFloor 或文件>旧库，必须先由原 Hub 补齐再放行
     const needRepair = (entry.pendingFloor || 0) > 0 || (res.pendingFloorSeq || 0) > 0 || targetFloor > (res.minReceiptSeq || 0);
     if (needRepair) {
       const fixed = repair(entry.hubDir, entry.hubUuid, params.saveInstanceId, params.saveGeneration, targetFloor);
       if (!fixed) {
         allVerified = false;
-        missing.push(entry.hubUuid);
+        needsRepair.push(entry.hubUuid);
         continue;
       }
     }
@@ -928,9 +1032,12 @@ export function probeAndMergeLegacySaveFloors(params: {
     }
   }
 
-  const remainingPending = Object.values(rec.hubs).reduce((m, h) => Math.max(m, h.pendingFloor || 0), 0);
+  const remainingPending = Object.values(rec.hubs).reduce((m, h) => {
+    if (params.activeStagedHubUuid && h.hubUuid === params.activeStagedHubUuid) return m;
+    return Math.max(m, h.pendingFloor || 0);
+  }, 0);
   if (dirty || mergedFloor > rec.globalConfirmedFloor || rec.pendingFloor !== remainingPending) {
-    rec.globalConfirmedFloor = Math.max(rec.globalConfirmedFloor || 0, mergedFloor);
+    rec.globalConfirmedFloor = Math.max(rec.globalConfirmedFloor || 0, ...Object.values(rec.hubs).map((h) => Math.max(h.confirmedFloor || 0, 0)));
     rec.pendingFloor = remainingPending;
     rec.updatedAtMs = nowMs;
     file.updatedAtMs = nowMs;
@@ -939,10 +1046,133 @@ export function probeAndMergeLegacySaveFloors(params: {
 
   return {
     mergedLegacyFloor: mergedFloor,
-    legacyProofComplete: allVerified && remainingPending === 0,
+    legacyProofComplete: allVerified && remainingPending === 0 && needsRepair.length === 0,
     missingLegacyHubUuids: missing,
-    hasPendingFloorUpdate: remainingPending > 0,
+    hasPendingFloorUpdate: remainingPending > 0 || needsRepair.length > 0,
+    needsRepairLegacyHubUuids: needsRepair,
   };
+}
+
+/**
+ * 由原 Hub 自己通过 HTTP 补写历史库待确认水位（Duo 绝不直接打开历史 SQLite 写入）：
+ * - 读取历史 hubDir/hub.lock 的 Bearer 与端口，经 `/api/coop/session/register` 取得会话；
+ * - 调 `/api/coop/floor-sync` 由原 Hub 事务写入 `duo_coop_save_floors`；
+ * - 成功后才在独立登记表中确认该历史库水位；失败保持 pending/缺证隔离。
+ */
+export async function repairLegacySaveFloorsViaHttp(params: {
+  dataDir: string;
+  currentHubUuid: string;
+  currentHubDir: string;
+  saveInstanceId: string;
+  saveGeneration: number;
+  selfPetId?: string;
+  /** 跳过指定 Hub（例如正在走两阶段确认的当前 Hub 由确认事务落库） */
+  skipHubUuids?: string[];
+  nowMs?: number;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{ attempted: string[]; repaired: string[]; failed: string[]; fileCorrupt?: boolean }> {
+  const nowMs = params.nowMs ?? Date.now();
+  const fetchImpl = params.fetchImpl ?? globalThis.fetch;
+  const file = loadSaveFloorsFile(params.dataDir);
+  if (file.corrupt) return { attempted: [], repaired: [], failed: [], fileCorrupt: true };
+  const key = saveKeyOf(params.saveInstanceId, params.saveGeneration);
+  const rec = file.saves[key];
+  if (!rec) return { attempted: [], repaired: [], failed: [] };
+  const attempted: string[] = [];
+  const repaired: string[] = [];
+  const failed: string[] = [];
+  let dirty = false;
+  const timeoutMs = params.timeoutMs ?? 1800;
+  const readFloor = (hubDir: string, hubUuid: string): { reachable: boolean; dbFloor: number; pendingFloorSeq: number } => {
+    const dbPath = join(hubDir, 'duo-hub.sqlite');
+    if (!existsSync(dbPath)) return { reachable: false, dbFloor: 0, pendingFloorSeq: 0 };
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec('PRAGMA busy_timeout = 800;');
+      const row = db.prepare(
+        'SELECT COALESCE(MAX(min_receipt_seq), 0) AS m, COALESCE(MAX(pending_floor_seq), 0) AS p FROM duo_coop_save_floors WHERE save_instance_id = ? AND save_generation = ?',
+      ).get(params.saveInstanceId, params.saveGeneration) as { m?: number; p?: number } | undefined;
+      return { reachable: true, dbFloor: Number(row?.m ?? 0), pendingFloorSeq: Number(row?.p ?? 0) };
+    } catch {
+      return { reachable: false, dbFloor: 0, pendingFloorSeq: 0 };
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  };
+  const skipSet = new Set(Array.isArray(params.skipHubUuids) ? params.skipHubUuids : []);
+  const desiredFloor = Math.max(rec.globalConfirmedFloor || 0, rec.pendingFloor || 0);
+  for (const entry of Object.values(rec.hubs)) {
+    if (skipSet.has(entry.hubUuid)) continue;
+    const hubDir = entry.hubDir || (entry.hubUuid === params.currentHubUuid ? params.currentHubDir : '');
+    if (!hubDir) continue;
+    const floorInfo = readFloor(hubDir, entry.hubUuid);
+    if (!floorInfo.reachable) continue;
+    const target = Math.max(entry.confirmedFloor || 0, entry.pendingFloor || 0, floorInfo.dbFloor, desiredFloor);
+    const needRepair = (entry.pendingFloor || 0) > 0 || floorInfo.pendingFloorSeq > 0 || target > floorInfo.dbFloor;
+    if (!needRepair) continue;
+    attempted.push(entry.hubUuid);
+    try {
+      const lockPath = join(hubDir, 'hub.lock');
+      if (!existsSync(lockPath)) throw new Error('missing hub.lock');
+      const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as { port?: number; token?: string };
+      if (!lock?.port || !lock?.token) throw new Error('invalid hub.lock');
+      const baseUrl = `http://127.0.0.1:${Number(lock.port)}`;
+      const authHeaders = { authorization: `Bearer ${lock.token}`, 'content-type': 'application/json' };
+      const regRes = await fetchImpl(`${baseUrl}/api/coop/session/register`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          petId: params.selfPetId || 'duo-floor-repair',
+          runtimeInstanceId: 'duo-floor-repair',
+          dataDirHash: 'floor-repair',
+          duoProtocolVersion: 2,
+          lifeCapabilities: { coopProtocolVersion: 2, supportsPreauth: true, supportsDualTrackAuth: true, supportsSaveFloor: true },
+          saveInstanceId: params.saveInstanceId,
+          saveGeneration: params.saveGeneration,
+          nowMs,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!regRes.ok) throw new Error(`register HTTP ${regRes.status}`);
+      const regJson = await regRes.json() as { sessionToken?: string };
+      if (!regJson?.sessionToken) throw new Error('missing sessionToken');
+      const syncRes = await fetchImpl(`${baseUrl}/api/coop/floor-sync`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'x-duo-session': regJson.sessionToken },
+        body: JSON.stringify({
+          saveInstanceId: params.saveInstanceId,
+          saveGeneration: params.saveGeneration,
+          minReceiptSeq: target,
+          originHubUuid: entry.hubUuid,
+          nowMs,
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!syncRes.ok) throw new Error(`floor-sync HTTP ${syncRes.status}`);
+      const syncJson = await syncRes.json() as { ok?: boolean; effectiveFloor?: number };
+      if (!syncJson?.ok || Number(syncJson.effectiveFloor || 0) < target) throw new Error('floor-sync not effective');
+      entry.confirmedFloor = Math.max(entry.confirmedFloor || 0, target);
+      entry.pendingFloor = 0;
+      entry.lastVerifiedAtMs = nowMs;
+      dirty = true;
+      repaired.push(entry.hubUuid);
+    } catch {
+      failed.push(entry.hubUuid);
+    }
+  }
+  if (dirty) {
+    rec.globalConfirmedFloor = Math.max(
+      rec.globalConfirmedFloor || 0,
+      ...Object.values(rec.hubs).map((h) => Math.max(h.confirmedFloor || 0, 0)),
+    );
+    rec.pendingFloor = Object.values(rec.hubs).reduce((m, h) => Math.max(m, h.pendingFloor || 0), 0);
+    rec.updatedAtMs = nowMs;
+    file.updatedAtMs = nowMs;
+    saveSaveFloorsFile(params.dataDir, file);
+  }
+  return { attempted, repaired, failed };
 }
 
 export function loadPendingIntents(dataDir: string): CoopPendingIntent[] {
@@ -996,6 +1226,54 @@ export function removePendingIntent(
   savePendingIntents(dataDir, list);
 }
 
+export function loadDailyUsage(dataDir: string): CoopDailyUsageEntry[] {
+  const fp = join(dataDir, COOP_DAILY_USAGE_FILE);
+  if (!existsSync(fp)) return [];
+  try {
+    const raw = JSON.parse(readFileSync(fp, 'utf8')) as { entries?: CoopDailyUsageEntry[] };
+    return Array.isArray(raw?.entries) ? raw.entries : [];
+  } catch {
+    return [];
+  }
+}
+
+export function recordDailyUsage(dataDir: string, entries: CoopDailyUsageEntry[]): void {
+  if (!entries.length) return;
+  const list = loadDailyUsage(dataDir);
+  for (const e of entries) {
+    if (!e || !e.opId || !e.saveInstanceId || !e.serviceDate || !e.bucket) continue;
+    const idx = list.findIndex((x) => x.opId === e.opId && x.bucket === e.bucket);
+    if (idx >= 0) list[idx] = e;
+    else list.push(e);
+  }
+  const trimmed = list.slice(-1000);
+  const fp = join(dataDir, COOP_DAILY_USAGE_FILE);
+  mkdirSync(dirname(fp), { recursive: true });
+  writeFileAtomic(fp, JSON.stringify({ protocolVersion: 2, schemaVersion: 1, updatedAtMs: Date.now(), entries: trimmed }, null, 2));
+}
+
+export function pruneDailyUsage(dataDir: string, terminalOpIds: Iterable<string>): void {
+  const dead = new Set(terminalOpIds);
+  if (!dead.size) return;
+  const list = loadDailyUsage(dataDir);
+  const next = list.filter((e) => !dead.has(e.opId));
+  if (next.length === list.length) return;
+  const fp = join(dataDir, COOP_DAILY_USAGE_FILE);
+  mkdirSync(dirname(fp), { recursive: true });
+  writeFileAtomic(fp, JSON.stringify({ protocolVersion: 2, schemaVersion: 1, updatedAtMs: Date.now(), entries: next }, null, 2));
+}
+
+/** 找出单条即超过批上限（无法安全上传、触发 413 风险）的回执。 */
+export function findOversizedCoopReceipts(
+  receipts: readonly CoopReceiptInput[],
+  basePayload: Record<string, unknown> = {},
+  maxBytes: number = COOP_UPLOAD_MAX_BYTES,
+): CoopReceiptInput[] {
+  const cap = Math.max(4096, Math.min(COOP_UPLOAD_MAX_BYTES, maxBytes));
+  const baseOverhead = Buffer.byteLength(JSON.stringify({ ...basePayload, receipts: [] }), 'utf8') + 64;
+  return receipts.filter((r) => baseOverhead + Buffer.byteLength(JSON.stringify(r), 'utf8') + 2 > cap);
+}
+
 /** 按 `<= 180 KiB` 切分待上传回执批次，防止触发本机 Hub 256 KiB HTTP 413。 */
 export function batchCoopReceiptsForUpload(
   receipts: readonly CoopReceiptInput[],
@@ -1035,14 +1313,28 @@ export function writeDuoCoopActionsFile(
     reconcileHoldReason?: string;
     ackedTicketIds?: string[];
     ackedSeqs?: number[];
+    ackedReceipts?: Array<{ ticketId: string; receiptSeq: number | null }>;
+    uploadError?: string;
     serviceDate?: string;
     updatedAtMs?: number;
   },
 ): string {
   const fp = join(dataDir, COOP_ACTIONS_FILE);
   mkdirSync(dirname(fp), { recursive: true });
-  const ackedTicketIds = Array.isArray(payload.ackedTicketIds) ? payload.ackedTicketIds : [];
-  const ackedSeqs = Array.isArray(payload.ackedSeqs) ? payload.ackedSeqs : [];
+  const rawPairs = Array.isArray(payload.ackedReceipts)
+    ? payload.ackedReceipts
+    : (Array.isArray(payload.ackedTicketIds) ? payload.ackedTicketIds : []).map((ticketId, idx) => ({
+        ticketId,
+        receiptSeq: Array.isArray(payload.ackedSeqs) ? (payload.ackedSeqs[idx] ?? null) : null,
+      }));
+  const ackedReceipts = rawPairs
+    .filter((p) => p && typeof p.ticketId === 'string' && p.ticketId)
+    .map((p) => ({
+      ticketId: p.ticketId,
+      receiptSeq: Number.isFinite(Number(p.receiptSeq)) && Number(p.receiptSeq) > 0 ? Number(p.receiptSeq) : null,
+    }));
+  const ackedTicketIds = ackedReceipts.map((p) => p.ticketId);
+  const ackedSeqs = ackedReceipts.map((p) => p.receiptSeq).filter((n): n is number => n !== null);
   writeFileAtomic(
     fp,
     JSON.stringify(
@@ -1057,11 +1349,12 @@ export function writeDuoCoopActionsFile(
         effectiveFloor: payload.effectiveFloor,
         reconcileHold: payload.reconcileHold,
         ...(payload.reconcileHoldReason ? { reconcileHoldReason: payload.reconcileHoldReason } : {}),
+        ...(payload.uploadError ? { uploadError: payload.uploadError } : {}),
         ...(payload.serviceDate ? { serviceDate: payload.serviceDate } : {}),
         /** 已由 Hub 确认落库的回执（Life 据此从发件箱逐票裁剪并维护稀疏水位） */
         ackedTicketIds,
         ackedSeqs,
-        ackedReceipts: ackedTicketIds.map((ticketId, idx) => ({ ticketId, receiptSeq: ackedSeqs[idx] ?? null })),
+        ackedReceipts,
         tickets: payload.tickets,
       },
       null,
@@ -1324,6 +1617,7 @@ export function initCoopTables(db: DatabaseSync): void {
       preauth_key TEXT,
       payload_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'PENDING',
+      delivered_at_ms INTEGER,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL
     );
@@ -1362,7 +1656,30 @@ export function initCoopTables(db: DatabaseSync): void {
       acked_at_ms INTEGER NOT NULL,
       PRIMARY KEY (save_instance_id, save_generation, receipt_seq)
     );
+
+    CREATE TABLE IF NOT EXISTS duo_coop_pending_sync (
+      pending_id TEXT PRIMARY KEY,
+      session_token TEXT NOT NULL,
+      pet_id TEXT NOT NULL,
+      save_instance_id TEXT NOT NULL,
+      save_generation INTEGER NOT NULL,
+      reported_state_seq INTEGER NOT NULL DEFAULT 0,
+      current_service_date TEXT,
+      receipts_json TEXT NOT NULL,
+      legacy_check_json TEXT,
+      now_ms INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      expires_at_ms INTEGER NOT NULL
+    );
   `);
+
+  // 旧库迁移：为既有 outbox 表补充首次投递时间列（用于区分“尚未投递的首执行票”与已投递待证票）
+  try {
+    const cols = db.prepare('PRAGMA table_info(duo_coop_stage_outbox)').all() as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === 'delivered_at_ms')) {
+      db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivered_at_ms INTEGER');
+    }
+  } catch { /* ignore */ }
 
   const now = Date.now();
   const metaRow = db.prepare('SELECT id FROM duo_hub_meta WHERE id = 1').get();
@@ -1497,6 +1814,9 @@ export class DuoCoopEngine {
     const lifeCapabilities = input.lifeCapabilities && typeof input.lifeCapabilities === 'object' ? input.lifeCapabilities : {};
     const saveInstanceId = String(input.saveInstanceId || '').trim();
     const saveGeneration = Number.isInteger(Number(input.saveGeneration)) ? Number(input.saveGeneration) : 0;
+    if (!saveInstanceId || saveGeneration < 1) {
+      throw new CoopError('COOP_SAVE_IDENTITY_MISSING', '登记会话必须携带稳定的 saveInstanceId 与 saveGeneration（>=1），禁止以空身份接入。', 400);
+    }
     const nowMs = input.nowMs ?? Date.now();
     const sessionToken = `cs_${randomBytes(24).toString('hex')}`;
 
@@ -1591,7 +1911,7 @@ export class DuoCoopEngine {
     return Boolean(row);
   }
 
-  /** 五方能力硬闸：Hub v2 + 双 Duo v2 + 双 Life v2 + 非同档（档代由调用方结合会话校验）。 */
+  /** 五方能力硬闸：Hub v2 + 双 Duo v2 + 双 Life v2 全能力位 + 当前投影仍为 v2 桥接（防热降级/基线替换）。 */
   private assertFivePartyCapabilities(
     initiatorSession: CoopHubSession,
     targetDuoId: string,
@@ -1604,17 +1924,67 @@ export class DuoCoopEngine {
     if (meta.protocolVersion < 2) {
       throw new CoopError('COOP_CAPABILITY_MISSING', '本机 Hub 协议版本低于 v2，禁止新建协作单。', 409);
     }
-    if (initiatorSession.duoProtocolVersion < 2 || Number(initiatorSession.lifeCapabilities?.coopProtocolVersion || 0) < 2) {
+    const capsComplete = (caps: CoopLifeCapabilities | undefined): boolean => Boolean(
+      Number(caps?.coopProtocolVersion || 0) >= 2
+      && caps?.supportsPreauth === true
+      && caps?.supportsDualTrackAuth === true
+      && caps?.supportsSaveFloor === true,
+    );
+    const readPet = (petId: string): Record<string, unknown> | null => {
+      try {
+        const row = this.db.prepare('SELECT json FROM pets WHERE pet_id = ?').get(petId) as { json?: string } | undefined;
+        return row?.json ? JSON.parse(row.json) as Record<string, unknown> : null;
+      } catch {
+        return null;
+      }
+    };
+    const initPet = readPet(initiatorSession.petId);
+    if (
+      initiatorSession.duoProtocolVersion < 2
+      || !capsComplete(initiatorSession.lifeCapabilities)
+      || initPet?.duoCoopV2 !== true
+    ) {
       throw new CoopError('COOP_INITIATOR_CAP_MISSING', '发起方 Duo 或 Life 尚未就绪 v2 协作能力。', 409);
     }
     const targetSession = this.getLatestSessionForPet(targetDuoId);
+    const targetPet = readPet(targetDuoId);
     if (
-      !targetSession ||
-      targetSession.duoProtocolVersion < 2 ||
-      Number(targetSession.lifeCapabilities?.coopProtocolVersion || 0) < 2
+      !targetSession
+      || targetSession.duoProtocolVersion < 2
+      || !capsComplete(targetSession.lifeCapabilities)
+      || targetPet?.duoCoopV2 !== true
     ) {
       throw new CoopError('COOP_TARGET_CAP_MISSING', '室友侧 Duo 或 Life 尚未就绪 v2 协作能力。', 409);
     }
+  }
+
+  private assertHelpPetCompanionEnabled(initiatorSession: CoopHubSession, targetDuoId: string): void {
+    if (initiatorSession.lifeCapabilities?.supportsHelpPet === false) {
+      throw new CoopError('COOP_CAPABILITY_MISSING', '发起方 Life 伴宠模块已关闭，禁止代照宠物。', 409);
+    }
+    const ts = this.getLatestSessionForPet(targetDuoId);
+    if (ts && ts.lifeCapabilities?.supportsHelpPet === false) {
+      throw new CoopError('COOP_CAPABILITY_MISSING', '目标方 Life 伴宠模块已关闭，禁止接受代照宠物。', 409);
+    }
+  }
+
+  /** 互助类首次执行硬守卫：双方同城、清醒、严格居家（以当前 Hub 投影为准）。 */
+  private assertHelpAvailabilityInTx(initiatorDuoId: string, targetDuoId: string, label: 'prepare' | 'create' | 'exec'): void {
+    const readPet = (petId: string): Record<string, unknown> | null => {
+      const row = this.db.prepare('SELECT json FROM pets WHERE pet_id = ?').get(petId) as { json?: string } | undefined;
+      if (!row?.json) return null;
+      try { return JSON.parse(row.json) as Record<string, unknown>; } catch { return null; }
+    };
+    const a = readPet(initiatorDuoId);
+    const b = readPet(targetDuoId);
+    if (!a || !b) throw new CoopError('COOP_TARGET_UNAVAILABLE', '互助双方投影未就绪，暂不能发起或执行互助协作。', 409);
+    const townOf = (p: Record<string, unknown>) => String(p.townId || '').trim() || String(p.lifeCity || '').trim().replace(/市$/, '');
+    const sameCity = Boolean(townOf(a)) && townOf(a) === townOf(b);
+    if (!sameCity) throw new CoopError('COOP_CITY_MISMATCH', '互助需要双方当前同城（以 Hub 投影城市为准）。', 409);
+    const homeAwake = (p: Record<string, unknown>) => p.atHome === true && p.isSleeping !== true && String(p.journeyPhase || '') !== 'traveling' && String(p.journeyPhase || '') !== 'staying';
+    if (!homeAwake(b)) throw new CoopError('COOP_TARGET_NOT_AT_HOME', '目标室友当前不满足严格居家且清醒，暂不能接受互助。', 409);
+    if (!homeAwake(a)) throw new CoopError('COOP_INITIATOR_NOT_AT_HOME', '发起方当前不满足严格居家且清醒，暂不能提供上门互助。', 409);
+    void label;
   }
 
   /** 查询当日活跃配额使用量，严格排除本单 `excludeOpId` 防止自阻！ */
@@ -1634,6 +2004,31 @@ export class DuoCoopEngine {
       )
       .get(saveInstanceId, saveGeneration, serviceDate, bucket, excludeOpId) as { s?: number } | undefined;
     return Number(r?.s ?? 0);
+  }
+
+  private externalUsageCount(
+    entries: CoopDailyUsageEntry[] | undefined,
+    saveId: string,
+    saveGen: number,
+    serviceDate: string,
+    bucket: string,
+    clientRequestId: string,
+  ): number {
+    if (!Array.isArray(entries) || !entries.length) return 0;
+    const meta = this.getHubMeta();
+    let sum = 0;
+    const seen = new Set<string>();
+    for (const e of entries) {
+      if (!e || typeof e !== 'object') continue;
+      if (e.originHubUuid && e.originHubUuid === meta.hubUuid) continue; // 本库自身已在 SQLite 统计，避免双计
+      if (e.saveInstanceId !== saveId || Number(e.saveGeneration) !== saveGen) continue;
+      if (e.serviceDate !== serviceDate || e.bucket !== bucket) continue;
+      if (e.opId && seen.has(e.opId + ':' + e.bucket)) continue;
+      if (e.opId) seen.add(e.opId + ':' + e.bucket);
+      sum += 1;
+    }
+    void clientRequestId;
+    return sum;
   }
 
   private reserveDailyLimit(
@@ -1722,8 +2117,15 @@ export class DuoCoopEngine {
     const hubSeenFloor = this.getHubSaveFloor(saveInstanceId, saveGeneration);
     const mergedLegacy = Math.max(0, Math.floor(Number(legacyFloorCheck?.mergedLegacyFloor) || 0));
     const missing = Array.isArray(legacyFloorCheck?.missingLegacyHubUuids) ? [...legacyFloorCheck!.missingLegacyHubUuids!] : [];
+    const needsRepair = Array.isArray(legacyFloorCheck?.needsRepairLegacyHubUuids) ? [...legacyFloorCheck!.needsRepairLegacyHubUuids!] : [];
+    const missingProof = !legacyFloorCheck;
     const legacyProofMissing = Boolean(
-      legacyFloorCheck && (!legacyFloorCheck.legacyProofComplete || legacyFloorCheck.hasPendingFloorUpdate || missing.length > 0),
+      missingProof
+      || legacyFloorCheck?.registryCorrupt
+      || !legacyFloorCheck?.legacyProofComplete
+      || legacyFloorCheck?.hasPendingFloorUpdate
+      || missing.length > 0
+      || needsRepair.length > 0,
     );
     if (mergedLegacy > 0 && !legacyProofMissing) {
       // 仅在证明已核验全部已知历史库下界时，才动态合并落本库（缺证隔离期间绝不采信未证下界）
@@ -1732,13 +2134,18 @@ export class DuoCoopEngine {
     const effectiveFloor = Math.max(hubSeenFloor, legacyProofMissing ? 0 : mergedLegacy);
 
     if (legacyProofMissing) {
+      const mergedMissing = [...missing, ...needsRepair].filter(Boolean);
       return {
         effectiveFloor,
         reconcileHold: true,
-        reconcileHoldReason: missing.length > 0
-          ? `历史库下界暂不可证（缺失库：${missing.join(', ')}），保持对账隔离。`
-          : '存在未完成的历史库水位写入，等待核对收敛。',
-        missingLegacyHubUuids: missing,
+        reconcileHoldReason: missingProof
+          ? '缺少历史库下界核验证明（legacyFloorCheck 缺省），一律对账隔离。'
+          : legacyFloorCheck?.registryCorrupt
+            ? '独立水位登记表损坏或被截断，拒绝按水位 0 放行，保持对账隔离。'
+            : mergedMissing.length > 0
+              ? `历史库下界暂不可证（缺失/待补写库：${[...new Set(mergedMissing)].join(', ')}），保持对账隔离。`
+              : '存在未完成的历史库水位写入，等待核对收敛。',
+        missingLegacyHubUuids: mergedMissing,
       };
     }
 
@@ -1855,6 +2262,7 @@ export class DuoCoopEngine {
     role: CoopExecutorRole;
     preauthKey: string;
     envelope: CoopPreauthEnvelope;
+    params?: Record<string, unknown>;
     preauthId?: string;
     opId?: string;
     createdAtMs: number;
@@ -1876,7 +2284,7 @@ export class DuoCoopEngine {
       roomGeneration: env.roomGeneration,
       leaseId: env.leaseId,
       actionType: env.actionType,
-      params: {},
+      params: params.params && typeof params.params === 'object' ? { ...params.params } : {},
       paramsHash: env.paramsHash,
       serviceDate: env.originDateKey,
       trustedAmountCents: env.trustedAmountCents,
@@ -1899,6 +2307,141 @@ export class DuoCoopEngine {
     return this.db
       .prepare('SELECT * FROM duo_coop_preauth_links WHERE preauth_key = ?')
       .get(preauthKey) as Record<string, unknown> | undefined;
+  }
+
+  private getOpPreauthLinksInTx(opId: string): Record<CoopExecutorRole, Record<string, unknown> | undefined> {
+    const rows = this.db.prepare('SELECT * FROM duo_coop_preauth_links WHERE op_id = ?').all(opId) as Array<Record<string, unknown>>;
+    return {
+      initiator: rows.find((r) => String(r.role) === 'initiator'),
+      target: rows.find((r) => String(r.role) === 'target'),
+    };
+  }
+
+  private bothPreauthsConfirmedInTx(opId: string): boolean {
+    const links = this.getOpPreauthLinksInTx(opId);
+    const ready = (l: Record<string, unknown> | undefined) => Boolean(
+      l && String(l.status) === 'PREAUTHED' && String(l.preauth_id || '').trim().length > 0,
+    );
+    return ready(links.initiator) && ready(links.target);
+  }
+
+  private opExecutionTicketExistsInTx(opId: string): boolean {
+    const row = this.db
+      .prepare("SELECT ticket_id FROM duo_coop_stage_outbox WHERE op_id = ? AND stage IN ('out','in','cancel_out','cancel_in','refund','reward') ORDER BY created_at_ms ASC LIMIT 1")
+      .get(opId) as { ticket_id?: string } | undefined;
+    return Boolean(row?.ticket_id);
+  }
+
+  private isPartyV2CapableInTx(duoId: string): boolean {
+    const capsComplete = (caps: CoopLifeCapabilities | undefined): boolean => Boolean(
+      Number(caps?.coopProtocolVersion || 0) >= 2
+      && caps?.supportsPreauth === true
+      && caps?.supportsDualTrackAuth === true
+      && caps?.supportsSaveFloor === true,
+    );
+    const petRow = this.db.prepare('SELECT json FROM pets WHERE pet_id = ?').get(duoId) as { json?: string } | undefined;
+    let petJson: Record<string, unknown> | null = null;
+    try { petJson = petRow?.json ? JSON.parse(petRow.json) as Record<string, unknown> : null; } catch { petJson = null; }
+    if (petJson?.duoCoopV2 !== true) return false;
+    const sess = this.getLatestSessionForPet(duoId);
+    return Boolean(sess && sess.duoProtocolVersion >= 2 && capsComplete(sess.lifeCapabilities));
+  }
+
+  /** 两侧不可变预占均确认（PREAUTHED 且非空 preauthId）且租约活跃、能力仍有效后才签发首次 out/in 执行票。 */
+  private issueInitialExecutionTicketInTx(op: CoopOpRecord, nowMs: number): CoopStageTicket | null {
+    if (op.state !== 'OUT_PENDING' && op.state !== 'IN_PENDING') return null;
+    if (!this.bothPreauthsConfirmedInTx(op.opId)) return null;
+    const isHelp = isHelpCoopAction(op.actionType);
+    const ticketId = isHelp ? `in_${op.opId}` : `out_${op.opId}`;
+    const existing = this.db.prepare('SELECT ticket_id FROM duo_coop_stage_outbox WHERE ticket_id = ?').get(ticketId) as { ticket_id?: string } | undefined;
+    if (existing?.ticket_id) return null;
+    if (!this.isPartyV2CapableInTx(op.initiatorDuoId) || !this.isPartyV2CapableInTx(op.targetDuoId)) {
+      this.transitionToVoidedInTx(op, 'capability_missing_before_first_execution', nowMs);
+      return null;
+    }
+    if (!this.isLeaseStillActive(op.leaseId, op.initiatorDuoId, op.targetDuoId)) {
+      this.transitionToVoidedInTx(op, 'lease_inactive_before_first_execution', nowMs);
+      return null;
+    }
+    if (isHelp) {
+      const row = this.getPreauthLinkRow(buildPreauthKey({
+        originHubUuid: op.originHubUuid,
+        sourceSaveInstanceId: op.sourceSaveInstanceId,
+        sourceSaveGeneration: op.sourceSaveGeneration,
+        clientRequestId: op.clientRequestId,
+        role: 'target',
+      }));
+      if (!row) return null;
+      const env = parseJsonSafe<CoopPreauthEnvelope | undefined>(row.envelope_json, undefined) ?? this.buildEnvelopeFromRow(row);
+      const ticket: CoopStageTicket = {
+        protocolVersion: 2,
+        schemaVersion: 1,
+        ticketId,
+        stage: 'in',
+        opId: op.opId,
+        originHubUuid: op.originHubUuid,
+        roomUuid: op.roomUuid,
+        roomGeneration: op.roomGeneration,
+        leaseId: op.leaseId,
+        actionType: op.actionType,
+        params: op.params,
+        paramsHash: op.paramsHash,
+        serviceDate: op.serviceDate,
+        helperRewardDate: op.helperRewardDate,
+        trustedAmountCents: 0,
+        executor: {
+          executorRole: 'target',
+          executorDuoId: op.targetDuoId,
+          executorSaveId: op.targetSaveId,
+          executorSaveGen: op.targetSaveGen,
+        },
+        preauthKey: String(row.preauth_key),
+        preauthId: String(row.preauth_id || ''),
+        preauthEnvelope: env,
+        deadlineMs: op.inDeadlineMs,
+        createdAtMs: nowMs,
+      };
+      this.enqueueStageTicketInTx(ticket);
+      return ticket;
+    }
+    const row = this.getPreauthLinkRow(buildPreauthKey({
+      originHubUuid: op.originHubUuid,
+      sourceSaveInstanceId: op.sourceSaveInstanceId,
+      sourceSaveGeneration: op.sourceSaveGeneration,
+      clientRequestId: op.clientRequestId,
+      role: 'initiator',
+    }));
+    if (!row) return null;
+    const env = parseJsonSafe<CoopPreauthEnvelope | undefined>(row.envelope_json, undefined) ?? this.buildEnvelopeFromRow(row);
+    const ticket: CoopStageTicket = {
+      protocolVersion: 2,
+      schemaVersion: 1,
+      ticketId,
+      stage: 'out',
+      opId: op.opId,
+      originHubUuid: op.originHubUuid,
+      roomUuid: op.roomUuid,
+      roomGeneration: op.roomGeneration,
+      leaseId: op.leaseId,
+      actionType: op.actionType,
+      params: op.params,
+      paramsHash: op.paramsHash,
+      serviceDate: op.serviceDate,
+      trustedAmountCents: op.trustedAmountCents,
+      executor: {
+        executorRole: 'initiator',
+        executorDuoId: op.initiatorDuoId,
+        executorSaveId: op.initiatorSaveId,
+        executorSaveGen: op.initiatorSaveGen,
+      },
+      preauthKey: String(row.preauth_key),
+      preauthId: String(row.preauth_id || ''),
+      preauthEnvelope: env,
+      deadlineMs: op.outDeadlineMs,
+      createdAtMs: nowMs,
+    };
+    this.enqueueStageTicketInTx(ticket);
+    return ticket;
   }
 
   private emitPreauthReleasesForOpInTx(op: CoopOpRecord, nowMs: number): void {
@@ -2081,15 +2624,16 @@ export class DuoCoopEngine {
     const reqSave = typeof requestedSaveId === 'string' ? requestedSaveId.trim() : '';
     const sessGen = Number.isInteger(Number(sess.saveGeneration)) ? Number(sess.saveGeneration) : 0;
     const reqGen = Number.isInteger(Number(requestedSaveGen)) ? Number(requestedSaveGen) : 0;
-    if (sessSave && reqSave && sessSave !== reqSave) {
+    if (!sessSave || sessGen < 1) {
+      throw new CoopError('COOP_SAVE_IDENTITY_MISSING', `${label} 会话缺少稳定存档身份（禁止空身份参与新协作）。`, 409);
+    }
+    if (reqSave && sessSave !== reqSave) {
       throw new CoopError('COOP_SAVE_GEN_MISMATCH', `${label} 请求档代与会话登记档代不一致（同 ID 异代禁止代封/代领）。`, 409);
     }
-    if (sessSave && reqSave && sessSave === reqSave && reqGen !== sessGen) {
+    if (reqSave && reqSave === sessSave && reqGen !== sessGen) {
       throw new CoopError('COOP_SAVE_GEN_MISMATCH', `${label} 请求档代代次与会话登记不一致。`, 409);
     }
-    const saveId = sessSave || reqSave;
-    if (!saveId) throw new CoopError('COOP_SAVE_IDENTITY_MISSING', `${label} 缺少稳定存档身份。`, 400);
-    return { saveId, saveGen: sessSave ? sessGen : reqGen };
+    return { saveId: sessSave, saveGen: sessGen };
   }
 
   /**
@@ -2193,16 +2737,19 @@ export class DuoCoopEngine {
         throw new CoopError('COOP_CROSS_DAY_EXPIRED', `原请求日期（${serviceDate}）已跨日（当前 ${req.currentServiceDate}），拒绝跨日首次预占。`, 409);
       }
 
-      if (req.reportedStateSeq !== undefined || req.legacyFloorCheck !== undefined) {
+      {
         const floorEval = this.evaluateEffectiveFloorInTx(
           initiatorSave.saveId,
           initiatorSave.saveGen,
-          req.reportedStateSeq ?? Number.MAX_SAFE_INTEGER,
+          req.reportedStateSeq ?? 0,
           req.legacyFloorCheck,
           nowMs,
         );
         if (floorEval.reconcileHold) {
-          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档水位待核对，暂禁预占/建单。', 409);
+          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档/历史库水位待核对，暂禁预占/建单。', 409);
+        }
+        if ((req.reportedStateSeq ?? -1) < 0) {
+          throw new CoopError('COOP_RECONCILE_HOLD', '缺少经核验的同档主档序号，暂禁预占。', 409);
         }
       }
 
@@ -2211,6 +2758,10 @@ export class DuoCoopEngine {
         throw new CoopError('COOP_NO_ACTIVE_LEASE', '当前双方无生效中的合租合约（ACTIVE），无法发起同居协作。', 409);
       }
       this.assertFivePartyCapabilities(session, targetDuoId, initiatorSave.saveId, initiatorSave.saveGen, '', 0);
+      if (isHelpCoopAction(req.actionType) || req.actionType === 'share_meal') {
+        this.assertHelpAvailabilityInTx(initiatorDuoId, targetDuoId, 'prepare');
+      }
+      if (req.actionType === 'help_pet') this.assertHelpPetCompanionEnabled(session, targetDuoId);
       const targetSession = this.getLatestSessionForPet(targetDuoId)!;
       const targetSave = this.resolvePartySaveIdentity(targetSession, '', 0, '目标方');
 
@@ -2266,6 +2817,7 @@ export class DuoCoopEngine {
               role,
               preauthKey: slots[role].preauthKey,
               envelope: env,
+              params,
               preauthId: slots[role].preauthId,
               createdAtMs: nowMs,
             }));
@@ -2301,6 +2853,7 @@ export class DuoCoopEngine {
           role,
           preauthKey: slots[role].preauthKey,
           envelope: env,
+          params,
           createdAtMs: nowMs,
         }));
       }
@@ -2385,17 +2938,20 @@ export class DuoCoopEngine {
         throw new CoopError('COOP_INVALID_TARGET', '目标室友 petId 无效。', 400);
       }
 
-      // 4) 若携带水位核对，先验动态高水位（缺证或回退拦截建单）
-      if (req.reportedStateSeq !== undefined || req.legacyFloorCheck !== undefined) {
+      // 4) 缺省证明/缺证或回退一律拦截建单；主档序号使用经核验的 guard 值
+      {
         const floorEval = this.evaluateEffectiveFloorInTx(
           initiatorSave.saveId,
           initiatorSave.saveGen,
-          req.reportedStateSeq ?? Number.MAX_SAFE_INTEGER,
+          req.reportedStateSeq ?? 0,
           req.legacyFloorCheck,
           nowMs,
         );
         if (floorEval.reconcileHold) {
-          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档水位待核对，暂禁新建协作单。', 409);
+          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档/历史库水位待核对，暂禁新建协作单。', 409);
+        }
+        if ((req.reportedStateSeq ?? -1) < 0) {
+          throw new CoopError('COOP_RECONCILE_HOLD', '缺少经核验的同档主档序号，暂禁新建协作单。', 409);
         }
       }
 
@@ -2404,7 +2960,7 @@ export class DuoCoopEngine {
         throw new CoopError('COOP_NO_ACTIVE_LEASE', '当前双方无生效中的合租合约（ACTIVE），无法发起同居协作。', 409);
       }
 
-      // 5) 五方能力硬闸
+      // 5) 五方能力硬闸 + 互助同城清醒居家
       this.assertFivePartyCapabilities(
         session,
         targetDuoId,
@@ -2413,11 +2969,23 @@ export class DuoCoopEngine {
         '',
         0,
       );
+      if (isHelpCoopAction(req.actionType) || req.actionType === 'share_meal') {
+        this.assertHelpAvailabilityInTx(initiatorDuoId, targetDuoId, 'create');
+      }
+      if (req.actionType === 'help_pet') this.assertHelpPetCompanionEnabled(session, targetDuoId);
       const targetSession = this.getLatestSessionForPet(targetDuoId)!;
       const targetSave = this.resolvePartySaveIdentity(targetSession, req.targetSaveId, req.targetSaveGen, '目标方');
       if (initiatorSave.saveId === targetSave.saveId && initiatorSave.saveGen === targetSave.saveGen) {
         throw new CoopError('COOP_SAME_SAVE_FORBIDDEN', '发起方与目标方为同一存档代次，禁止自协作。', 409);
       }
+      const targetPetRow = this.db.prepare('SELECT json FROM pets WHERE pet_id = ?').get(targetDuoId) as { json?: string } | undefined;
+      let targetServiceDate = serviceDate;
+      try {
+        const tp = targetPetRow?.json ? JSON.parse(targetPetRow.json) as Record<string, unknown> : null;
+        const cand = typeof tp?.serviceDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tp.serviceDate) ? tp.serviceDate : '';
+        if (cand) targetServiceDate = cand;
+        else if (typeof req.targetServiceDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.targetServiceDate)) targetServiceDate = req.targetServiceDate;
+      } catch { /* use initiator serviceDate fallback */ }
 
       // 6) 验双端预占信封与当前 ACTIVE 租约/双方完全一致（换租绝不允许把原预占转给新室友）
       const envExpected = {
@@ -2467,57 +3035,94 @@ export class DuoCoopEngine {
         initiator: req.initiatorPreauth,
         target: req.targetPreauth,
       };
+      if (!suppliedPreauths.initiator || !suppliedPreauths.target) {
+        throw new CoopError('COOP_PREAUTH_REQUIRED', '建单必须同时提交双端不可变预占信封（initiatorPreauth + targetPreauth）。', 409);
+      }
       for (const role of ['initiator', 'target'] as const) {
-        const supplied = suppliedPreauths[role];
-        if (supplied) this.validatePreauthEnvelopeMatches(supplied, role, envExpected);
+        const supplied = suppliedPreauths[role]!;
+        const suppliedId = typeof supplied.preauthId === 'string' ? supplied.preauthId.trim() : '';
+        if (!suppliedId) {
+          throw new CoopError('COOP_PREAUTH_NOT_CONFIRMED', `${role} 预占尚未获得原档真实肯定回执（preauthId 为空），禁止建单。`, 409);
+        }
+        this.validatePreauthEnvelopeMatches(supplied, role, envExpected);
+        const preauthKey = buildPreauthKey({
+          originHubUuid: meta.hubUuid,
+          sourceSaveInstanceId: initiatorSave.saveId,
+          sourceSaveGeneration: initiatorSave.saveGen,
+          clientRequestId,
+          role,
+        });
+        const link = this.getPreauthLinkRow(preauthKey);
+        if (!link) throw new CoopError('COOP_PREAUTH_NOT_CONFIRMED', `${role} 预占映射不存在，禁止无预占建单。`, 409);
+        if (link.op_id) throw new CoopError('COOP_PREAUTH_CONFLICT', `${role} 预占已绑定其他协作单，禁止重复建单。`, 409);
+        if (String(link.role) !== role) throw new CoopError('COOP_PREAUTH_OWNER_MISMATCH', `${role} 预占角色不匹配。`, 409);
+        if (String(link.status) !== 'PREAUTHED' || !String(link.preauth_id || '').trim()) {
+          throw new CoopError('COOP_PREAUTH_NOT_CONFIRMED', `${role} 预占尚未确认（${String(link.status || '')}），禁止建单。`, 409);
+        }
+        if (String(link.preauth_id) !== suppliedId) {
+          throw new CoopError('COOP_PREAUTH_ID_CONFLICT', `${role} 建单提交的 preauthId 与原档确认回执不一致。`, 409);
+        }
+        const expDuo = role === 'initiator' ? initiatorDuoId : targetDuoId;
+        const expSave = role === 'initiator' ? initiatorSave.saveId : targetSave.saveId;
+        const expGen = role === 'initiator' ? initiatorSave.saveGen : targetSave.saveGen;
+        if (
+          String(link.executor_duo_id) !== expDuo
+          || String(link.executor_save_id) !== expSave
+          || Number(link.executor_save_gen) !== expGen
+        ) {
+          throw new CoopError('COOP_PREAUTH_OWNER_MISMATCH', `${role} 预占执行者与原档/参与者不一致，禁止建单。`, 409);
+        }
+        const storedEnv = parseJsonSafe<CoopPreauthEnvelope | undefined>(link.envelope_json, undefined)
+          ?? this.buildEnvelopeFromRow(link);
+        if (stableCanonicalJson(storedEnv) !== stableCanonicalJson(supplied.envelope)) {
+          throw new CoopError('COOP_PREAUTH_CONFLICT', `${role} 建单信封与原预占信封不一致（换租/改金额/改收件人），硬拒绝。`, 409);
+        }
       }
 
       const opId = `coop_${randomUUID().slice(0, 12)}`;
 
-      // 7) 双方日额权威核验（按稳定档代 + Life serviceDate，排除本单防自阻；帮手 3 奖满绝不拦截合法实工！）
-      const quotasToReserve: Array<{ saveId: string; saveGen: number; bucket: string }> = [];
-      if (req.actionType === 'share_meal') {
-        if (this.getDailyUsageExcludingOp(targetSave.saveId, targetSave.saveGen, serviceDate, 'share_meal_in', opId) >= 2) {
-          throw new CoopError('COOP_DAILY_LIMIT', '目标方今日拼桌社交已达上限（2 次/日）。', 429);
-        }
-        quotasToReserve.push({ saveId: targetSave.saveId, saveGen: targetSave.saveGen, bucket: 'share_meal_in' });
-      } else if (req.actionType === 'care_sick') {
-        if (this.getDailyUsageExcludingOp(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'care_sick_out', opId) >= 2) {
+      // 7) 双方日额权威核验（按各主体稳定档代 + 各自服务日；排除本单防自阻；拼桌第 3 餐仍可吃仅 Life 停社交增益）
+      const quotasToReserve: Array<{ saveId: string; saveGen: number; serviceDate: string; bucket: string }> = [];
+      const usageOf = (saveId: string, saveGen: number, date: string, bucket: string) =>
+        this.getDailyUsageExcludingOp(saveId, saveGen, date, bucket, opId)
+        + this.externalUsageCount(req.externalDailyUsage, saveId, saveGen, date, bucket, clientRequestId);
+      if (req.actionType === 'care_sick') {
+        if (usageOf(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'care_sick_out') >= 2) {
           throw new CoopError('COOP_DAILY_LIMIT', '发起方今日生病照料已达上限（2 次/日）。', 429);
         }
-        if (this.getDailyUsageExcludingOp(targetSave.saveId, targetSave.saveGen, serviceDate, 'care_sick_in', opId) >= 1) {
+        if (usageOf(targetSave.saveId, targetSave.saveGen, targetServiceDate, 'care_sick_in') >= 1) {
           throw new CoopError('COOP_DAILY_LIMIT', '目标方今日已接受过生病照料（1 次/日）。', 429);
         }
         quotasToReserve.push(
-          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, bucket: 'care_sick_out' },
-          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, bucket: 'care_sick_in' },
+          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, serviceDate, bucket: 'care_sick_out' },
+          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, serviceDate: targetServiceDate, bucket: 'care_sick_in' },
         );
       } else if (req.actionType === 'gift_roommate') {
-        if (this.getDailyUsageExcludingOp(targetSave.saveId, targetSave.saveGen, serviceDate, 'gift_roommate_in', opId) >= 1) {
+        if (usageOf(targetSave.saveId, targetSave.saveGen, targetServiceDate, 'gift_roommate_in') >= 1) {
           throw new CoopError('COOP_DAILY_LIMIT', '目标方今日已收过同居赠礼（1 次/日）。', 429);
         }
-        quotasToReserve.push({ saveId: targetSave.saveId, saveGen: targetSave.saveGen, bucket: 'gift_roommate_in' });
+        quotasToReserve.push({ saveId: targetSave.saveId, saveGen: targetSave.saveGen, serviceDate: targetServiceDate, bucket: 'gift_roommate_in' });
       } else if (req.actionType === 'help_farm') {
-        if (this.getDailyUsageExcludingOp(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'help_farm_out', opId) >= 2) {
+        if (usageOf(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'help_farm_out') >= 2) {
           throw new CoopError('COOP_DAILY_LIMIT', '发起方今日帮浇水已达上限（2 次/日）。', 429);
         }
-        if (this.getDailyUsageExcludingOp(targetSave.saveId, targetSave.saveGen, serviceDate, 'help_farm_in', opId) >= 2) {
+        if (usageOf(targetSave.saveId, targetSave.saveGen, targetServiceDate, 'help_farm_in') >= 2) {
           throw new CoopError('COOP_DAILY_LIMIT', '目标方今日接受帮浇水已达上限（2 次/日）。', 429);
         }
         quotasToReserve.push(
-          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, bucket: 'help_farm_out' },
-          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, bucket: 'help_farm_in' },
+          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, serviceDate, bucket: 'help_farm_out' },
+          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, serviceDate: targetServiceDate, bucket: 'help_farm_in' },
         );
       } else if (req.actionType === 'help_pet') {
-        if (this.getDailyUsageExcludingOp(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'help_pet_out', opId) >= 2) {
+        if (usageOf(initiatorSave.saveId, initiatorSave.saveGen, serviceDate, 'help_pet_out') >= 2) {
           throw new CoopError('COOP_DAILY_LIMIT', '发起方今日代照宠已达上限（2 次/日）。', 429);
         }
-        if (this.getDailyUsageExcludingOp(targetSave.saveId, targetSave.saveGen, serviceDate, 'help_pet_in', opId) >= 2) {
+        if (usageOf(targetSave.saveId, targetSave.saveGen, targetServiceDate, 'help_pet_in') >= 2) {
           throw new CoopError('COOP_DAILY_LIMIT', '目标方今日接受代照宠已达上限（2 次/日）。', 429);
         }
         quotasToReserve.push(
-          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, bucket: 'help_pet_out' },
-          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, bucket: 'help_pet_in' },
+          { saveId: initiatorSave.saveId, saveGen: initiatorSave.saveGen, serviceDate, bucket: 'help_pet_out' },
+          { saveId: targetSave.saveId, saveGen: targetSave.saveGen, serviceDate: targetServiceDate, bucket: 'help_pet_in' },
         );
       }
 
@@ -2595,11 +3200,14 @@ export class DuoCoopEngine {
           }
         }
         const priorPreauthId = String(existingLink?.preauth_id || '');
+        if (supplied?.preauthId && priorPreauthId && supplied.preauthId !== priorPreauthId) {
+          throw new CoopError('PREAUTH_CONFLICT', `${role} 建单提交的 preauthId 与原预占不一致。`, 409);
+        }
         const preauthId = supplied?.preauthId || priorPreauthId;
         const execDuo = role === 'initiator' ? initiatorDuoId : targetDuoId;
         const execSave = role === 'initiator' ? initiatorSave.saveId : targetSave.saveId;
         const execGen = role === 'initiator' ? initiatorSave.saveGen : targetSave.saveGen;
-        const nextStatus = existingLink && String(existingLink.status) === 'PREAUTHED' ? 'PREAUTHED' : 'PREAUTH_PENDING';
+        const nextStatus = existingLink && String(existingLink.status) === 'PREAUTHED' && priorPreauthId ? 'PREAUTHED' : 'PREAUTH_PENDING';
         this.db
           .prepare(
             `INSERT INTO duo_coop_preauth_links (
@@ -2609,8 +3217,8 @@ export class DuoCoopEngine {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(preauth_key) DO UPDATE SET
               op_id = excluded.op_id,
-              preauth_id = CASE WHEN excluded.preauth_id != '' THEN excluded.preauth_id ELSE duo_coop_preauth_links.preauth_id END,
-              status = CASE WHEN duo_coop_preauth_links.status = 'PREAUTHED' THEN 'PREAUTHED' ELSE 'PREAUTH_PENDING' END,
+              preauth_id = CASE WHEN duo_coop_preauth_links.preauth_id != '' THEN duo_coop_preauth_links.preauth_id WHEN excluded.preauth_id != '' THEN excluded.preauth_id ELSE '' END,
+              status = CASE WHEN duo_coop_preauth_links.status = 'PREAUTHED' AND duo_coop_preauth_links.preauth_id != '' THEN 'PREAUTHED' ELSE 'PREAUTH_PENDING' END,
               updated_at_ms = excluded.updated_at_ms`,
           )
           .run(
@@ -2633,12 +3241,17 @@ export class DuoCoopEngine {
             nowMs,
             nowMs,
           );
+        // 把已有 preauth_spend 票绑定到本单，冻结隔离时可按 opId 一并拦截
+        this.db
+          .prepare("UPDATE duo_coop_stage_outbox SET op_id = ? WHERE stage = 'preauth_spend' AND preauth_key = ? AND op_id IS NULL")
+          .run(opId, preauthKey);
         if (nextStatus !== 'PREAUTHED') {
           // 预占票 createdAtMs 早于 out/in 票，保证文件桥投递顺序为先预占后执行
           this.ensurePreauthSpendTicketInTx({
             role,
             preauthKey,
             envelope: env,
+            params,
             preauthId: preauthId || undefined,
             opId,
             createdAtMs: Math.max(0, nowMs - 1),
@@ -2647,76 +3260,18 @@ export class DuoCoopEngine {
         boundLinks[role] = { preauthKey, preauthId, envelope: env, status: nextStatus };
       }
 
-      // 9) 写入日额占位
+      // 9) 写入日额占位（各主体按各自权威服务日）
       for (const q of quotasToReserve) {
-        this.reserveDailyLimit(q.saveId, q.saveGen, serviceDate, q.bucket, opId, nowMs, 1);
+        this.reserveDailyLimit(q.saveId, q.saveGen, q.serviceDate, q.bucket, opId, nowMs, 1);
       }
 
-      // 10) 签发首张执行票（携带角色预占键/信封供 Life 校验归属与首次执行）
+      // 10) 仅当两侧不可变预占均确认后才签发首张执行票（携带角色预占键/信封）
       const op = this.getOpByIdInTx(opId)!;
-      if (isHelp) {
-        const tLink = boundLinks.target;
-        this.enqueueStageTicketInTx({
-          protocolVersion: 2,
-          schemaVersion: 1,
-          ticketId: `in_${opId}`,
-          stage: 'in',
-          opId,
-          originHubUuid: op.originHubUuid,
-          roomUuid: op.roomUuid,
-          roomGeneration: op.roomGeneration,
-          leaseId: op.leaseId,
-          actionType: op.actionType,
-          params: op.params,
-          paramsHash: op.paramsHash,
-          serviceDate: op.serviceDate,
-          helperRewardDate: op.helperRewardDate,
-          trustedAmountCents: 0,
-          executor: {
-            executorRole: 'target',
-            executorDuoId: op.targetDuoId,
-            executorSaveId: op.targetSaveId,
-            executorSaveGen: op.targetSaveGen,
-          },
-          preauthKey: tLink.preauthKey,
-          ...(tLink.preauthId ? { preauthId: tLink.preauthId } : {}),
-          preauthEnvelope: tLink.envelope,
-          deadlineMs: op.inDeadlineMs,
-          createdAtMs: nowMs,
-        });
-      } else {
-        const iLink = boundLinks.initiator;
-        this.enqueueStageTicketInTx({
-          protocolVersion: 2,
-          schemaVersion: 1,
-          ticketId: `out_${opId}`,
-          stage: 'out',
-          opId,
-          originHubUuid: op.originHubUuid,
-          roomUuid: op.roomUuid,
-          roomGeneration: op.roomGeneration,
-          leaseId: op.leaseId,
-          actionType: op.actionType,
-          params: op.params,
-          paramsHash: op.paramsHash,
-          serviceDate: op.serviceDate,
-          trustedAmountCents: op.trustedAmountCents,
-          executor: {
-            executorRole: 'initiator',
-            executorDuoId: op.initiatorDuoId,
-            executorSaveId: op.initiatorSaveId,
-            executorSaveGen: op.initiatorSaveGen,
-          },
-          preauthKey: iLink.preauthKey,
-          ...(iLink.preauthId ? { preauthId: iLink.preauthId } : {}),
-          preauthEnvelope: iLink.envelope,
-          deadlineMs: op.outDeadlineMs,
-          createdAtMs: nowMs,
-        });
-      }
+      this.issueInitialExecutionTicketInTx(op, nowMs);
+      const opAfter = this.getOpByIdInTx(opId)!;
 
       return {
-        op,
+        op: opAfter,
         created: true,
         tickets: this.listPendingTicketsForOpInTx(opId),
       };
@@ -2781,26 +3336,32 @@ export class DuoCoopEngine {
         };
       }
 
-      if (session.petId !== req.initiatorDuoId && session.petId !== req.targetDuoId) {
-        throw new CoopError('COOP_FORBIDDEN', '仅协作双方当事人可封键未建单请求。', 403);
+      if (session.petId !== req.initiatorDuoId) {
+        throw new CoopError('COOP_FORBIDDEN', '仅发起方本人同代会话可封键未建单请求。', 403);
       }
-      if (session.petId === req.initiatorDuoId) {
-        const sessSave = String(session.saveInstanceId || '').trim();
-        if (sessSave && sessSave !== req.sourceSaveInstanceId) {
-          throw new CoopError('COOP_SAVE_GEN_MISMATCH', '封键请求的发起档代与会话不一致。', 409);
-        }
+      if (
+        !session.saveInstanceId
+        || session.saveInstanceId !== req.sourceSaveInstanceId
+        || session.saveGeneration !== req.sourceSaveGeneration
+        || req.initiatorSaveId !== req.sourceSaveInstanceId
+        || req.initiatorSaveGen !== req.sourceSaveGeneration
+      ) {
+        throw new CoopError('COOP_SAVE_GEN_MISMATCH', '封键请求的发起档代/代次与会话或原信封不一致（同 ID 异代禁止封键）。', 409);
       }
       // 缺证/水位回退时严禁封票（但已封键的幂等回放已在上面放行）
-      if (req.reportedStateSeq !== undefined || req.legacyFloorCheck !== undefined) {
+      {
         const floorEval = this.evaluateEffectiveFloorInTx(
           req.sourceSaveInstanceId,
           req.sourceSaveGeneration,
-          req.reportedStateSeq ?? Number.MAX_SAFE_INTEGER,
+          req.reportedStateSeq ?? 0,
           req.legacyFloorCheck,
           nowMs,
         );
         if (floorEval.reconcileHold) {
-          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档水位待核对，暂禁封票。', 409);
+          throw new CoopError('COOP_RECONCILE_HOLD', floorEval.reconcileHoldReason || '主档/历史库水位待核对，暂禁封票。', 409);
+        }
+        if ((req.reportedStateSeq ?? -1) < 0) {
+          throw new CoopError('COOP_RECONCILE_HOLD', '缺少经核验的同档主档序号，暂禁封票。', 409);
         }
       }
 
@@ -3006,6 +3567,13 @@ export class DuoCoopEngine {
       if (op.initiatorDuoId !== session.petId) {
         throw new CoopError('COOP_FORBIDDEN', '仅发起方可撤销待扣款协作单。', 403);
       }
+      if (
+        !session.saveInstanceId
+        || session.saveInstanceId !== op.initiatorSaveId
+        || session.saveGeneration !== op.initiatorSaveGen
+      ) {
+        throw new CoopError('COOP_SAVE_GEN_MISMATCH', '同 ID 异代会话禁止撤销原档代协作单。', 409);
+      }
       if (op.state !== 'OUT_PENDING') {
         throw new CoopError('COOP_INVALID_TRANSITION', `当前状态 ${op.state} 不允许进入 OUT_CANCEL_PENDING。`, 409);
       }
@@ -3090,24 +3658,42 @@ export class DuoCoopEngine {
     });
   }
 
+  /** 写入源托管原件（仅首次；已存在时任何不同副本/摘要都拒绝，托管原件不可变）。 */
+  private storeSourceEscrowInTx(op: CoopOpRecord, escrowPayload: unknown, escrowDigest: unknown, nowMs: number): boolean {
+    if (!escrowPayload || typeof escrowPayload !== 'object' || Array.isArray(escrowPayload)) return false;
+    const digest = typeof escrowDigest === 'string' ? escrowDigest.trim() : '';
+    if (!digest) return false;
+    const payload = escrowPayload as Record<string, unknown>;
+    if (op.escrowPayload || op.escrowDigest) {
+      if (!op.escrowPayload || !op.escrowDigest) return false;
+      if (op.escrowDigest !== digest) return false;
+      return stableCanonicalJson(op.escrowPayload) === stableCanonicalJson(payload);
+    }
+    this.db
+      .prepare('UPDATE duo_coop_ops SET escrow_payload_json = ?, escrow_digest = ?, updated_at_ms = ? WHERE op_id = ?')
+      .run(JSON.stringify(payload), digest, nowMs, op.opId);
+    return true;
+  }
+
   private transitionToRefundPendingInTx(
     op: CoopOpRecord,
-    escrowPayload: Record<string, unknown> | null,
-    escrowDigest: string | null,
     targetProof: Record<string, unknown> | null,
     setInNeverPublished: boolean,
     nowMs: number,
   ): void {
-    const nextEscrow = escrowPayload ?? op.escrowPayload;
-    const nextDigest = escrowDigest ?? op.escrowDigest;
-    const nextProof = targetProof ?? op.targetProof;
+    // 铁律：退款只认发起端已持久化的源托管原件与摘要，绝不接受目标方随拒绝附带的载荷/摘要重建。
+    const fresh = this.getOpByIdInTx(op.opId) ?? op;
+    const nextEscrow = fresh.escrowPayload;
+    const nextDigest = fresh.escrowDigest;
+    if (!nextEscrow && !nextDigest) {
+      throw new CoopError('COOP_ESCROW_MISSING', '缺少源托管原件与摘要，禁止进入退款分支。', 409);
+    }
+    const nextProof = targetProof ?? fresh.targetProof;
     this.db
       .prepare(
         `UPDATE duo_coop_ops
          SET state = 'REFUND_PENDING',
              in_never_published = CASE WHEN ? = 1 THEN 1 ELSE in_never_published END,
-             escrow_payload_json = ?,
-             escrow_digest = ?,
              target_proof_json = ?,
              version = version + 1,
              updated_at_ms = ?
@@ -3115,33 +3701,31 @@ export class DuoCoopEngine {
       )
       .run(
         setInNeverPublished ? 1 : 0,
-        nextEscrow ? JSON.stringify(nextEscrow) : null,
-        nextDigest,
         nextProof ? JSON.stringify(nextProof) : null,
         nowMs,
-        op.opId,
+        fresh.opId,
       );
-    this.withdrawPendingTicketsInTx(op.opId, ['out', 'cancel_out', 'in', 'cancel_in'], nowMs);
+    this.withdrawPendingTicketsInTx(fresh.opId, ['out', 'cancel_out', 'in', 'cancel_in'], nowMs);
     this.enqueueStageTicketInTx({
       protocolVersion: 2,
       schemaVersion: 1,
-      ticketId: `ref_${op.opId}`,
+      ticketId: `ref_${fresh.opId}`,
       stage: 'refund',
-      opId: op.opId,
-      originHubUuid: op.originHubUuid,
-      roomUuid: op.roomUuid,
-      roomGeneration: op.roomGeneration,
-      leaseId: op.leaseId,
-      actionType: op.actionType,
-      params: op.params,
-      paramsHash: op.paramsHash,
-      serviceDate: op.serviceDate,
-      trustedAmountCents: op.trustedAmountCents,
+      opId: fresh.opId,
+      originHubUuid: fresh.originHubUuid,
+      roomUuid: fresh.roomUuid,
+      roomGeneration: fresh.roomGeneration,
+      leaseId: fresh.leaseId,
+      actionType: fresh.actionType,
+      params: fresh.params,
+      paramsHash: fresh.paramsHash,
+      serviceDate: fresh.serviceDate,
+      trustedAmountCents: fresh.trustedAmountCents,
       executor: {
         executorRole: 'initiator',
-        executorDuoId: op.initiatorDuoId,
-        executorSaveId: op.initiatorSaveId,
-        executorSaveGen: op.initiatorSaveGen,
+        executorDuoId: fresh.initiatorDuoId,
+        executorSaveId: fresh.initiatorSaveId,
+        executorSaveGen: fresh.initiatorSaveGen,
       },
       escrowPayload: nextEscrow,
       escrowDigest: nextDigest,
@@ -3199,26 +3783,28 @@ export class DuoCoopEngine {
 
     if (isTransfer) {
       if (isAppliedStatus) {
-        // 转移类必须归属与摘要一致（有源托管）；若双方均给出摘要必须严格一致
-        const rcDigest = receipt.escrowDigest ?? null;
-        if (op.escrowDigest && rcDigest && rcDigest !== op.escrowDigest) {
+        // 转移类必须归属与摘要一致（有源托管）：原件/摘要只认发起端 out 阶段固化的那份，绝不被回执覆盖
+        const rcDigest = typeof receipt.escrowDigest === 'string' ? receipt.escrowDigest.trim() : '';
+        if (!op.escrowDigest || !op.escrowPayload) {
+          return { acked: false, code: 'COOP_ESCROW_MISSING', reason: '缺少已固化的源托管原件与摘要，拒绝 APPLIED。' };
+        }
+        if (!rcDigest || rcDigest !== op.escrowDigest) {
           return { acked: false, code: 'COOP_ESCROW_DIGEST_MISMATCH', reason: '目标入账摘要与源托管摘要不一致，拒绝 APPLIED。' };
         }
-        const nextEscrow = receipt.escrowPayload ?? op.escrowPayload;
-        const nextDigest = rcDigest ?? op.escrowDigest;
-        // 转移类 `APPLIED`：撤 `in`/`cancel_in`，仅转移类下发可重投 `escrow_release`！
+        if (receipt.escrowPayload) {
+          if (!receipt.escrowPayload || stableCanonicalJson(receipt.escrowPayload) !== stableCanonicalJson(op.escrowPayload)) {
+            return { acked: false, code: 'COOP_ESCROW_MISMATCH', reason: '目标回执携带的托管原件与源托管不一致，拒绝 APPLIED。' };
+          }
+        }
         this.db
           .prepare(
             `UPDATE duo_coop_ops
              SET state = 'APPLIED', target_proof_json = ?,
-                 escrow_payload_json = ?, escrow_digest = ?,
                  terminal_reason = 'applied', version = version + 1, updated_at_ms = ?
              WHERE op_id = ?`,
           )
           .run(
             receipt.targetProof ? JSON.stringify(receipt.targetProof) : null,
-            nextEscrow ? JSON.stringify(nextEscrow) : null,
-            nextDigest,
             nowMs,
             op.opId,
           );
@@ -3244,16 +3830,14 @@ export class DuoCoopEngine {
             executorSaveId: op.initiatorSaveId,
             executorSaveGen: op.initiatorSaveGen,
           },
-          escrowDigest: nextDigest,
+          escrowDigest: op.escrowDigest,
           createdAtMs: nowMs,
         });
         return { acked: true };
       }
-      // 转移类目标拒收 / 封票：凭源扣+目标拒收证明进 `REFUND_PENDING`
+      // 转移类目标拒收 / 封票：凭源扣+目标拒收证明进 REFUND_PENDING（沿用已固化源托管，不采信目标载荷）
       this.transitionToRefundPendingInTx(
         op,
-        receipt.escrowPayload ?? null,
-        receipt.escrowDigest ?? null,
         receipt.targetProof ?? { status: receipt.status, reason: receipt.reason || 'target_rejected' },
         false,
         nowMs,
@@ -3261,11 +3845,11 @@ export class DuoCoopEngine {
       return { acked: true };
     }
 
-    // 互助类（help_farm / help_pet）：严禁发 `escrow_release`，严禁发 `refund`！
+    // 互助类（help_farm / help_pet）：严禁发 escrow_release，严禁发 refund！
     const workDoneCount = Math.max(0, Math.floor(Number(receipt.workDoneCount) || 0));
     if (isAppliedStatus && workDoneCount > 0) {
       this.withdrawPendingTicketsInTx(op.opId, ['in', 'cancel_in'], nowMs);
-      // 按原 `helperRewardDate` 核 3 奖（排除本单防自阻；奖满 3 不拦合法实工！）
+      // 按原 helperRewardDate 核 3 奖（排除本单防自阻；奖满 3 不拦合法实工！）
       const rewardUsed = this.getDailyUsageExcludingOp(
         op.initiatorSaveId,
         op.initiatorSaveGen,
@@ -3309,7 +3893,7 @@ export class DuoCoopEngine {
           createdAtMs: nowMs,
         });
       } else {
-        // 第 4 次合法实工：标 `rewardCapped` 直入 `APPLIED`，免发奖、不发 `escrow_release`
+        // 第 4 次合法实工：标 rewardCapped 直入 APPLIED，免发奖、不发 escrow_release
         this.db
           .prepare(
             `UPDATE duo_coop_ops
@@ -3323,7 +3907,7 @@ export class DuoCoopEngine {
       return { acked: true };
     }
 
-    // 互助拒收 / 封票 / 零实工（workDoneCount === 0）：进 `VOIDED`，释放双方原日互助额并向双端补投 `preauth_release`
+    // 互助拒收 / 封票 / 零实工（workDoneCount === 0）：进 VOIDED，释放双方原日互助额并向双端补投 preauth_release
     this.db
       .prepare('UPDATE duo_coop_ops SET work_done_count = 0, target_proof_json = ? WHERE op_id = ?')
       .run(receipt.targetProof ? JSON.stringify(receipt.targetProof) : null, op.opId);
@@ -3378,122 +3962,373 @@ export class DuoCoopEngine {
    * - 逐条校验双轨授权（同 ID 异代硬拒绝，退租后允许原单换新会话收敛）；
    * - 稀疏 ACK（只返回本批成功落库的 `ackedTicketIds` 与 `ackedSeqs`，如 ACK 1、3 必保留 2）。
    */
-  syncReceipts(session: CoopHubSession, req: CoopSyncRequest): CoopSyncResult {
+  private holdResult(session: CoopHubSession, reason: string, floor = 0, missing: string[] = [], meta?: CoopHubMeta): CoopSyncResult {
+    const hubMeta = meta ?? this.getHubMeta();
+    return {
+      ok: true,
+      reconcileHold: true,
+      reconcileHoldReason: reason,
+      effectiveFloor: floor,
+      missingLegacyHubUuids: missing,
+      ackedTicketIds: [],
+      ackedSeqs: [],
+      ackedReceipts: [],
+      rejectedReceipts: [],
+      tickets: [],
+      opsSummary: this.listOpsSummaryInTx(),
+      hubMeta,
+    };
+  }
+
+  private freezeOpsForFloorHoldInTx(
+    saveId: string,
+    saveGen: number,
+    reason: string,
+    evidence: Record<string, unknown>,
+    nowMs: number,
+  ): void {
+    const ops = this.db
+      .prepare(
+        `SELECT * FROM duo_coop_ops
+         WHERE state IN ('OUT_PENDING','OUT_CANCEL_PENDING','IN_PENDING','IN_CANCEL_PENDING','REFUND_PENDING','REWARD_PENDING')
+           AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))`,
+      )
+      .all(saveId, saveGen, saveId, saveGen) as Array<Record<string, unknown>>;
+    for (const r of ops) {
+      const op = rowToOp(r)!;
+      this.transitionToFrozenInTx(op, reason, { kind: 'floor_hold', saveInstanceId: saveId, saveGeneration: saveGen, ...evidence }, nowMs);
+    }
+  }
+
+  private enqueueInTicketForOpInTx(
+    op: CoopOpRecord,
+    inDeadline: number | null,
+    nowMs: number,
+    escrowPayload: Record<string, unknown> | null,
+    escrowDigest: string | null,
+  ): void {
+    const targetKey = buildPreauthKey({
+      originHubUuid: op.originHubUuid,
+      sourceSaveInstanceId: op.sourceSaveInstanceId,
+      sourceSaveGeneration: op.sourceSaveGeneration,
+      clientRequestId: op.clientRequestId,
+      role: 'target',
+    });
+    const row = this.getPreauthLinkRow(targetKey);
+    const env = row
+      ? (parseJsonSafe<CoopPreauthEnvelope | undefined>(row.envelope_json, undefined) ?? this.buildEnvelopeFromRow(row))
+      : undefined;
+    this.enqueueStageTicketInTx({
+      protocolVersion: 2,
+      schemaVersion: 1,
+      ticketId: `in_${op.opId}`,
+      stage: 'in',
+      opId: op.opId,
+      originHubUuid: op.originHubUuid,
+      roomUuid: op.roomUuid,
+      roomGeneration: op.roomGeneration,
+      leaseId: op.leaseId,
+      actionType: op.actionType,
+      params: op.params,
+      paramsHash: op.paramsHash,
+      serviceDate: op.serviceDate,
+      helperRewardDate: op.helperRewardDate,
+      trustedAmountCents: op.trustedAmountCents,
+      executor: {
+        executorRole: 'target',
+        executorDuoId: op.targetDuoId,
+        executorSaveId: op.targetSaveId,
+        executorSaveGen: op.targetSaveGen,
+      },
+      ...(row
+        ? {
+            preauthKey: String(row.preauth_key),
+            ...(row.preauth_id ? { preauthId: String(row.preauth_id) } : {}),
+          }
+        : {}),
+      ...(env ? { preauthEnvelope: env } : {}),
+      escrowPayload,
+      escrowDigest,
+      deadlineMs: inDeadline,
+      createdAtMs: nowMs,
+    });
+  }
+
+  /** 首次执行前已退租/失活/降级的未启动协作单：撤回预占票并作废释额，绝不再发首次执行票。 */
+  private voidUnexecutedInactiveLeaseOpsInTx(saveId: string, saveGen: number, nowMs: number): void {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM duo_coop_ops
+         WHERE state IN ('OUT_PENDING','IN_PENDING')
+           AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
+           AND NOT EXISTS (
+             SELECT 1 FROM duo_coop_stage_outbox o
+             WHERE o.op_id = duo_coop_ops.op_id AND o.stage IN ('out','in') AND o.delivered_at_ms IS NOT NULL
+           )`,
+      )
+      .all(saveId, saveGen, saveId, saveGen) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const op = rowToOp(r)!;
+      if (!this.isLeaseStillActive(op.leaseId, op.initiatorDuoId, op.targetDuoId)) {
+        this.transitionToVoidedInTx(op, 'lease_inactive_before_first_execution', nowMs);
+        continue;
+      }
+      if (!this.isPartyV2CapableInTx(op.initiatorDuoId) || !this.isPartyV2CapableInTx(op.targetDuoId)) {
+        this.transitionToVoidedInTx(op, 'capability_missing_before_first_execution', nowMs);
+      }
+    }
+  }
+
+  private handleLatePreauthDenialInTx(op: CoopOpRecord, _rc: CoopReceiptInput, nowMs: number): void {
+    const fresh = this.getOpByIdInTx(op.opId);
+    if (!fresh || COOP_TERMINAL_STATES.has(fresh.state) || fresh.state === 'FROZEN_RECONCILE') return;
+    if (fresh.state === 'REWARD_PENDING' || fresh.state === 'REFUND_PENDING' || fresh.state === 'IN_CANCEL_PENDING' || fresh.state === 'OUT_CANCEL_PENDING') return;
+    const execExists = this.opExecutionTicketExistsInTx(fresh.opId);
+    const hasEscrow = Boolean(fresh.escrowPayload || fresh.escrowDigest);
+    if (fresh.state === 'OUT_PENDING') {
+      if (!execExists) {
+        this.transitionToVoidedInTx(fresh, 'preauth_rejected', nowMs);
+      } else {
+        this.transitionToOutCancelPendingInTx(fresh, nowMs);
+      }
+      return;
+    }
+    if (fresh.state === 'IN_PENDING') {
+      if (execExists && fresh.inPublishedAtMs !== null) {
+        this.transitionToInCancelPendingInTx(fresh, nowMs);
+      } else if (hasEscrow) {
+        this.transitionToRefundPendingInTx(fresh, { reason: 'preauth_denied_with_escrow' }, true, nowMs);
+      } else {
+        this.transitionToVoidedInTx(fresh, 'preauth_rejected', nowMs);
+      }
+    }
+  }
+
+  /** 两阶段同步预览：在 SAVEPOINT 中试跑回执并回滚（不落状态/ACK/库水位），仅持久化待确认快照。 */
+  previewSync(session: CoopHubSession, req: CoopSyncRequest): CoopSyncResult {
     const nowMs = req.nowMs ?? Date.now();
-    const callerPetId = session.petId;
-    const saveId = String(req.saveInstanceId || session.saveInstanceId || '').trim();
-    const saveGen = Number.isInteger(Number(req.saveGeneration)) ? Number(req.saveGeneration) : session.saveGeneration;
-    const reportedSeq = Math.max(0, Math.floor(Number(req.reportedStateSeq) || 0));
-
+    const receipts = Array.isArray(req.receipts) ? req.receipts : [];
+    if (!receipts.length) return this.withTx(() => this.syncReceiptsApplyInTx(session, req, nowMs));
     return this.withTx(() => {
+      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE expires_at_ms < ?').run(nowMs);
+      this.db.exec('SAVEPOINT coop_preview;');
+      let res: CoopSyncResult;
+      try {
+        res = this.syncReceiptsApplyInTx(session, req, nowMs);
+      } catch (err) {
+        try { this.db.exec('ROLLBACK TO coop_preview; RELEASE coop_preview;'); } catch { /* ignore */ }
+        throw err;
+      }
+      this.db.exec('ROLLBACK TO coop_preview; RELEASE coop_preview;');
       const meta = this.getHubMeta();
-      // 刷新会话里的档代记录
-      if (saveId) {
-        this.db
-          .prepare('UPDATE duo_hub_sessions SET save_instance_id = ?, save_generation = ?, updated_at_ms = ? WHERE session_token = ?')
-          .run(saveId, saveGen, nowMs, session.sessionToken);
-      }
-
-      // 1) 每次同步实时评估动态合并高水位
-      const floorEval = this.evaluateEffectiveFloorInTx(saveId, saveGen, reportedSeq, req.legacyFloorCheck, nowMs);
-      if (floorEval.reconcileHold) {
-        // 铁律：reconcile_hold 严禁执行、封票、退款和推进 ACK！
-        // 将本档相关进行中的非终态单标记为 FROZEN_RECONCILE（保留原状态供恢复），但不退不封不推 ACK
-        if (saveId) {
-          const activeOps = this.db
-            .prepare(
-              `SELECT * FROM duo_coop_ops
-               WHERE state IN ('OUT_PENDING','OUT_CANCEL_PENDING','IN_PENDING','IN_CANCEL_PENDING','REFUND_PENDING','REWARD_PENDING')
-                 AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))`,
-            )
-            .all(saveId, saveGen, saveId, saveGen) as Array<Record<string, unknown>>;
-          for (const r of activeOps) {
-            this.transitionToFrozenInTx(rowToOp(r)!, floorEval.reconcileHoldReason || 'reconcile_hold', {
-              kind: 'floor_hold',
-              reportedSeq,
-              effectiveFloor: floorEval.effectiveFloor,
-              missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
-            }, nowMs);
-          }
+      if (res.reconcileHold) {
+        // 预览回滚了冻结操作；这里把回档隔离事实落盘，保证任何一方都无法继续推进该单
+        const saveId = String(req.saveInstanceId || session.saveInstanceId || '').trim();
+        const saveGen = Number.isInteger(Number(req.saveGeneration)) ? Number(req.saveGeneration) : Number(session.saveGeneration) || 0;
+        if (saveId && res.reconcileHoldReason) {
+          this.freezeOpsForFloorHoldInTx(saveId, saveGen, res.reconcileHoldReason, {
+            reason: res.reconcileHoldReason,
+            effectiveFloor: res.effectiveFloor,
+            missingLegacyHubUuids: res.missingLegacyHubUuids,
+          }, nowMs);
         }
-        return {
-          ok: true,
-          reconcileHold: true,
-          reconcileHoldReason: floorEval.reconcileHoldReason,
-          effectiveFloor: floorEval.effectiveFloor,
-          missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
-          ackedTicketIds: [],
-          ackedSeqs: [],
-          rejectedReceipts: [],
-          tickets: [], // hold 期间不下发任何可执行/封票/退款票！
-          opsSummary: this.listOpsSummaryInTx(),
-          hubMeta: meta,
-        };
+        return this.holdResult(session, res.reconcileHoldReason || 'reconcile_hold', res.effectiveFloor, res.missingLegacyHubUuids, meta);
       }
-
-      // 2) 若此前因 reconcile_hold 冻结的协作单如今水位已恢复，自动从 frozenFromState 恢复原分支继续收敛
-      if (saveId) {
-        this.recoverFrozenOpsForSaveInTx(saveId, saveGen, nowMs);
-      }
-
-      // 3) 推进超时扫描
-      this.tickTimeoutsInTx(nowMs);
-
-      const ackedTicketIds: string[] = [];
-      const ackedSeqs: number[] = [];
-      const rejectedReceipts: Array<{ ticketId: string; receiptSeq: number; code: string; reason: string }> = [];
-      const receipts = Array.isArray(req.receipts) ? req.receipts : [];
-
-      let maxAckedSeq = floorEval.effectiveFloor;
-
-      for (const rc of receipts) {
-        const res = this.processSingleReceiptInTx(callerPetId, saveId, saveGen, rc, nowMs);
-        if (res.acked) {
-          ackedTicketIds.push(rc.ticketId);
-          if (Number.isInteger(rc.receiptSeq) && rc.receiptSeq > 0) {
-            ackedSeqs.push(rc.receiptSeq);
-            this.db
-              .prepare(
-                'INSERT OR IGNORE INTO duo_coop_receipt_acks (save_instance_id, save_generation, receipt_seq, ticket_id, acked_at_ms) VALUES (?, ?, ?, ?, ?)',
-              )
-              .run(saveId, saveGen, rc.receiptSeq, rc.ticketId, nowMs);
-            if (rc.receiptSeq > maxAckedSeq) maxAckedSeq = rc.receiptSeq;
-          }
-        } else {
-          rejectedReceipts.push({
-            ticketId: rc.ticketId,
-            receiptSeq: rc.receiptSeq,
-            code: res.code || 'COOP_RECEIPT_REJECTED',
-            reason: res.reason || '回执未通过校验',
-          });
-        }
-      }
-
-      // 更新本库可见最高已确认序号（注意：迟结场景由外层按严格写序先落文件+库再回传 ACK）
-      const nextFloor = Math.max(floorEval.effectiveFloor, maxAckedSeq);
-      if (saveId && nextFloor > 0) {
-        this.upsertHubSaveFloorInTx(saveId, saveGen, nextFloor, meta.hubUuid, nowMs);
-      }
-
-      // 4) 查询该执行者所有待投递票据（含双轨授权的历史补偿/释放/销托管票）
-      const tickets = this.listPendingTicketsForExecutorInTx(callerPetId, saveId, saveGen);
-
+      const saveId = String(req.saveInstanceId || session.saveInstanceId || '').trim();
+      const saveGen = Number.isInteger(Number(req.saveGeneration)) ? Number(req.saveGeneration) : Number(session.saveGeneration) || 0;
+      const reportedSeq = Math.max(0, Math.floor(Number(req.reportedStateSeq) || 0));
+      const pendingId = `ps_${randomUUID()}`;
+      const expiresAtMs = nowMs + 120_000;
+      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE session_token = ?').run(session.sessionToken);
+      this.db.prepare(
+        `INSERT INTO duo_coop_pending_sync (
+          pending_id, session_token, pet_id, save_instance_id, save_generation, reported_state_seq,
+          current_service_date, receipts_json, legacy_check_json, now_ms, created_at_ms, expires_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        pendingId,
+        session.sessionToken,
+        session.petId,
+        saveId,
+        saveGen,
+        reportedSeq,
+        req.currentServiceDate ?? null,
+        JSON.stringify(receipts),
+        req.legacyFloorCheck ? JSON.stringify(req.legacyFloorCheck) : null,
+        nowMs,
+        nowMs,
+        expiresAtMs,
+      );
       return {
         ok: true,
         reconcileHold: false,
-        effectiveFloor: nextFloor,
+        effectiveFloor: res.effectiveFloor,
         missingLegacyHubUuids: [],
-        ackedTicketIds,
-        ackedSeqs,
-        rejectedReceipts,
-        tickets,
+        ackedTicketIds: [],
+        ackedSeqs: [],
+        ackedReceipts: [],
+        pendingAckId: pendingId,
+        rejectedReceipts: res.rejectedReceipts,
+        tickets: [],
         opsSummary: this.listOpsSummaryInTx(),
         hubMeta: meta,
       };
     });
   }
 
-  private recoverFrozenOpsForSaveInTx(saveId: string, saveGen: number, nowMs: number): void {
+  /** 两阶段同步确认：独立水位文件已确认后，由 Hub 在单一事务内落业务状态、ACK 与库水位。 */
+  confirmPendingSync(session: CoopHubSession, pendingAckId: string, req: CoopSyncRequest): CoopSyncResult {
+    const nowMs = req.nowMs ?? Date.now();
+    return this.withTx(() => {
+      const row = this.db.prepare('SELECT * FROM duo_coop_pending_sync WHERE pending_id = ?').get(pendingAckId) as Record<string, unknown> | undefined;
+      if (!row) throw new CoopError('COOP_PENDING_ACK_NOT_FOUND', '待确认同步不存在、已过期或已确认。', 409);
+      if (String(row.session_token) !== session.sessionToken || String(row.pet_id) !== session.petId) {
+        throw new CoopError('COOP_PENDING_ACK_FORBIDDEN', '待确认同步不属于当前会话。', 403);
+      }
+      if (Number(row.expires_at_ms) < nowMs) {
+        this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(pendingAckId);
+        throw new CoopError('COOP_PENDING_ACK_EXPIRED', '待确认同步已过期，请重新上报回执。', 409);
+      }
+      const storedReq: CoopSyncRequest = {
+        saveInstanceId: String(row.save_instance_id || ''),
+        saveGeneration: Number(row.save_generation) || 0,
+        reportedStateSeq: Number(row.reported_state_seq) || 0,
+        currentServiceDate: typeof row.current_service_date === 'string' ? row.current_service_date : undefined,
+        receipts: parseJsonSafe<CoopReceiptInput[]>(row.receipts_json, []),
+        legacyFloorCheck: row.legacy_check_json
+          ? parseJsonSafe<LegacyHubFloorCheckInput | undefined>(row.legacy_check_json, undefined)
+          : undefined,
+        nowMs: Number(row.now_ms) || nowMs,
+      };
+      const result = this.syncReceiptsApplyInTx(session, storedReq, Number(row.now_ms) || nowMs);
+      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(pendingAckId);
+      return result;
+    });
+  }
+
+  syncReceipts(session: CoopHubSession, req: CoopSyncRequest): CoopSyncResult {
+    const nowMs = req.nowMs ?? Date.now();
+    if (req.pendingAckId && String(req.pendingAckId).trim()) {
+      return this.confirmPendingSync(session, String(req.pendingAckId).trim(), req);
+    }
+    return this.withTx(() => this.syncReceiptsApplyInTx(session, req, nowMs));
+  }
+
+  private syncReceiptsApplyInTx(session: CoopHubSession, req: CoopSyncRequest, nowMs: number): CoopSyncResult {
+    const meta = this.getHubMeta();
+    const sessSaveId = String(session.saveInstanceId || '').trim();
+    const sessGen = Number.isInteger(Number(session.saveGeneration)) ? Number(session.saveGeneration) : 0;
+    const saveId = String(req.saveInstanceId || sessSaveId || '').trim();
+    const saveGen = Number.isInteger(Number(req.saveGeneration)) ? Number(req.saveGeneration) : sessGen;
+    if (!sessSaveId || sessGen < 1 || !saveId) {
+      return this.holdResult(session, '缺少稳定存档身份（会话/请求为空），拒绝同步、发牌与推进 ACK。', 0, ['save_identity_missing'], meta);
+    }
+    if (saveId !== sessSaveId || saveGen !== sessGen) {
+      return this.holdResult(session, `同步请求档代与会话登记不一致（session=${sessSaveId}:${sessGen}, req=${saveId}:${saveGen}），保持对账隔离。`, 0, ['save_identity_mismatch'], meta);
+    }
+    const reportedSeq = Math.max(0, Math.floor(Number(req.reportedStateSeq) || 0));
+    const floorEval = this.evaluateEffectiveFloorInTx(saveId, saveGen, reportedSeq, req.legacyFloorCheck, nowMs);
+    if (floorEval.reconcileHold) {
+      this.freezeOpsForFloorHoldInTx(saveId, saveGen, floorEval.reconcileHoldReason || 'reconcile_hold', {
+        reportedSeq,
+        effectiveFloor: floorEval.effectiveFloor,
+        missingLegacyHubUuids: floorEval.missingLegacyHubUuids,
+        reason: floorEval.reconcileHoldReason || '',
+      }, nowMs);
+      return this.holdResult(session, floorEval.reconcileHoldReason || 'reconcile_hold', floorEval.effectiveFloor, floorEval.missingLegacyHubUuids, meta);
+    }
+
+    const receipts = Array.isArray(req.receipts) ? req.receipts : [];
+    let maxReceiptSeq = 0;
+    for (const rc of receipts) {
+      const seq = Number((rc as CoopReceiptInput | null)?.receiptSeq);
+      if (Number.isInteger(seq) && seq > maxReceiptSeq) maxReceiptSeq = seq;
+    }
+    if (maxReceiptSeq > 0 && maxReceiptSeq > reportedSeq) {
+      const reason = `回执序号 ${maxReceiptSeq} 高于经核验的同档 guard 主档序号 ${reportedSeq}，拒绝推进 ACK。`;
+      const floor = Math.max(floorEval.effectiveFloor, maxReceiptSeq);
+      this.freezeOpsForFloorHoldInTx(saveId, saveGen, reason, {
+        reportedSeq,
+        effectiveFloor: floor,
+        reason,
+      }, nowMs);
+      return this.holdResult(session, reason, floor, [], meta);
+    }
+
+    this.recoverFrozenOpsForSaveInTx(saveId, saveGen, reportedSeq, nowMs);
+    // 尚未解除的水位回档隔离：本轮继续报告 reconcile_hold，禁止推进任何回执/建单/发牌
+    const stillFrozen = this.db
+      .prepare(
+        `SELECT op_id, frozen_reason, frozen_evidence_json FROM duo_coop_ops
+         WHERE state = 'FROZEN_RECONCILE'
+           AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
+         LIMIT 20`,
+      )
+      .all(saveId, saveGen, saveId, saveGen) as Array<{ op_id: string; frozen_reason?: string; frozen_evidence_json?: string }>;
+    const pendingFloorHold = stillFrozen.find((f) => {
+      const ev = parseJsonSafe<Record<string, unknown> | null>(f.frozen_evidence_json, null);
+      return ev?.kind === 'floor_hold';
+    });
+    if (pendingFloorHold) {
+      const ev = parseJsonSafe<Record<string, unknown> | null>(pendingFloorHold.frozen_evidence_json, null);
+      const floor = Math.max(Number(ev?.effectiveFloor || 0), reportedSeq);
+      const reason = String(pendingFloorHold.frozen_reason || '主档回档隔离尚未解除，等待同档核验恢复。');
+      return this.holdResult(session, reason, floor, [], meta);
+    }
+    this.tickTimeoutsInTx(nowMs);
+    this.voidUnexecutedInactiveLeaseOpsInTx(saveId, saveGen, nowMs);
+
+    const ackedPairs: Array<{ ticketId: string; receiptSeq: number | null }> = [];
+    const rejected: Array<{ ticketId: string; receiptSeq: number; code: string; reason: string }> = [];
+    for (const rc of receipts) {
+      const res = this.processSingleReceiptInTx(session.petId, saveId, saveGen, rc, nowMs);
+      if (res.acked) {
+        const ticketId = String(rc?.ticketId || '');
+        const seq = Number(rc?.receiptSeq);
+        if (ticketId) {
+          this.db
+            .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE ticket_id = ? AND status IN ('PENDING','WITHDRAWN')")
+            .run(nowMs, ticketId);
+          if (Number.isInteger(seq) && seq > 0) {
+            this.db
+              .prepare('INSERT OR IGNORE INTO duo_coop_receipt_acks (save_instance_id, save_generation, receipt_seq, ticket_id, acked_at_ms) VALUES (?, ?, ?, ?, ?)')
+              .run(saveId, saveGen, seq, ticketId, nowMs);
+          }
+        }
+        ackedPairs.push({ ticketId, receiptSeq: Number.isInteger(seq) && seq > 0 ? seq : null });
+      } else {
+        rejected.push({
+          ticketId: String(rc?.ticketId || ''),
+          receiptSeq: Number(rc?.receiptSeq) || 0,
+          code: res.code || 'COOP_RECEIPT_REJECTED',
+          reason: res.reason || '回执未通过校验',
+        });
+      }
+    }
+    this.voidUnexecutedInactiveLeaseOpsInTx(saveId, saveGen, nowMs);
+
+    let nextFloor = floorEval.effectiveFloor;
+    for (const p of ackedPairs) {
+      if (p.receiptSeq !== null && p.receiptSeq > nextFloor) nextFloor = p.receiptSeq;
+    }
+    if (nextFloor > 0) this.upsertHubSaveFloorInTx(saveId, saveGen, nextFloor, meta.hubUuid, nowMs);
+    const tickets = this.listPendingTicketsForExecutorInTx(session.petId, saveId, saveGen, nowMs);
+    return {
+      ok: true,
+      reconcileHold: false,
+      effectiveFloor: nextFloor,
+      missingLegacyHubUuids: [],
+      ackedTicketIds: ackedPairs.map((p) => p.ticketId),
+      ackedSeqs: ackedPairs.map((p) => p.receiptSeq).filter((n): n is number => n !== null),
+      ackedReceipts: ackedPairs,
+      rejectedReceipts: rejected,
+      tickets,
+      opsSummary: this.listOpsSummaryInTx(),
+      hubMeta: meta,
+    };
+  }
+
+  private recoverFrozenOpsForSaveInTx(saveId: string, saveGen: number, reportedStateSeq: number, nowMs: number): void {
     const frozenRows = this.db
       .prepare(
         `SELECT * FROM duo_coop_ops
@@ -3504,26 +4339,61 @@ export class DuoCoopEngine {
     for (const r of frozenRows) {
       const op = rowToOp(r)!;
       if (!op.frozenFromState) continue;
-      // 仅水位核对类冻结在水位恢复后自动回原分支；7 天无终局/对端 hold 类须等有效收敛回执/证据才恢复。
-      const evidence = op.frozenEvidence && typeof op.frozenEvidence === 'object' ? op.frozenEvidence as Record<string, unknown> : null;
-      if (evidence?.kind !== 'floor_hold') continue;
+      const ev = op.frozenEvidence && typeof op.frozenEvidence === 'object' ? op.frozenEvidence as Record<string, unknown> : null;
+      // 只恢复由同一档代本次核验通过的水位冻结；异角色/旧回执/其他冻结原因绝不解冻
+      if (ev?.kind !== 'floor_hold') continue;
+      if (String(ev.saveInstanceId || '') !== saveId || Number(ev.saveGeneration || 0) !== saveGen) continue;
+      if (reportedStateSeq < Number(ev.effectiveFloor || 0)) continue;
       this.db
         .prepare(
           `UPDATE duo_coop_ops
-           SET state = ?, frozen_from_state = NULL, frozen_reason = NULL, frozen_evidence_json = NULL, version = version + 1, updated_at_ms = ?
+           SET state = ?, frozen_from_state = NULL, frozen_reason = NULL, frozen_evidence_json = NULL,
+               version = version + 1, updated_at_ms = ?
            WHERE op_id = ?`,
         )
         .run(op.frozenFromState, nowMs, op.opId);
+      const recovered = this.getOpByIdInTx(op.opId)!;
+      if (recovered.state === 'OUT_PENDING' || recovered.state === 'IN_PENDING') {
+        this.issueInitialExecutionTicketInTx(recovered, nowMs);
+      }
     }
   }
 
-  /**
-   * 单条回执处理与双轨授权核验：
-   * - `preauth_release`：未建单核原请求信封 + 封键证明 + 角色 `preauthKey` + 原档代次；已建单追加核 `(opId, role)`；
-   * - `escrow_release`：仅核发起原档代次与 `opId`；
-   * - 所有执行/核对/退款/奖励票严格核原单归属 `(executorRole, executorDuoId, executorSaveId, executorSaveGen)`，
-   *   同 ID 异代硬拒！
-   */
+  private validateReceiptContext(
+    rc: CoopReceiptInput,
+    expected: { originHubUuid: string; roomUuid: string; roomGeneration: number; leaseId: string; serviceDate?: string },
+  ): { ok: true } | { ok: false; code: string; reason: string } {
+    const checks: Array<[string, unknown, unknown]> = [
+      ['originHubUuid', rc.originHubUuid, expected.originHubUuid],
+      ['roomUuid', rc.roomUuid, expected.roomUuid],
+      ['roomGeneration', rc.roomGeneration, expected.roomGeneration],
+      ['leaseId', rc.leaseId, expected.leaseId],
+    ];
+    if (expected.serviceDate) checks.push(['serviceDate', rc.serviceDate, expected.serviceDate]);
+    for (const [key, got, want] of checks) {
+      if (got === undefined || got === null || got === '') continue;
+      if (String(got) !== String(want)) {
+        return { ok: false, code: 'COOP_CONTEXT_MISMATCH', reason: `回执 ${key} 与原协作单上下文不一致，拒绝处理。` };
+      }
+    }
+    return { ok: true };
+  }
+
+  private recordTerminalConflictInTx(op: CoopOpRecord, rc: CoopReceiptInput, nowMs: number): void {
+    const prev = op.frozenEvidence && typeof op.frozenEvidence === 'object' ? op.frozenEvidence as Record<string, unknown> : {};
+    const next = {
+      ...prev,
+      conflict: `terminal_${op.state}_vs_${rc.stage}_${rc.status}`,
+      conflictReceipt: {
+        ticketId: rc.ticketId, stage: rc.stage, status: rc.status, receiptSeq: rc.receiptSeq,
+        executorRole: rc.executorRole, executorDuoId: rc.executorDuoId, executorSaveId: rc.executorSaveId, executorSaveGen: rc.executorSaveGen,
+      },
+    };
+    this.db
+      .prepare('UPDATE duo_coop_ops SET frozen_evidence_json = ?, updated_at_ms = ? WHERE op_id = ?')
+      .run(JSON.stringify(next), nowMs, op.opId);
+  }
+
   private processSingleReceiptInTx(
     callerPetId: string,
     callerSaveId: string,
@@ -3531,386 +4401,461 @@ export class DuoCoopEngine {
     rc: CoopReceiptInput,
     nowMs: number,
   ): { acked: boolean; code?: string; reason?: string } {
-    if (rc.executorDuoId !== callerPetId) {
-      return { acked: false, code: 'COOP_ACTOR_MISMATCH', reason: '回执执行者与会话身份不符。' };
+    const reject = (code: string, reason: string) => ({ acked: false, code, reason });
+    if (!rc || typeof rc !== 'object') return reject('COOP_INVALID_RECEIPT', '回执格式无效。');
+    const ticketId = String(rc.ticketId || '').trim();
+    if (!ticketId) return reject('COOP_MISSING_TICKET_ID', '回执缺少 ticketId。');
+    const seq = Number(rc.receiptSeq);
+    if (!Number.isInteger(seq) || seq <= 0) return reject('COOP_INVALID_RECEIPT_SEQ', 'receiptSeq 必须为正整数。');
+    if (String(rc.executorDuoId || '') !== callerPetId) return reject('COOP_ACTOR_MISMATCH', '回执执行者与会话身份不符。');
+    if (!callerSaveId || String(rc.executorSaveId || '') !== callerSaveId || Number(rc.executorSaveGen) !== callerSaveGen) {
+      return reject('COOP_SAVE_GEN_MISMATCH', '同 ID 异代禁止代封/代领/代回执。');
     }
-    if (callerSaveId && (rc.executorSaveId !== callerSaveId || rc.executorSaveGen !== callerSaveGen)) {
-      return { acked: false, code: 'COOP_SAVE_GEN_MISMATCH', reason: '同 ID 异代禁止代封/代领/代回执。' };
+    const ackRow = this.db
+      .prepare('SELECT ticket_id FROM duo_coop_receipt_acks WHERE save_instance_id = ? AND save_generation = ? AND receipt_seq = ?')
+      .get(callerSaveId, callerSaveGen, seq) as { ticket_id?: string } | undefined;
+    if (ackRow?.ticket_id) {
+      if (String(ackRow.ticket_id) !== ticketId) {
+        return reject('COOP_RECEIPT_SEQ_CONFLICT', '同 receiptSeq 已被另一张票占用，拒绝冲突回执。');
+      }
+      return { acked: true };
+    }
+    const ticketRow = this.db.prepare('SELECT * FROM duo_coop_stage_outbox WHERE ticket_id = ?').get(ticketId) as Record<string, unknown> | undefined;
+    if (!ticketRow) return reject('COOP_TICKET_NOT_FOUND', '回执引用了不存在或已撤销的出站票。');
+    const ticket = parseJsonSafe<CoopStageTicket | undefined>(ticketRow.payload_json, undefined);
+    if (!ticket || ticket.stage !== rc.stage) return reject('COOP_TICKET_STAGE_MISMATCH', '回执 stage 与出站票不符。');
+    const tex = ticket.executor;
+    if (
+      !tex
+      || tex.executorRole !== rc.executorRole
+      || tex.executorDuoId !== rc.executorDuoId
+      || tex.executorSaveId !== rc.executorSaveId
+      || Number(tex.executorSaveGen) !== Number(rc.executorSaveGen)
+    ) {
+      return reject('COOP_TICKET_BINDING_MISMATCH', '回执执行者与出站票绑定不一致。');
+    }
+    if (ticket.preauthKey && rc.preauthKey && String(ticket.preauthKey) !== String(rc.preauthKey)) {
+      return reject('COOP_TICKET_BINDING_MISMATCH', '回执 preauthKey 与出站票不符。');
+    }
+    const rowOpId = ticketRow.op_id ? String(ticketRow.op_id) : '';
+    if (rc.opId && rowOpId && String(rc.opId) !== rowOpId) {
+      return reject('COOP_TICKET_BINDING_MISMATCH', '回执 opId 与出站票不符。');
+    }
+    if (rowOpId && !rc.opId && rc.stage !== 'preauth_spend') {
+      return reject('COOP_MISSING_OP_ID', '回执缺少 opId。');
     }
 
-    // 1) `preauth_spend` 回执（建单前预占确认；可按 preauthKey 归属，无 opId）
+    // 1) preauth_spend
     if (rc.stage === 'preauth_spend') {
-      const preauthKey = String(rc.preauthKey || '').trim();
-      if (!preauthKey) {
-        return { acked: false, code: 'COOP_MISSING_PREAUTH_KEY', reason: 'preauth_spend 回执缺少 preauthKey。' };
-      }
+      const preauthKey = String(rc.preauthKey || ticket.preauthKey || '').trim();
+      if (!preauthKey) return reject('COOP_MISSING_PREAUTH_KEY', 'preauth_spend 回执缺少 preauthKey。');
       const link = this.getPreauthLinkRow(preauthKey);
-      if (!link) {
-        return { acked: false, code: 'COOP_PREAUTH_NOT_FOUND', reason: '未找到对应 preauthKey 预占映射。' };
+      if (!link) return reject('COOP_PREAUTH_NOT_FOUND', '未找到对应 preauthKey 预占映射。');
+      if (String(link.role) !== rc.executorRole || String(link.executor_duo_id) !== callerPetId || String(link.executor_save_id) !== rc.executorSaveId || Number(link.executor_save_gen) !== rc.executorSaveGen) {
+        return reject('COOP_PREAUTH_OWNER_MISMATCH', '预占回执与原角色或档代不匹配。');
       }
-      if (
-        String(link.role) !== rc.executorRole ||
-        String(link.executor_duo_id) !== callerPetId ||
-        String(link.executor_save_id) !== rc.executorSaveId ||
-        Number(link.executor_save_gen) !== rc.executorSaveGen
-      ) {
-        return { acked: false, code: 'COOP_PREAUTH_OWNER_MISMATCH', reason: '预占回执与原角色或档代不匹配（同 ID 异代硬拒）。' };
-      }
-      if (link.op_id && rc.opId && String(link.op_id) !== rc.opId) {
-        return { acked: false, code: 'COOP_PREAUTH_OP_MISMATCH', reason: '预占回执 opId 与原单映射不符。' };
-      }
+      const env = parseJsonSafe<CoopPreauthEnvelope | undefined>(link.envelope_json, undefined) ?? this.buildEnvelopeFromRow(link);
+      const ctx = this.validateReceiptContext(rc, {
+        originHubUuid: String(link.origin_hub_uuid || env.originHubUuid),
+        roomUuid: String(link.room_uuid || env.roomUuid),
+        roomGeneration: Number(link.room_generation || env.roomGeneration),
+        leaseId: String(link.lease_id || env.leaseId),
+        serviceDate: String(env.originDateKey || ''),
+      });
+      if (!ctx.ok) return reject(ctx.code, ctx.reason);
       if (rc.status === 'reconcile_hold') {
         if (link.op_id) {
           const op = this.getOpByIdInTx(String(link.op_id));
-          if (op) this.transitionToFrozenInTx(op, rc.reason || '对端报 reconcile_hold', { kind: 'peer_hold', ticketId: rc.ticketId, stage: rc.stage }, nowMs);
+          if (op) {
+            this.transitionToFrozenInTx(op, rc.reason || '对端上报 reconcile_hold', {
+              kind: 'peer_hold', heldBySaveId: callerSaveId, heldBySaveGen: callerSaveGen, heldByRole: rc.executorRole,
+              ticketId, holdReceiptSeq: seq,
+            }, nowMs);
+          }
         }
-        return { acked: false, code: 'COOP_FROZEN_RECONCILE', reason: '对端报 reconcile_hold，保留预占票待重投。' };
+        return reject('COOP_FROZEN_RECONCILE', '对端报 reconcile_hold，保留预占票待重投。');
       }
-      if (rc.status === 'committed' || rc.status === 'already_committed' || rc.status === 'acked') {
-        const preauthId = String(rc.preauthId || link.preauth_id || '').trim();
-        const curStatus = String(link.status || '');
-        if (curStatus === 'RELEASED' || curStatus === 'RELEASE_PENDING') {
-          // 释放优先：即使迟到预占确认也保持释放态，等待释放票 ACK 收敛
+      if (rc.status === 'committed' || rc.status === 'already_committed') {
+        const preauthId = typeof rc.preauthId === 'string' ? rc.preauthId.trim() : '';
+        if (!preauthId) return reject('COOP_PREAUTH_ID_MISSING', '预占确认必须携带非空 preauthId。');
+        const st = String(link.status || '');
+        if (st === 'RELEASED' || st === 'RELEASE_PENDING') {
+          // 释放优先：迟到确认绝不复活释放态、不改写预占 ID；回执幂等确认以停止重投
+          return { acked: true };
+        }
+        if (st === 'PREAUTH_REJECTED') return reject('COOP_PREAUTH_CONFLICT', '预占已被拒绝，迟到确认不得复活。');
+        const existingPid = String(link.preauth_id || '');
+        if (existingPid && existingPid !== preauthId) {
+          return reject('COOP_PREAUTH_ID_CONFLICT', '同一预占键已绑定 preauthId，重发不得改写。');
+        }
+        if (link.op_id) {
+          const op = this.getOpByIdInTx(String(link.op_id));
+          if (!op) return reject('COOP_OP_NOT_FOUND', '预占绑定的协作单不存在。');
+          if (op.state === 'FROZEN_RECONCILE') return reject('COOP_FROZEN_RECONCILE', '协作单冻结待核对，暂不接受预占确认。');
+          if (COOP_TERMINAL_STATES.has(op.state)) return reject('COOP_PREAUTH_CONFLICT', '协作单已终态，拒绝迟到预占确认。');
           this.db
-            .prepare('UPDATE duo_coop_preauth_links SET preauth_id = CASE WHEN ? != \'\' THEN ? ELSE preauth_id END, updated_at_ms = ? WHERE preauth_key = ?')
-            .run(preauthId, preauthId, nowMs, preauthKey);
-        } else {
-          this.db
-            .prepare("UPDATE duo_coop_preauth_links SET preauth_id = CASE WHEN ? != '' THEN ? ELSE preauth_id END, status = 'PREAUTHED', updated_at_ms = ? WHERE preauth_key = ?")
-            .run(preauthId, preauthId, nowMs, preauthKey);
+            .prepare("UPDATE duo_coop_preauth_links SET preauth_id = ?, status = 'PREAUTHED', updated_at_ms = ? WHERE preauth_key = ?")
+            .run(preauthId, nowMs, preauthKey);
+          const freshOp = this.getOpByIdInTx(op.opId)!;
+          this.issueInitialExecutionTicketInTx(freshOp, nowMs);
+          return { acked: true };
         }
         this.db
-          .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE (ticket_id = ? OR (stage = 'preauth_spend' AND preauth_key = ?)) AND status = 'PENDING'")
-          .run(nowMs, rc.ticketId, preauthKey);
+          .prepare("UPDATE duo_coop_preauth_links SET preauth_id = ?, status = 'PREAUTHED', updated_at_ms = ? WHERE preauth_key = ?")
+          .run(preauthId, nowMs, preauthKey);
         return { acked: true };
       }
       if (rc.status === 'rejected' || rc.status === 'cancelled_sealed') {
-        if (String(link.status) === 'RELEASED' || String(link.status) === 'RELEASE_PENDING') {
-          this.db
-            .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE (ticket_id = ? OR (stage = 'preauth_spend' AND preauth_key = ?)) AND status = 'PENDING'")
-            .run(nowMs, rc.ticketId, preauthKey);
-          return { acked: true };
+        const st = String(link.status || '');
+        if (st === 'RELEASED' || st === 'RELEASE_PENDING') return { acked: true };
+        if (link.op_id) {
+          const preOp = this.getOpByIdInTx(String(link.op_id));
+          if (preOp && preOp.state === 'FROZEN_RECONCILE') {
+            return reject('COOP_FROZEN_RECONCILE', '协作单冻结待核对，拒绝预占拒绝回执且不改写预占映射。');
+          }
         }
         this.db
           .prepare("UPDATE duo_coop_preauth_links SET status = 'PREAUTH_REJECTED', updated_at_ms = ? WHERE preauth_key = ?")
           .run(nowMs, preauthKey);
-        this.db
-          .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE (ticket_id = ? OR (stage = 'preauth_spend' AND preauth_key = ?)) AND status = 'PENDING'")
-          .run(nowMs, rc.ticketId, preauthKey);
-        if (link.op_id) {
-          const op = this.getOpByIdInTx(String(link.op_id));
-          if (op && !COOP_TERMINAL_STATES.has(op.state)) {
-            this.transitionToVoidedInTx(op, rc.reason || 'preauth_rejected', nowMs);
+        if (!link.op_id) return { acked: true };
+        const op = this.getOpByIdInTx(String(link.op_id));
+        if (!op) return { acked: true };
+        if (COOP_TERMINAL_STATES.has(op.state)) {
+          if (op.state === 'APPLIED') {
+            this.recordTerminalConflictInTx(op, rc, nowMs);
+            return reject('COOP_TERMINAL_CONFLICT', '已生效协作单收到迟到预占拒绝，已记录冲突但不翻转终态。');
           }
+          return { acked: true };
         }
+        this.handleLatePreauthDenialInTx(op, rc, nowMs);
         return { acked: true };
       }
-      return { acked: false, code: 'COOP_RECEIPT_STATUS_INVALID', reason: `preauth_spend 不接受状态 ${rc.status}。` };
+      return reject('COOP_RECEIPT_STATUS_INVALID', `preauth_spend 不接受状态 ${String(rc.status)}。`);
     }
 
-    // 2) `preauth_release` 回执（覆盖建单前封键无 opId 与建单后有 opId 两种情况）
+    // 2) preauth_release
     if (rc.stage === 'preauth_release') {
-      const preauthKey = String(rc.preauthKey || '').trim();
-      if (!preauthKey) {
-        return { acked: false, code: 'COOP_MISSING_PREAUTH_KEY', reason: 'preauth_release 回执缺少 preauthKey。' };
-      }
+      const preauthKey = String(rc.preauthKey || ticket.preauthKey || '').trim();
+      if (!preauthKey) return reject('COOP_MISSING_PREAUTH_KEY', 'preauth_release 回执缺少 preauthKey。');
       const link = this.getPreauthLinkRow(preauthKey);
-      if (!link) {
-        return { acked: false, code: 'COOP_PREAUTH_NOT_FOUND', reason: '未找到对应 preauthKey 映射。' };
+      if (!link) return reject('COOP_PREAUTH_NOT_FOUND', '未找到对应 preauthKey 释放映射。');
+      if (String(link.role) !== rc.executorRole || String(link.executor_duo_id) !== callerPetId || String(link.executor_save_id) !== rc.executorSaveId || Number(link.executor_save_gen) !== callerSaveGen) {
+        return reject('COOP_PREAUTH_OWNER_MISMATCH', '预占释放回执与原角色或档代不匹配。');
       }
-      if (rc.status === 'reconcile_hold') {
-        return { acked: false, code: 'COOP_FROZEN_RECONCILE', reason: '对端报 reconcile_hold，保留 preauth_release 待重投。' };
-      }
-      // 严核归属与原档代次
-      if (
-        String(link.role) !== rc.executorRole ||
-        String(link.executor_duo_id) !== callerPetId ||
-        String(link.executor_save_id) !== rc.executorSaveId ||
-        Number(link.executor_save_gen) !== rc.executorSaveGen
-      ) {
-        return { acked: false, code: 'COOP_PREAUTH_OWNER_MISMATCH', reason: '预占释放回执与原角色或档代不匹配。' };
-      }
-      // 若已建单，追加核 (opId, role)；未建单封键证明票据不得冒充已建单
-      if (link.op_id) {
-        if (!rc.opId || String(link.op_id) !== rc.opId) {
-          return { acked: false, code: 'COOP_PREAUTH_OP_MISMATCH', reason: '预占释放 opId 与原单映射不符。' };
-        }
+      const linkOpId = link.op_id ? String(link.op_id) : '';
+      if (linkOpId) {
+        if (!rc.opId || String(rc.opId) !== linkOpId) return reject('COOP_PREAUTH_OP_MISMATCH', '预占释放 opId 与原单映射不符。');
       } else if (rc.opId) {
-        return { acked: false, code: 'COOP_PREAUTH_OP_MISMATCH', reason: '未建单封键释放票不应携带 opId。' };
+        return reject('COOP_PREAUTH_OP_MISMATCH', '未建单封键释放票不应携带 opId。');
       }
-      this.db
-        .prepare("UPDATE duo_coop_preauth_links SET status = 'RELEASED', released_at_ms = COALESCE(released_at_ms, ?), updated_at_ms = ? WHERE preauth_key = ?")
-        .run(nowMs, nowMs, preauthKey);
-      this.db
-        .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE (ticket_id = ? OR (stage = 'preauth_release' AND preauth_key = ?)) AND status = 'PENDING'")
-        .run(nowMs, rc.ticketId, preauthKey);
-      return { acked: true };
+      const env = parseJsonSafe<CoopPreauthEnvelope | undefined>(link.envelope_json, undefined) ?? this.buildEnvelopeFromRow(link);
+      const ctx = this.validateReceiptContext(rc, {
+        originHubUuid: String(link.origin_hub_uuid || env.originHubUuid),
+        roomUuid: String(link.room_uuid || env.roomUuid),
+        roomGeneration: Number(link.room_generation || env.roomGeneration),
+        leaseId: String(link.lease_id || env.leaseId),
+        serviceDate: String(env.originDateKey || ''),
+      });
+      if (!ctx.ok) return reject(ctx.code, ctx.reason);
+      if (rc.status === 'reconcile_hold') {
+        if (linkOpId) {
+          const op = this.getOpByIdInTx(linkOpId);
+          if (op) {
+            this.transitionToFrozenInTx(op, rc.reason || '对端上报 reconcile_hold', {
+              kind: 'peer_hold', heldBySaveId: callerSaveId, heldBySaveGen: callerSaveGen, heldByRole: rc.executorRole,
+              ticketId, holdReceiptSeq: seq,
+            }, nowMs);
+          }
+        }
+        return reject('COOP_FROZEN_RECONCILE', '对端报 reconcile_hold，保留 preauth_release 待重投。');
+      }
+      if (rc.status === 'acked' || rc.status === 'committed') {
+        this.db
+          .prepare("UPDATE duo_coop_preauth_links SET status = 'RELEASED', released_at_ms = COALESCE(released_at_ms, ?), updated_at_ms = ? WHERE preauth_key = ?")
+          .run(nowMs, nowMs, preauthKey);
+        return { acked: true };
+      }
+      // 释放 rejected/cancelled 绝不是成功：不清票、不标 RELEASED，保留重投至真正 ACK
+      return reject('COOP_RELEASE_REJECTED', `preauth_release 尚未成功（${String(rc.status)}），保留票据重投。`);
     }
 
-    // 3) 其余阶段均关联 `opId`
-    const opId = String(rc.opId || '').trim();
-    if (!opId) {
-      return { acked: false, code: 'COOP_MISSING_OP_ID', reason: '缺少 opId。' };
-    }
-    const op = this.getOpByIdInTx(opId);
-    if (!op) {
-      return { acked: false, code: 'COOP_OP_NOT_FOUND', reason: '协作单不存在。' };
-    }
-
-    // 核原单 13 元组核心归属（允许退租后换新会话收敛，严禁同 ID 异代冒领/代封！）
-    const isInitiatorStage =
-      rc.stage === 'out' ||
-      rc.stage === 'cancel_out' ||
-      rc.stage === 'refund' ||
-      rc.stage === 'reward' ||
-      rc.stage === 'escrow_release';
+    // 3) 其余阶段关联 opId
+    const opId = String(rc.opId || rowOpId || '').trim();
+    if (!opId) return reject('COOP_MISSING_OP_ID', '缺少 opId。');
+    let op = this.getOpByIdInTx(opId);
+    if (!op) return reject('COOP_OP_NOT_FOUND', '协作单不存在。');
+    const ctx = this.validateReceiptContext(rc, {
+      originHubUuid: op.originHubUuid,
+      roomUuid: op.roomUuid,
+      roomGeneration: op.roomGeneration,
+      leaseId: op.leaseId,
+      serviceDate: op.serviceDate,
+    });
+    if (!ctx.ok) return reject(ctx.code, ctx.reason);
+    const isInitiatorStage = rc.stage === 'out' || rc.stage === 'cancel_out' || rc.stage === 'refund' || rc.stage === 'reward' || rc.stage === 'escrow_release';
     const expectedRole: CoopExecutorRole = isInitiatorStage ? 'initiator' : 'target';
-    const expectedDuo = expectedRole === 'initiator' ? op.initiatorDuoId : op.targetDuoId;
+    if (rc.executorRole !== expectedRole || String(op.initiatorDuoId || '') === '') {
+      return reject('COOP_EXECUTOR_MISMATCH', '回执角色或档代与原单不匹配。');
+    }
     const expectedSave = expectedRole === 'initiator' ? op.initiatorSaveId : op.targetSaveId;
     const expectedGen = expectedRole === 'initiator' ? op.initiatorSaveGen : op.targetSaveGen;
-
-    if (
-      rc.executorRole !== expectedRole ||
-      rc.executorDuoId !== expectedDuo ||
-      rc.executorSaveId !== expectedSave ||
-      rc.executorSaveGen !== expectedGen
-    ) {
-      return { acked: false, code: 'COOP_EXECUTOR_MISMATCH', reason: '回执角色或档代与原单不匹配（同 ID 异代硬拒）。' };
+    if (rc.executorSaveId !== expectedSave || Number(rc.executorSaveGen) !== expectedGen) {
+      return reject('COOP_EXECUTOR_MISMATCH', '回执角色或档代与原单不匹配（同 ID 异代硬拒）。');
     }
 
-    // 3) 对端主动上报 `reconcile_hold`：直接冻结原单，保存 `frozenFromState`，绝不盲退款！
+    // 对端显式 reconcile_hold：冻结原单并保留恢复证据（绑定报出方档代/角色/序号）
     if (rc.status === 'reconcile_hold') {
-      this.transitionToFrozenInTx(op, rc.reason || '对端上报 reconcile_hold', { kind: 'peer_hold', ticketId: rc.ticketId, stage: rc.stage }, nowMs);
-      return { acked: false, code: 'COOP_FROZEN_RECONCILE', reason: '对端报 reconcile_hold，已冻结待核。' };
+      this.transitionToFrozenInTx(op, rc.reason || '对端上报 reconcile_hold', {
+        kind: 'peer_hold', heldBySaveId: callerSaveId, heldBySaveGen: callerSaveGen, heldByRole: rc.executorRole,
+        ticketId, holdReceiptSeq: seq,
+      }, nowMs);
+      return reject('COOP_FROZEN_RECONCILE', '对端报 reconcile_hold，已冻结待核。');
     }
 
-    // 4) `escrow_release` ACK（仅转移类 APPLIED）
+    // 冻结单恢复规则：水位冻结仅由同档同步恢复；peer/stale 需对应档代新回执
+    let frozenSnapshot: { frozenFromState: CoopOpState; frozenReason: string | null; frozenEvidenceJson: string | null } | null = null;
+    if (op.state === 'FROZEN_RECONCILE') {
+      const ev = op.frozenEvidence && typeof op.frozenEvidence === 'object' ? op.frozenEvidence as Record<string, unknown> : null;
+      const kind = String(ev?.kind || '');
+      if (kind === 'floor_hold') {
+        return reject('COOP_FROZEN_RECONCILE', '水位回档隔离中，仅可由同档同步核验恢复；拒绝回执解冻。');
+      }
+      if (kind === 'peer_hold') {
+        if (
+          String(ev?.heldBySaveId || '') !== callerSaveId
+          || Number(ev?.heldBySaveGen || 0) !== callerSaveGen
+          || String(ev?.heldByRole || '') !== rc.executorRole
+          || seq <= Number(ev?.holdReceiptSeq || 0)
+          || String(ev?.ticketId || '') === ticketId && seq <= Number(ev?.holdReceiptSeq || 0)
+        ) {
+          return reject('COOP_FROZEN_RECONCILE', '该冻结由对端/原回执触发，异角色或旧回执不得解除。');
+        }
+      } else if (kind !== 'stale_timeout') {
+        return reject('COOP_FROZEN_RECONCILE', '冻结原因缺少可验证恢复证据，保持隔离。');
+      }
+      if (!op.frozenFromState) return reject('COOP_FROZEN_NO_ORIGIN', '冻结单缺少原状态，需人工核对。');
+      frozenSnapshot = {
+        frozenFromState: op.frozenFromState,
+        frozenReason: op.frozenReason,
+        frozenEvidenceJson: op.frozenEvidence ? JSON.stringify(op.frozenEvidence) : null,
+      };
+      this.db
+        .prepare('UPDATE duo_coop_ops SET state = ?, frozen_from_state = NULL, frozen_reason = NULL, frozen_evidence_json = NULL, version = version + 1, updated_at_ms = ? WHERE op_id = ?')
+        .run(op.frozenFromState, nowMs, op.opId);
+      op = this.getOpByIdInTx(op.opId)!;
+    }
+    const fail = (code: string, reason: string) => {
+      if (frozenSnapshot) {
+        this.db
+          .prepare('UPDATE duo_coop_ops SET state = ?, frozen_from_state = ?, frozen_reason = ?, frozen_evidence_json = ?, updated_at_ms = ? WHERE op_id = ?')
+          .run('FROZEN_RECONCILE', frozenSnapshot.frozenFromState, frozenSnapshot.frozenReason, frozenSnapshot.frozenEvidenceJson, nowMs, opId);
+      }
+      return { acked: false, code, reason };
+    };
+    const isAppliedStatus = rc.status === 'committed' || rc.status === 'already_applied';
+
+    // 4) escrow_release（仅转移类 APPLIED；拒绝绝不当作成功清票）
     if (rc.stage === 'escrow_release') {
       if (!isTransferCoopAction(op.actionType) || op.state !== 'APPLIED') {
-        return { acked: false, code: 'COOP_ESCROW_RELEASE_INVALID', reason: '非转移类已生效单不接受 escrow_release。' };
+        return fail('COOP_ESCROW_RELEASE_INVALID', '非转移类已生效单不接受 escrow_release。');
       }
-      this.db
-        .prepare("UPDATE duo_coop_stage_outbox SET status = 'ACKED', updated_at_ms = ? WHERE op_id = ? AND stage = 'escrow_release' AND status = 'PENDING'")
-        .run(nowMs, op.opId);
-      return { acked: true };
+      if (rc.status === 'committed' || rc.status === 'acked') return { acked: true };
+      return fail('COOP_ESCROW_RELEASE_REJECTED', `escrow_release 尚未成功（${String(rc.status)}），保留重投。`);
     }
 
-    // 5) 终态重放/迟到票：终态永不翻转，撤残余执行/核对票并返原结果 ACK；冲突告警不翻转
+    // 5) 终态：只确认与终态一致的重复证据；矛盾证据仅记录告警隔离，绝不翻转
     if (COOP_TERMINAL_STATES.has(op.state)) {
-      this.withdrawPendingTicketsInTx(op.opId, ['out', 'cancel_out', 'in', 'cancel_in', 'refund', 'reward'], nowMs);
-      // 冲突检测：例如已 REFUNDED 却收到迟到 in committed，记录告警证据但不翻转终态
-      if (op.state === 'REFUNDED' && rc.stage === 'in' && (rc.status === 'committed' || rc.status === 'already_applied')) {
-        this.db
-          .prepare('UPDATE duo_coop_ops SET frozen_evidence_json = ?, updated_at_ms = ? WHERE op_id = ?')
-          .run(JSON.stringify({ conflict: 'late_in_committed_after_refunded', receipt: rc }), nowMs, op.opId);
-        return { acked: false, code: 'COOP_TERMINAL_CONFLICT', reason: '终态冲突告警：已退款单收到迟到入账，已隔离。' };
-      }
-      return { acked: true };
+      const consistent = (() => {
+        if (op.state === 'APPLIED') {
+          if (op.actionType && isTransferCoopAction(op.actionType) && rc.stage === 'in') {
+            const d = typeof rc.escrowDigest === 'string' ? rc.escrowDigest.trim() : '';
+            if (rc.status === 'committed' || rc.status === 'already_applied') {
+              return Boolean(d && op.escrowDigest && d === op.escrowDigest);
+            }
+            return false;
+          }
+          if (op.actionType && isHelpCoopAction(op.actionType) && rc.stage === 'in') {
+            return rc.status === 'committed' || rc.status === 'already_applied';
+          }
+          if (rc.stage === 'out') return rc.status === 'committed' || rc.status === 'already_committed';
+          if (rc.stage === 'cancel_in' || rc.stage === 'cancel_out') return rc.status === 'already_applied' || rc.status === 'already_committed' || rc.status === 'committed';
+          if (rc.stage === 'reward') return rc.status === 'committed' || rc.status === 'already_applied' || rc.status === 'already_capped';
+          return false;
+        }
+        if (op.state === 'VOIDED') {
+          if (rc.stage === 'out' || rc.stage === 'in') return rc.status === 'rejected' || rc.status === 'cancelled_sealed';
+          if (rc.stage === 'cancel_out' || rc.stage === 'cancel_in') return rc.status === 'rejected' || rc.status === 'cancelled_sealed';
+          return false;
+        }
+        if (op.state === 'REFUNDED') {
+          if (rc.stage === 'refund') return (rc.status === 'committed' || rc.status === 'already_applied');
+          if (rc.stage === 'out' && (rc.status === 'committed' || rc.status === 'already_committed')) {
+            // 退款完成后重投的迟到重复扣款回执：摘要仍必须匹配源托管原件，才可幂等确认
+            const d = typeof rc.escrowDigest === 'string' ? rc.escrowDigest.trim() : '';
+            return Boolean(d && op.escrowDigest && d === op.escrowDigest);
+          }
+          if (rc.stage === 'out' || rc.stage === 'in' || rc.stage === 'cancel_out' || rc.stage === 'cancel_in') {
+            return rc.status === 'rejected' || rc.status === 'cancelled_sealed';
+          }
+          return false;
+        }
+        return false;
+      })();
+      if (consistent) return { acked: true };
+      this.recordTerminalConflictInTx(op, rc, nowMs);
+      return fail('COOP_TERMINAL_CONFLICT', '终态冲突告警：回执与既有终态矛盾，已隔离记录且不翻转。');
     }
 
-    // 6) 若当前处于 `FROZEN_RECONCILE`，且此次收到有效收敛回执，先恢复原状态 `frozenFromState` 再走原分支
-    let curOp = op;
-    if (op.state === 'FROZEN_RECONCILE') {
-      if (!op.frozenFromState) {
-        return { acked: false, code: 'COOP_FROZEN_NO_ORIGIN', reason: '冻结单缺少原状态，需人工核对。' };
-      }
-      const stageMatchesFrozen: Record<string, CoopTicketStage[]> = {
-        OUT_PENDING: ['out'],
-        OUT_CANCEL_PENDING: ['cancel_out', 'out'],
-        IN_PENDING: ['in'],
-        IN_CANCEL_PENDING: ['cancel_in', 'in'],
-        REFUND_PENDING: ['refund'],
-        REWARD_PENDING: ['reward'],
-      };
-      const allowedStages = stageMatchesFrozen[op.frozenFromState] || [];
-      if (!allowedStages.includes(rc.stage)) {
-        return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `冻结单原状态 ${op.frozenFromState} 不接受 ${rc.stage}/${rc.status}。` };
-      }
-      this.db
-        .prepare('UPDATE duo_coop_ops SET state = ?, frozen_from_state = NULL, frozen_reason = NULL, version = version + 1, updated_at_ms = ? WHERE op_id = ?')
-        .run(op.frozenFromState, nowMs, op.opId);
-      curOp = this.getOpByIdInTx(op.opId)!;
-    }
-
-    // 7) 按状态转移表精确分派
-    if (curOp.state === 'OUT_PENDING') {
+    // 6) 状态转移表分派
+    if (op.state === 'OUT_PENDING') {
       if (rc.stage === 'out' && (rc.status === 'committed' || rc.status === 'already_committed')) {
-        const outExpired = curOp.outDeadlineMs !== null && nowMs > curOp.outDeadlineMs;
-        const leaseActive = this.isLeaseStillActive(curOp.leaseId, curOp.initiatorDuoId, curOp.targetDuoId);
-        if (!outExpired && leaseActive && !curOp.inNeverPublished && curOp.inPublishedAtMs === null) {
-          // 正常进入 IN_PENDING，原子置 in_published_at_ms = nowMs
+        if (!this.bothPreauthsConfirmedInTx(op.opId)) {
+          return fail('COOP_PREAUTH_NOT_CONFIRMED', '双端预占尚未全部确认，禁止受理目标扣款回执。');
+        }
+        if (!this.storeSourceEscrowInTx(op, rc.escrowPayload, rc.escrowDigest, nowMs)) {
+          return fail('COOP_ESCROW_MISSING', 'out 回执必须携带源托管原件与摘要，且不得与已固化托管冲突。');
+        }
+        const fresh = this.getOpByIdInTx(op.opId)!;
+        const outExpired = fresh.outDeadlineMs !== null && nowMs > fresh.outDeadlineMs;
+        const leaseActive = this.isLeaseStillActive(fresh.leaseId, fresh.initiatorDuoId, fresh.targetDuoId);
+        if (!outExpired && leaseActive && !fresh.inNeverPublished && fresh.inPublishedAtMs === null) {
           const inDeadline = nowMs + COOP_IN_TTL_MS;
           this.db
             .prepare(
               `UPDATE duo_coop_ops
-               SET state = 'IN_PENDING',
-                   escrow_payload_json = ?,
-                   escrow_digest = ?,
-                   in_published_at_ms = ?,
-                   in_deadline_ms = ?,
-                   version = version + 1,
-                   updated_at_ms = ?
-               WHERE op_id = ? AND in_never_published = 0`,
+               SET state = 'IN_PENDING', in_published_at_ms = ?, in_deadline_ms = ?, version = version + 1, updated_at_ms = ?
+               WHERE op_id = ? AND state = 'OUT_PENDING' AND in_never_published = 0`,
             )
-            .run(
-              rc.escrowPayload ? JSON.stringify(rc.escrowPayload) : null,
-              rc.escrowDigest ?? null,
-              nowMs,
-              inDeadline,
-              nowMs,
-              curOp.opId,
-            );
-          this.withdrawPendingTicketsInTx(curOp.opId, ['out'], nowMs);
-          const targetLinkRow = this.db
-            .prepare("SELECT * FROM duo_coop_preauth_links WHERE op_id = ? AND role = 'target'")
-            .get(curOp.opId) as Record<string, unknown> | undefined;
-          const targetEnv = targetLinkRow
-            ? (parseJsonSafe<CoopPreauthEnvelope | undefined>(targetLinkRow.envelope_json, undefined) ?? this.buildEnvelopeFromRow(targetLinkRow))
-            : undefined;
-          this.enqueueStageTicketInTx({
-            protocolVersion: 2,
-            schemaVersion: 1,
-            ticketId: `in_${curOp.opId}`,
-            stage: 'in',
-            opId: curOp.opId,
-            originHubUuid: curOp.originHubUuid,
-            roomUuid: curOp.roomUuid,
-            roomGeneration: curOp.roomGeneration,
-            leaseId: curOp.leaseId,
-            actionType: curOp.actionType,
-            params: curOp.params,
-            paramsHash: curOp.paramsHash,
-            serviceDate: curOp.serviceDate,
-            trustedAmountCents: curOp.trustedAmountCents,
-            executor: {
-              executorRole: 'target',
-              executorDuoId: curOp.targetDuoId,
-              executorSaveId: curOp.targetSaveId,
-              executorSaveGen: curOp.targetSaveGen,
-            },
-            ...(targetLinkRow
-              ? {
-                  preauthKey: String(targetLinkRow.preauth_key),
-                  ...(targetLinkRow.preauth_id ? { preauthId: String(targetLinkRow.preauth_id) } : {}),
-                }
-              : {}),
-            ...(targetEnv ? { preauthEnvelope: targetEnv } : {}),
-            escrowPayload: rc.escrowPayload ?? null,
-            escrowDigest: rc.escrowDigest ?? null,
-            deadlineMs: inDeadline,
-            createdAtMs: nowMs,
-          });
+            .run(nowMs, inDeadline, nowMs, fresh.opId);
+          this.withdrawPendingTicketsInTx(fresh.opId, ['out'], nowMs);
+          this.enqueueInTicketForOpInTx(fresh, inDeadline, nowMs, fresh.escrowPayload, fresh.escrowDigest);
           return { acked: true };
         }
-        // 已扣款但已超时或租约已失效，且从未发 in：原子置 in_never_published=1，绝不发 in，直进 REFUND_PENDING！
-        if (curOp.inPublishedAtMs === null) {
+        if (fresh.inPublishedAtMs === null) {
           this.transitionToRefundPendingInTx(
-            curOp,
-            rc.escrowPayload ?? null,
-            rc.escrowDigest ?? null,
+            fresh,
             { reason: !leaseActive ? 'lease_inactive_before_in' : 'out_deadline_exceeded_before_in' },
             true,
             nowMs,
           );
           return { acked: true };
         }
-        return { acked: false, code: 'COOP_IN_PUBLISHED_GUARD', reason: '已发布 in 票的协作单不得停留在 OUT_PENDING。' };
+        return fail('COOP_IN_PUBLISHED_GUARD', '已发布 in 票的协作单不得停留在 OUT_PENDING。');
       }
       if (rc.stage === 'out' && (rc.status === 'rejected' || rc.status === 'cancelled_sealed')) {
-        this.transitionToVoidedInTx(curOp, rc.reason || 'out_rejected', nowMs);
+        this.transitionToVoidedInTx(op, rc.reason || 'out_rejected', nowMs);
         return { acked: true };
       }
-      if (rc.stage === 'cancel_out') {
-        // 迟到撤销回执：out 未终结前已转入其他状态，按未扣确认/核对处理
-        if (rc.status === 'cancelled_sealed' || rc.status === 'rejected') {
-          this.transitionToVoidedInTx(curOp, rc.reason || 'out_cancelled_sealed', nowMs);
-          return { acked: true };
-        }
-      }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `OUT_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      return fail('COOP_STAGE_MISMATCH', `OUT_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    if (curOp.state === 'OUT_CANCEL_PENDING') {
+    if (op.state === 'OUT_CANCEL_PENDING') {
       if (
         (rc.stage === 'cancel_out' && (rc.status === 'cancelled_sealed' || rc.status === 'rejected')) ||
         (rc.stage === 'out' && (rc.status === 'rejected' || rc.status === 'cancelled_sealed'))
       ) {
-        this.transitionToVoidedInTx(curOp, rc.reason || 'out_cancelled_sealed', nowMs);
+        this.transitionToVoidedInTx(op, rc.reason || 'out_cancelled_sealed', nowMs);
         return { acked: true };
       }
       if (
         (rc.stage === 'cancel_out' && (rc.status === 'already_committed' || rc.status === 'committed')) ||
         (rc.stage === 'out' && (rc.status === 'committed' || rc.status === 'already_committed'))
       ) {
-        if (!curOp.inNeverPublished || curOp.inPublishedAtMs !== null) {
-          return { acked: false, code: 'COOP_IN_PUBLISHED_GUARD', reason: '违反 in_never_published 守卫，禁止直退。' };
+        if (!op.inNeverPublished || op.inPublishedAtMs !== null) {
+          return fail('COOP_IN_PUBLISHED_GUARD', '违反 in_never_published 守卫，禁止直退。');
         }
-        this.transitionToRefundPendingInTx(
-          curOp,
-          rc.escrowPayload ?? null,
-          rc.escrowDigest ?? null,
-          { reason: 'already_committed_on_cancel_out' },
-          true,
-          nowMs,
-        );
+        if (!this.storeSourceEscrowInTx(op, rc.escrowPayload, rc.escrowDigest, nowMs)) {
+          return fail('COOP_ESCROW_MISSING', '迟到实扣缺少源托管原件/摘要或与已固化托管冲突，拒绝直退。');
+        }
+        const fresh = this.getOpByIdInTx(op.opId)!;
+        this.transitionToRefundPendingInTx(fresh, { reason: 'already_committed_on_cancel_out' }, true, nowMs);
         return { acked: true };
       }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `OUT_CANCEL_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      return fail('COOP_STAGE_MISMATCH', `OUT_CANCEL_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    if (curOp.state === 'IN_PENDING') {
-      if (rc.stage === 'in' && (rc.status === 'committed' || rc.status === 'already_applied' || rc.status === 'rejected' || rc.status === 'cancelled_sealed')) {
-        return this.settleTargetWorkReceiptInTx(curOp, rc, nowMs);
+    if (op.state === 'IN_PENDING') {
+      if (rc.stage === 'in' && (rc.status === 'committed' || rc.status === 'already_applied')) {
+        if (!this.bothPreauthsConfirmedInTx(op.opId)) {
+          return fail('COOP_PREAUTH_NOT_CONFIRMED', '双端预占尚未全部确认，禁止受理目标执行回执。');
+        }
+        if (isHelpCoopAction(op.actionType) && !this.isLeaseStillActive(op.leaseId, op.initiatorDuoId, op.targetDuoId)) {
+          return fail('COOP_NO_ACTIVE_LEASE', '租约已失效，禁止首次执行互助回执。');
+        }
+        return this.settleTargetWorkReceiptInTx(op, rc, nowMs);
+      }
+      if (rc.stage === 'in' && (rc.status === 'rejected' || rc.status === 'cancelled_sealed')) {
+        if (isTransferCoopAction(op.actionType)) {
+          if (!op.escrowPayload || !op.escrowDigest) return fail('COOP_ESCROW_MISSING', '缺少源托管原件，禁止进入退款。');
+          this.transitionToRefundPendingInTx(op, rc.targetProof ?? { status: rc.status, reason: rc.reason || 'target_rejected' }, false, nowMs);
+          return { acked: true };
+        }
+        return this.settleTargetWorkReceiptInTx(op, { ...rc, status: 'rejected' }, nowMs);
       }
       if (rc.stage === 'out' && (rc.status === 'committed' || rc.status === 'already_committed')) {
-        return { acked: true }; // 上一阶段重复回执幂等确认
+        const d = typeof rc.escrowDigest === 'string' ? rc.escrowDigest.trim() : '';
+        if (!op.escrowDigest || d !== op.escrowDigest) return fail('COOP_ESCROW_DIGEST_MISMATCH', '重复 out 回执摘要与源托管不一致。');
+        return { acked: true };
       }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `IN_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      return fail('COOP_STAGE_MISMATCH', `IN_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    if (curOp.state === 'IN_CANCEL_PENDING') {
+    if (op.state === 'IN_CANCEL_PENDING') {
       if (
         (rc.stage === 'cancel_in' && (rc.status === 'already_applied' || rc.status === 'committed')) ||
         (rc.stage === 'in' && (rc.status === 'committed' || rc.status === 'already_applied'))
       ) {
-        // 绝不退款！复用与 IN_PENDING 完全相同的结算分支
-        return this.settleTargetWorkReceiptInTx(curOp, rc, nowMs);
+        return this.settleTargetWorkReceiptInTx(op, rc, nowMs);
       }
       if (
         (rc.stage === 'cancel_in' && (rc.status === 'cancelled_sealed' || rc.status === 'rejected')) ||
         (rc.stage === 'in' && (rc.status === 'rejected' || rc.status === 'cancelled_sealed'))
       ) {
-        return this.settleTargetWorkReceiptInTx(curOp, { ...rc, status: 'rejected' }, nowMs);
+        if (isTransferCoopAction(op.actionType)) {
+          if (!op.escrowPayload || !op.escrowDigest) return fail('COOP_ESCROW_MISSING', '缺少源托管原件，禁止进入退款。');
+          this.transitionToRefundPendingInTx(op, rc.targetProof ?? { status: rc.status, reason: rc.reason || 'target_rejected' }, false, nowMs);
+          return { acked: true };
+        }
+        return this.settleTargetWorkReceiptInTx(op, { ...rc, status: 'rejected' }, nowMs);
       }
-      if (rc.stage === 'out' || rc.stage === 'cancel_out' || rc.stage === 'in') {
-        return { acked: true }; // 已结算过的旧阶段重复回执幂等确认
-      }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `IN_CANCEL_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      if (rc.stage === 'out' || rc.stage === 'cancel_out') return { acked: true };
+      return fail('COOP_STAGE_MISMATCH', `IN_CANCEL_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    if (curOp.state === 'REFUND_PENDING') {
+    if (op.state === 'REFUND_PENDING') {
       if (rc.stage === 'refund' && (rc.status === 'committed' || rc.status === 'already_applied')) {
+        if (!op.escrowPayload || !op.escrowDigest) return fail('COOP_ESCROW_MISSING', '缺少源托管原件/摘要，拒绝 REFUNDED。');
+        const d = typeof rc.escrowDigest === 'string' ? rc.escrowDigest.trim() : '';
+        if (!d || d !== op.escrowDigest) {
+          return fail('COOP_REFUND_DIGEST_MISMATCH', '退款确认摘要与源托管不一致，拒绝 REFUNDED。');
+        }
+        if (rc.escrowPayload && stableCanonicalJson(rc.escrowPayload) !== stableCanonicalJson(op.escrowPayload)) {
+          return fail('COOP_ESCROW_MISMATCH', '退款回执携带的托管原件与源托管不一致。');
+        }
         this.db
           .prepare(
             `UPDATE duo_coop_ops
              SET state = 'REFUNDED', terminal_reason = 'refunded', version = version + 1, updated_at_ms = ?
              WHERE op_id = ?`,
           )
-          .run(nowMs, curOp.opId);
-        this.withdrawPendingTicketsInTx(curOp.opId, ['refund'], nowMs);
-        this.releaseDailyLimitsForOp(curOp.opId, nowMs);
-        // 铁律：REFUNDED 后必须向所有未消费预占角色（尤其目标方受赠/照料名额）补投 preauth_release 至各自 ACK（noRefundAssets=true）
-        const fresh = this.getOpByIdInTx(curOp.opId)!;
+          .run(nowMs, op.opId);
+        this.withdrawPendingTicketsInTx(op.opId, ['refund'], nowMs);
+        this.releaseDailyLimitsForOp(op.opId, nowMs);
+        const fresh = this.getOpByIdInTx(op.opId)!;
         this.emitPreauthReleasesForOpInTx(fresh, nowMs);
         return { acked: true };
       }
-      if (rc.stage === 'out' || rc.stage === 'cancel_out' || rc.stage === 'in' || rc.stage === 'cancel_in') {
-        return { acked: true }; // 旧阶段重复回执幂等确认
+      if ((rc.stage === 'out' || rc.stage === 'in' || rc.stage === 'cancel_out' || rc.stage === 'cancel_in') && rc.status === 'rejected') {
+        return { acked: true };
       }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `REFUND_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      if (rc.stage === 'out' && (rc.status === 'committed' || rc.status === 'already_committed')) {
+        const d = typeof rc.escrowDigest === 'string' ? rc.escrowDigest.trim() : '';
+        if (op.escrowDigest && d === op.escrowDigest) return { acked: true };
+      }
+      return fail('COOP_STAGE_MISMATCH', `REFUND_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    if (curOp.state === 'REWARD_PENDING') {
+    if (op.state === 'REWARD_PENDING') {
       if (
         rc.stage === 'reward' &&
         (rc.status === 'committed' || rc.status === 'already_applied' || rc.status === 'already_capped')
@@ -3923,23 +4868,20 @@ export class DuoCoopEngine {
                  terminal_reason = 'reward_settled', version = version + 1, updated_at_ms = ?
              WHERE op_id = ?`,
           )
-          .run(capped, nowMs, curOp.opId);
-        this.withdrawPendingTicketsInTx(curOp.opId, ['reward'], nowMs);
+          .run(capped, nowMs, op.opId);
+        this.withdrawPendingTicketsInTx(op.opId, ['reward'], nowMs);
         if (capped) {
           this.db
             .prepare("UPDATE duo_coop_daily_limits SET status = 'RELEASED', updated_at_ms = ? WHERE op_id = ? AND bucket = 'helper_reward' AND status = 'ACTIVE'")
-            .run(nowMs, curOp.opId);
+            .run(nowMs, op.opId);
         }
-        // 互助类绝不发 escrow_release！
         return { acked: true };
       }
-      if (rc.stage === 'in' || rc.stage === 'cancel_in') {
-        return { acked: true }; // 旧阶段重复回执幂等确认
-      }
-      return { acked: false, code: 'COOP_STAGE_MISMATCH', reason: `REWARD_PENDING 不接受 ${rc.stage}/${rc.status}。` };
+      if (rc.stage === 'in' || rc.stage === 'cancel_in') return { acked: true };
+      return fail('COOP_STAGE_MISMATCH', `REWARD_PENDING 不接受 ${rc.stage}/${String(rc.status)}。`);
     }
 
-    return { acked: false, code: 'COOP_UNHANDLED_STATE', reason: `未处理的状态转移：${curOp.state}` };
+    return fail('COOP_UNHANDLED_STATE', `未处理的状态转移：${op.state}`);
   }
 
   getOpById(opId: string): CoopOpRecord | null {
@@ -3976,25 +4918,44 @@ export class DuoCoopEngine {
     return rows.map((r) => JSON.parse(r.payload_json) as CoopStageTicket);
   }
 
-  private listPendingTicketsForExecutorInTx(petId: string, saveId: string, saveGen: number): CoopStageTicket[] {
-    const rows = (saveId
-      ? this.db
-          .prepare(
-            `SELECT payload_json FROM duo_coop_stage_outbox
-             WHERE executor_duo_id = ? AND executor_save_id = ? AND executor_save_gen = ? AND status = 'PENDING'
-               AND (op_id IS NULL OR NOT EXISTS (SELECT 1 FROM duo_coop_ops p WHERE p.op_id = duo_coop_stage_outbox.op_id AND p.state = 'FROZEN_RECONCILE'))
-             ORDER BY created_at_ms ASC, rowid ASC`,
-          )
-          .all(petId, saveId, saveGen)
-      : this.db
-          .prepare(
-            `SELECT payload_json FROM duo_coop_stage_outbox
-             WHERE executor_duo_id = ? AND status = 'PENDING'
-               AND (op_id IS NULL OR NOT EXISTS (SELECT 1 FROM duo_coop_ops p WHERE p.op_id = duo_coop_stage_outbox.op_id AND p.state = 'FROZEN_RECONCILE'))
-             ORDER BY created_at_ms ASC, rowid ASC`,
-          )
-          .all(petId)) as Array<{ payload_json: string }>;
+  private listPendingTicketsForExecutorInTx(petId: string, saveId: string, saveGen: number, nowMs = Date.now()): CoopStageTicket[] {
+    // 绝不按空档代兜底投递他人票：名册必须精确命中 executor_duo_id + executor_save_id + executor_save_gen
+    if (!petId || !saveId || !Number.isInteger(saveGen) || saveGen < 1) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT ticket_id, stage, payload_json FROM duo_coop_stage_outbox
+         WHERE executor_duo_id = ? AND executor_save_id = ? AND executor_save_gen = ? AND status = 'PENDING'
+           AND (op_id IS NULL OR NOT EXISTS (SELECT 1 FROM duo_coop_ops p WHERE p.op_id = duo_coop_stage_outbox.op_id AND p.state = 'FROZEN_RECONCILE'))
+         ORDER BY created_at_ms ASC, rowid ASC`,
+      )
+      .all(petId, saveId, saveGen) as Array<{ ticket_id: string; stage: string; payload_json: string }>;
+    const mark = this.db.prepare('UPDATE duo_coop_stage_outbox SET delivered_at_ms = COALESCE(delivered_at_ms, ?) WHERE ticket_id = ?');
+    for (const r of rows) {
+      if (r.stage === 'out' || r.stage === 'in') mark.run(nowMs, r.ticket_id);
+    }
     return rows.map((r) => JSON.parse(r.payload_json) as CoopStageTicket);
+  }
+
+  lookupPreauthLinksByRequest(
+    saveInstanceId: string,
+    saveGeneration: number,
+    clientRequestId: string,
+  ): Array<{ role: CoopExecutorRole; preauthKey: string; preauthId: string; status: string; opId: string | null; envelope: CoopPreauthEnvelope }> {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM duo_coop_preauth_links
+         WHERE source_save_instance_id = ? AND source_save_generation = ? AND client_request_id = ?
+         ORDER BY role ASC`,
+      )
+      .all(saveInstanceId, saveGeneration, clientRequestId) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      role: String(r.role) as CoopExecutorRole,
+      preauthKey: String(r.preauth_key),
+      preauthId: String(r.preauth_id || ''),
+      status: String(r.status || ''),
+      opId: r.op_id ? String(r.op_id) : null,
+      envelope: parseJsonSafe<CoopPreauthEnvelope | undefined>(r.envelope_json, undefined) ?? this.buildEnvelopeFromRow(r),
+    }));
   }
 
   listPreauthLinks(opId?: string): Array<{

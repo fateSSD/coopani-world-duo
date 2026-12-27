@@ -56,6 +56,9 @@ export interface PetProjection {
   sickEpisodeId?: string;
   sickSampledAtMs?: number;
   isSick?: boolean;
+  /** 仅本机使用的 v2.4 协作能力就绪标记与权威服务日（云端上传前剥离）。 */
+  duoCoopV2?: boolean;
+  serviceDate?: string;
   lifeWeather: string;
   asleepUntil: string;
   isSleeping: boolean;
