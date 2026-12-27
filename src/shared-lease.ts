@@ -433,7 +433,7 @@ export class SharedLeaseEngine {
           decorSampledAtMs: 0,
           sourceSaveId: String(row.source_save_id ?? ''),
           sourceSaveGen: Number(row.source_save_gen ?? 0),
-          leaseId: activeLeaseId || rowLeaseId,
+          leaseId: leaseMismatch ? '' : rowLeaseId,
           sharingEnabled: false,
         };
       }
