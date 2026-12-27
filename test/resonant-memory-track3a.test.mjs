@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
@@ -227,6 +228,15 @@ test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ �
       }, t0 + 50),
       /E_PROVENANCE_NOT_FOUND/,
     );
+    // 已过期的冰箱贴不可作为溯源依据
+    const shortFridge = store.mutateHousehold('yinyu', NAMES.yinyu, 'fridge_post', { text: '24 小时短效便签', ttlHours: 24 }, t0).fridgeNote;
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'yinyu', petName: NAMES.yinyu, summary: '引用过期冰箱贴',
+        source_kind: 'fridge', source_ref_id: shortFridge.id,
+      }, t0 + 25 * HOUR),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
     // 越权引用他人合租合约
     assert.throws(
       () => store.saveDigest({
@@ -236,7 +246,50 @@ test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ �
       /E_PROVENANCE_NOT_FOUND/,
     );
 
+    // P0-1：messages 溯源防跨宠私聊越权（主人私聊 A 不可被 B 溯源；A→B 私聊不可被 C 溯源）
+    const ownerPrivateToYinyu = store.submitHumanSay({ text: '主人悄悄告诉小银鱼一件事', targetPetId: 'yinyu' }, t0 + 65);
+    assert.equal(ownerPrivateToYinyu.accepted, true);
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'chloe', petName: NAMES.chloe, summary: '克罗艾试图越权引用主人发给小银鱼的私聊',
+        source_kind: 'messages', source_ref_id: ownerPrivateToYinyu.message.eventId,
+      }, t0 + 66),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+    // 发起对象本人（yinyu）可正常溯源该条主人私聊
+    const yinyuOwnPrivate = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '小银鱼记下主人单独叮嘱',
+      source_kind: 'messages', source_ref_id: ownerPrivateToYinyu.message.eventId,
+    }, t0 + 67);
+    assert.equal(yinyuOwnPrivate.created, true);
+    // A→B 私聊不可被第三方 guest 越权溯源（即使 scope='room'）
+    const abPrivateMsg = store.submitMessage({
+      originPetId: 'yinyu', originPetName: NAMES.yinyu, targetPetId: 'chloe', text: '咱俩的秘密计划',
+    }, t0 + 68);
+    assert.equal(abPrivateMsg.accepted, true);
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'guest', petName: '访客', summary: '第三方访客试图越权溯源 AB 私聊',
+        source_kind: 'messages', source_ref_id: abPrivateMsg.message.eventId,
+      }, t0 + 69),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'guest', petName: '访客', summary: '第三方访客用数字 ID 越权溯源 AB 私聊',
+        source_kind: 'messages', source_ref_id: String(abPrivateMsg.message.id),
+      }, t0 + 70),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+
     // 2. 虚假 ID 拒收 E_PROVENANCE_NOT_FOUND，连续 5 次触发 60 分钟 E_CIRCUIT_OPEN 熔断
+    // 注：chloe 在上方已有 1 次拒收，先用一次合法写入归零 chloe 计数以精确测 5 次触发
+    const chloeReset = store.saveDigest({
+      petId: 'chloe', petName: NAMES.chloe, summary: '归零前合法记录',
+      source_kind: 'messages', source_ref_id: abPrivateMsg.message.eventId,
+    }, t0 + 80);
+    assert.equal(chloeReset.created, true);
+
     for (let i = 1; i <= 5; i++) {
       assert.throws(
         () => store.saveDigest({
@@ -250,7 +303,7 @@ test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ �
     assert.throws(
       () => store.saveDigest({
         petId: 'chloe', petName: NAMES.chloe, summary: '熔断期合法写入仍被拦',
-        source_kind: 'messages', source_ref_id: msgRes.message.eventId,
+        source_kind: 'messages', source_ref_id: abPrivateMsg.message.eventId,
       }, t0 + 1000),
       /E_CIRCUIT_OPEN/,
     );
@@ -262,11 +315,28 @@ test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ �
       }, t0 + 105 + 59 * MIN),
       /E_CIRCUIT_OPEN/,
     );
-    // 超过 60 分钟后自动恢复，且合法写入成功归零 consecutive_rejects
+    // P2-2：超过 60 分钟熔断自然到期后，若先发生 1 次校验失败，应先归零旧计数再记为第 1 次失败，不得 1 次失败就立刻再锁 60 分钟
+    const afterExpiry = t0 + 105 + 60 * MIN + 1000;
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'chloe', petName: NAMES.chloe, summary: '到期后单次失误',
+        source_kind: 'messages', source_ref_id: 'still-fake-once',
+      }, afterExpiry),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+    const dbAfterOnce = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
+    const ledgerAfterOnce = dbAfterOnce
+      .prepare("SELECT consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = 'chloe'")
+      .get();
+    dbAfterOnce.close();
+    assert.equal(ledgerAfterOnce.consecutive_rejects, 1, '到期后首次失败应先归零再 +1');
+    assert.equal(ledgerAfterOnce.circuit_open_until_ms, 0, '到期后首次失败不得立刻再次熔断');
+
+    // 紧接着发起合法写入必须放行并归零 consecutive_rejects
     const recovered = store.saveDigest({
-      petId: 'chloe', petName: NAMES.chloe, summary: '熔断结束恢复正常写入',
-      source_kind: 'messages', source_ref_id: msgRes.message.eventId,
-    }, t0 + 105 + 60 * MIN + 1000);
+      petId: 'chloe', petName: NAMES.chloe, summary: '熔断结束单次失误后合法写入正常放行',
+      source_kind: 'messages', source_ref_id: abPrivateMsg.message.eventId,
+    }, afterExpiry + 1000);
     assert.equal(recovered.created, true);
     const db = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
     const row = db.prepare("SELECT consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = 'chloe'").get();
@@ -537,7 +607,7 @@ test('轨道三 A-6：duo-digest.jsonl 严格过滤 T1_CANDIDATE + 共振补推 
     await homes.a.world.tick();
     assert.equal(readFileSync(inboxPath(sb, 'a'), 'utf8'), rawAfterSecondA);
 
-    // 5. 创建替代新条目并 soft-supersede 旧条目 → 严格仅追加 1 行软失效，不重写原有字节
+    // 5. P1-3：创建替代新条目（仍为 T1_CANDIDATE）→ 禁止 new_digest_id 指向未共振 T1_CANDIDATE（报 E_INVALID_TIER_TRANSITION）
     const newSave = await tool(homes.a, 'duo_digest').handler({
       action: 'save',
       summary: '博物馆改到周日下午两点',
@@ -549,6 +619,28 @@ test('轨道三 A-6：duo-digest.jsonl 严格过滤 T1_CANDIDATE + 共振补推 
     const newIdMatch = /#(\d+)/.exec(newSave.text);
     assert.ok(newIdMatch, newSave.text);
     const newDigestId = Number(newIdMatch[1]);
+
+    const prematureSup = await tool(homes.a, 'duo_digest').handler({
+      action: 'supersede',
+      digest_key: 'pet:yinyu:museum-1',
+      new_digest_id: newDigestId,
+      reason: '试图用未共振新条替代',
+    });
+    assert.equal(prematureSup.failed, true, 'new_digest_id 指向 T1_CANDIDATE 必须被拒');
+    assert.ok(prematureSup.text.includes('E_INVALID_TIER_TRANSITION'), prematureSup.text);
+
+    // 室友先对新条 museum-2 独立共鸣晋升 T2_RESONANT，再软失效旧条 museum-1
+    const secNew = await tool(homes.b, 'duo_digest').handler({
+      action: 'second',
+      digest_id: newDigestId,
+      seconded_note: '周日下午正好有空',
+    });
+    assert.equal(secNew.failed, undefined, secNew.text);
+    await homes.a.world.tick();
+    await homes.b.world.tick();
+    const rawAfterSecond2A = readFileSync(inboxPath(sb, 'a'), 'utf8');
+    const rawAfterSecond2B = readFileSync(inboxPath(sb, 'b'), 'utf8');
+    assert.equal(rawAfterSecond2A.trimEnd().split('\n').length, 2, 'museum-2 共振后应追加第 2 行');
 
     const supOut = await tool(homes.a, 'duo_digest').handler({
       action: 'supersede',
@@ -563,12 +655,12 @@ test('轨道三 A-6：duo-digest.jsonl 严格过滤 T1_CANDIDATE + 共振补推 
     const rawAfterSupA = readFileSync(inboxPath(sb, 'a'), 'utf8');
     const rawAfterSupB = readFileSync(inboxPath(sb, 'b'), 'utf8');
     // 仅追加不重写验证：旧文件全部字节必须严格作为新文件前缀保留
-    assert.equal(rawAfterSupA.startsWith(rawAfterSecondA), true, 'duo-digest.jsonl 必须仅追加不重写');
-    assert.equal(rawAfterSupB.startsWith(rawAfterSecondB), true, '乙方 duo-digest.jsonl 必须仅追加不重写');
+    assert.equal(rawAfterSupA.startsWith(rawAfterSecond2A), true, 'duo-digest.jsonl 必须仅追加不重写');
+    assert.equal(rawAfterSupB.startsWith(rawAfterSecond2B), true, '乙方 duo-digest.jsonl 必须仅追加不重写');
 
-    const linesA2 = rawAfterSupA.trimEnd().split('\n');
-    assert.equal(linesA2.length, 2, '此时应仅多出 1 条软失效行（新条 museum-2 仍为 T1_CANDIDATE 不得写入）');
-    const supRec = JSON.parse(linesA2[1]);
+    const linesA3 = rawAfterSupA.trimEnd().split('\n');
+    assert.equal(linesA3.length, 3, '应依次包含 museum-1 共振行、museum-2 共振行、museum-1 软失效行');
+    const supRec = JSON.parse(linesA3[2]);
     assert.equal(supRec.op, 'supersede');
     assert.equal(supRec.sourceWorld, 'duo-digest');
     assert.equal(supRec.targetSourceKey, 'pet:yinyu:museum-1');
@@ -583,12 +675,71 @@ test('轨道三 A-6：duo-digest.jsonl 严格过滤 T1_CANDIDATE + 共振补推 
     // 验证 duo-runtime-meta.json 分开追踪 syncedResonantKeys 与 syncedSupersededKeys
     const metaA = readMeta(sb, 'a');
     assert.ok(metaA.syncedResonantKeys.includes('pet:yinyu:museum-1'));
-    assert.ok(!metaA.syncedResonantKeys.includes('pet:yinyu:museum-2'));
+    assert.ok(metaA.syncedResonantKeys.includes('pet:yinyu:museum-2'));
     assert.ok(metaA.syncedSupersededKeys.includes('pet:yinyu:museum-1'));
     assert.equal(homes.a.events.length, 0, '全程静默写入不触发任何 pushEvent');
     assert.equal(homes.b.events.length, 0, '全程静默写入不触发室友任何 pushEvent');
   } finally {
     for (const h of Object.values(homes)) await h?.world.stop().catch(() => {});
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-6b（P2-3）：环缓冲满 500 条淘汰旧共振键后软失效仍补推；首拍 lastSnapshot 为空走本地 Hub 不丢更新游标', async () => {
+  const sb = makeSandbox();
+  let homeA = null;
+  let homeB = null;
+  try {
+    // 预置两条已共振记录（1 条 pet 共振 + 1 条 auto 自动收束）
+    const seed = new DuoHubStore(sb.hubDir, { digestWriteCooldownMs: 0 });
+    seed.upsertPet(petProjection('yinyu', NAMES.yinyu));
+    seed.upsertPet(petProjection('chloe', NAMES.chloe));
+    const oldPet = seed.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '很久以前共振过的偏好', digestKey: 'pet:yinyu:ancient-1',
+    }, Date.now() - 10_000);
+    const oldResonant = seed.secondDigest({
+      petId: 'chloe', petName: NAMES.chloe, digestId: oldPet.digest.id, secondedNote: '确认过',
+    }, Date.now() - 9_000);
+    seed.close();
+
+    // 模拟甲方运行时元数据中 500 条环缓冲已被更新的键顶满，ancient-1 已被淘汰出 syncedResonantKeys
+    writeFileSync(join(sb.a.data, 'duo-runtime-meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      last_tick_at_ms: 0,
+      clock_rollback_alert: null,
+      syncedDigestKeys: Array.from({ length: 500 }, (_, i) => `newer:${i}`),
+      syncedResonantKeys: Array.from({ length: 500 }, (_, i) => `newer:${i}`),
+      syncedSupersededKeys: [],
+      lastSyncedDigestId: oldResonant.digest.id,
+      lastSyncedDigestUpdatedAtMs: oldResonant.digest.updatedAtMs,
+      lastFridgeUnreadSig: '',
+    }));
+
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+
+    // 故意清空 homeA 的 lastSnapshot，直接触发 supersede（验证首拍/快照为空时仍走 updatedAfterMs 游标且兜底识别 secondedAtMs !== null）
+    homeA.world.lastSnapshot = null;
+    const sup = await tool(homeA, 'duo_digest').handler({
+      action: 'supersede',
+      digest_key: 'pet:yinyu:ancient-1',
+      reason: '久远偏好已变更',
+    });
+    assert.equal(sup.failed, undefined, sup.text);
+
+    assert.equal(existsSync(inboxPath(sb, 'a')), true, '即使出环超过 500 条且 lastSnapshot 为空，仍必须追加软失效行');
+    const lines = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n');
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]);
+    assert.equal(rec.op, 'supersede');
+    assert.equal(rec.targetSourceKey, 'pet:yinyu:ancient-1');
+    assert.equal(rec.supersededBySourceKey, null);
+    assert.equal(rec.reason, '久远偏好已变更');
+  } finally {
+    await homeA?.world.stop().catch(() => {});
+    await homeB?.world.stop().catch(() => {});
     sb.cleanup();
   }
 });

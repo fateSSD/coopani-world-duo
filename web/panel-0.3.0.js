@@ -1218,8 +1218,8 @@ export default {
             </header>
             ${loadError ? `<div class="duo-feedback is-err" role="alert">${esc(isZh ? `纪要读取失败：${loadError}` : `Could not load digests: ${loadError}`)}</div>` : ''}
             <div class="duo-digest-guide">${isZh
-              ? '同居纪要已同步写入开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>；若已安装并启用『拾光手账』将自动沉淀为长期记忆，未安装时所有纪要仍完整保存在本页。'
-              : 'Digests are appended to the open inbox <code>keepsake-inbox/duo-digest.jsonl</code>. With Keepsake Memory enabled they become long-term memories; otherwise they stay complete on this page.'}</div>
+              ? '仅<strong>双宠共鸣</strong>与<strong>自动收束</strong>条目会追加写入开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>（待室友共鸣的候选手记暂不入箱）；若已安装并启用『拾光手账』将自动沉淀为长期记忆，未安装时所有纪要仍完整保存在本页。'
+              : 'Only <strong>Resonant</strong> and <strong>Auto digest</strong> entries are appended to the open inbox <code>keepsake-inbox/duo-digest.jsonl</code> (awaiting-resonance candidates stay here). With Keepsake Memory enabled they become long-term memories; otherwise all digests stay complete on this page.'}</div>
             <div class="duo-digest-filters">
               <input type="search" class="duo-input" data-role="digest-keyword" value="${esc(keywordDraft)}" placeholder="${isZh ? '搜索纪要关键词…' : 'Search digests…'}" />
               <div class="duo-chat-targets" role="group" aria-label="${isZh ? '来源' : 'Source'}">

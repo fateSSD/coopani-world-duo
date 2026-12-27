@@ -288,9 +288,13 @@ export class DuoWorld implements World {
     const meta = this.runtimeMeta;
     const snapLatestId = this.lastSnapshot?.latestDigestId ?? 0;
     const snapLatestUpdated = this.lastSnapshot?.latestDigestUpdatedAtMs;
-    const supportsUpdatedCursor = snapLatestUpdated !== undefined;
+    // 本机 Hub、已有 updatedAtMs 水位、或快照带 latestDigestUpdatedAtMs 时一律走变更游标，防止首拍 lastSnapshot 为空时误退回 afterId 丢更新
+    const supportsUpdatedCursor =
+      snapLatestUpdated !== undefined
+      || meta.lastSyncedDigestUpdatedAtMs > 0
+      || client.mode === 'local';
     if (!force) {
-      if (supportsUpdatedCursor) {
+      if (snapLatestUpdated !== undefined) {
         if (snapLatestUpdated <= meta.lastSyncedDigestUpdatedAtMs && snapLatestId <= meta.lastSyncedDigestId) {
           return;
         }
@@ -316,18 +320,24 @@ export class DuoWorld implements World {
         // 严格过滤：未共振的 T1_CANDIDATE 绝不写入 duo-digest.jsonl
         continue;
       }
+      if (tier === 'SUPERSEDED') {
+        // 仅对曾导出的条目追加软失效事件行：除近期 500 条环缓冲外，兜底结合 source='auto' 或 secondedAtMs!==null 防历史共振条出环后漏推
+        const wasExported =
+          resonantSet.has(d.digestKey)
+          || d.source === 'auto'
+          || d.secondedAtMs !== null;
+        if (wasExported && !supersededSet.has(d.digestKey)) {
+          toAppendSupersede.push({ digest: d, supersededBySourceKey: d.supersededByDigestKey ?? null });
+          supersededSet.add(d.digestKey);
+          newSupersededKeys.push(d.digestKey);
+        }
+        continue;
+      }
       if (d.source === 'auto' || tier === 'T2_RESONANT') {
         if (!resonantSet.has(d.digestKey)) {
           toAppendResonant.push(d);
           resonantSet.add(d.digestKey);
           newResonantKeys.push(d.digestKey);
-        }
-      } else if (tier === 'SUPERSEDED') {
-        // 仅对已导出到 duo-digest.jsonl 的条目追加轻量软失效事件行（严格幂等）
-        if (resonantSet.has(d.digestKey) && !supersededSet.has(d.digestKey)) {
-          toAppendSupersede.push({ digest: d, supersededBySourceKey: d.supersededByDigestKey ?? null });
-          supersededSet.add(d.digestKey);
-          newSupersededKeys.push(d.digestKey);
         }
       }
     }

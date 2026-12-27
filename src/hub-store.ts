@@ -39,6 +39,7 @@ import {
   type HumanSayRequest,
   type HumanSayResult,
   type InboxScope,
+  isExpiredFridgeNote,
   localDateKey,
   localIso,
   normalizeWakeTier,
@@ -641,12 +642,22 @@ export class DuoHubStore {
     const cur = this.db
       .prepare('SELECT consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = ? AND local_day = ?')
       .get(petId, localDay) as { consecutive_rejects: number; circuit_open_until_ms: number };
-    const nextRejects = Number(cur.consecutive_rejects) + 1;
+    // 60 分钟熔断自然到期后先清零旧连续失败计数再 +1，避免到期后 1 次失败即立刻再次锁死 60 分钟
+    const expiredCircuit = Number(cur.circuit_open_until_ms) > 0 && Number(cur.circuit_open_until_ms) <= ms;
+    const baseRejects = expiredCircuit ? 0 : Number(cur.consecutive_rejects);
+    const nextRejects = baseRejects + 1;
     const circuitOpened = nextRejects >= DIGEST_CIRCUIT_FAIL_THRESHOLD;
-    const circuitUntil = circuitOpened ? ms + DIGEST_CIRCUIT_OPEN_MS : Number(cur.circuit_open_until_ms);
+    const circuitUntil = circuitOpened
+      ? ms + DIGEST_CIRCUIT_OPEN_MS
+      : (expiredCircuit ? 0 : Number(cur.circuit_open_until_ms));
     this.db
       .prepare('UPDATE duo_digest_guard_ledger SET consecutive_rejects = ?, circuit_open_until_ms = ? WHERE pet_id = ? AND local_day = ?')
       .run(nextRejects, circuitUntil, petId, localDay);
+    if (expiredCircuit) {
+      this.db
+        .prepare('UPDATE duo_digest_guard_ledger SET circuit_open_until_ms = 0 WHERE pet_id = ? AND circuit_open_until_ms <= ?')
+        .run(petId, ms);
+    }
     return { consecutiveRejects: nextRejects, circuitOpened, circuitOpenUntilMs: circuitUntil };
   }
 
@@ -662,7 +673,7 @@ export class DuoHubStore {
       .run(petId, ms);
   }
 
-  private verifyProvenanceInTx(petId: string, sourceKind: DigestSourceKind, sourceRefId: string): boolean {
+  private verifyProvenanceInTx(petId: string, sourceKind: DigestSourceKind, sourceRefId: string, nowMs: number): boolean {
     if (sourceKind === 'none') return true;
     if (!sourceRefId) return false;
     if (sourceKind === 'messages') {
@@ -681,19 +692,20 @@ export class DuoHubStore {
         scope: string;
       } | undefined;
       if (!row) return false;
+      // 与 queryInbox 统一可见性口径：仅允许本人发出、定向发给本人、或全员/未定向广播消息，严禁跨宠私聊越权溯源
       return (
-        row.scope === 'room'
-        || row.origin_pet_id === petId
+        row.origin_pet_id === petId
         || row.target_pet_id === petId
         || row.target_pet_id === 'all'
         || row.target_pet_id === ''
       );
     }
     if (sourceKind === 'fridge') {
-      const h = this.getKv<HouseholdState>('household');
+      const h = this.getHousehold();
       const notes = Array.isArray(h?.fridgeNotes) ? h.fridgeNotes : [];
       const hit = notes.find((n) => n.id === sourceRefId);
       if (!hit) return false;
+      if (!this.clockFrozen && isExpiredFridgeNote(hit, nowMs)) return false;
       return (
         hit.targetPetId === 'all'
         || hit.targetPetId === petId
@@ -912,7 +924,7 @@ export class DuoHubStore {
         if (!rawRefId) {
           return failAndRecord('E_PROVENANCE_REQUIRED', `当 source_kind="${sourceKind}" 时必须提供有效的 source_ref_id。`);
         }
-        if (!this.verifyProvenanceInTx(petId, sourceKind, rawRefId)) {
+        if (!this.verifyProvenanceInTx(petId, sourceKind, rawRefId, ms)) {
           return failAndRecord('E_PROVENANCE_NOT_FOUND', `未找到可溯源的 ${sourceKind} 记录（${rawRefId}）或当前桌宠无可见权。`);
         }
         sourceRefId = rawRefId;
@@ -1160,6 +1172,13 @@ export class DuoHubStore {
         const replacement = this.getDigestByIdOrKeyInTx(rawNewId);
         if (!replacement) {
           return { ok: false, error: `E_DIGEST_NOT_FOUND 替代目标纪要 #${rawNewId} 不存在。` };
+        }
+        const replacementTier = String(replacement.tier || 'T2_RESONANT');
+        if (replacementTier !== 'T2_RESONANT') {
+          return {
+            ok: false,
+            error: `E_INVALID_TIER_TRANSITION 替代目标纪要 #${rawNewId} 尚未完成室友共鸣（当前状态 ${replacementTier}），请先完成新条室友共鸣，或省略 new_digest_id 单独软失效旧条。`,
+          };
         }
         newDigestId = rawNewId;
       }

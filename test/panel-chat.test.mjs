@@ -522,6 +522,7 @@ test('面板 0.3.0：「同居纪要」页签渲染时间线、筛选与游标�
   assert.ok(html.includes('同居纪要'), '页签有标题');
   assert.ok(html.includes('共 12 条'), '标题旁有纪要总数胶囊');
   assert.ok(html.includes('keepsake-inbox/duo-digest.jsonl'), '有静态同步指引条');
+  assert.ok(html.includes('仅<strong>双宠共鸣</strong>与<strong>自动收束</strong>'), '指引条与帮助弹窗口径一致，明示仅共鸣与自动收束入箱');
   assert.ok(html.includes('拾光手账'), '指引条提到拾光手账');
   assert.ok(html.includes('2026-12-25') && html.includes('2026-12-24'), '按日分组');
   assert.ok(html.indexOf('纪要 2') < html.indexOf('纪要 1'), '按时间倒序');

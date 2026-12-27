@@ -724,7 +724,8 @@ test('同居纪要整行追加 keepsake-inbox/duo-digest.jsonl：格式对齐真
         .all();
       assert.equal(rows.length, 2);
       assert.deepEqual(rows.map((r) => r.source_key).sort(), [auto.digestKey, key].map((k) => `open-inbox:duo-digest:${k}`).sort());
-      assert.deepEqual(rows.map((r) => r.importance).sort(), [5, 6]);
+      // 新版 keepsake-memory 按 T2_RESONANT 受控先验落库为 [7, 7]
+      assert.deepEqual(rows.map((r) => r.importance).sort(), [7, 7]);
       assert.ok(rows.every((r) => r.trust_tier === 'self'));
     } else {
       // 没有并排检出 keepsake-memory 源码时跳过（可用 DUO_KEEPSAKE_DIR 指定目录）
