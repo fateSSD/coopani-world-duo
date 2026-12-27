@@ -42,7 +42,6 @@ import {
   isUnreadFridgeNote,
   clipChars,
   type DigestListFilter,
-  type DigestListResult,
   type DigestQueryOptions,
   type DuoDigest,
   FRIDGE_DAILY_CAP,
@@ -323,10 +322,12 @@ export class DuoWorld implements World {
     }
   }
 
-  private roomMatchesLegacyBareKeys(digests: readonly DuoDigest[]): boolean {
+  private roomMatchesLegacyBareKeys(
+    digests: readonly DuoDigest[],
+    bareSig: Map<string, Set<string>> | null = this.readLegacyBareInboxSignatures(),
+  ): boolean {
     const meta = this.runtimeMeta;
     const legacyKeys = new Set(this.legacyBareDigestKeys());
-    const bareSig = this.readLegacyBareInboxSignatures();
     if (bareSig !== null) {
       const candidates = digests.filter((d) => legacyKeys.has(d.digestKey));
       if (candidates.length === 0) return false;
@@ -337,42 +338,63 @@ export class DuoWorld implements World {
         return sigs.has(`${String(rec.summary ?? '')}\u0000${d.createdAtMs}`);
       });
     }
-    if (legacyKeys.size === 0) return false;
-    const maxId = digests.reduce((m, d) => Math.max(m, d.id), 0);
-    const maxUpdated = digests.reduce((m, d) => Math.max(m, d.updatedAtMs || d.createdAtMs || 0), 0);
-    return maxId <= meta.lastSyncedDigestId && maxUpdated <= meta.lastSyncedDigestUpdatedAtMs;
+    // 旧收件箱不可用时保守判断：空房间或没有任何已被旧水位覆盖的纪要一律不认领旧裸键
+    if (legacyKeys.size === 0 || digests.length === 0) return false;
+    return digests.some((d) =>
+      d.id <= meta.lastSyncedDigestId
+      && (d.updatedAtMs || d.createdAtMs || 0) <= meta.lastSyncedDigestUpdatedAtMs,
+    );
+  }
+
+  private async probeLegacyOwnerInDescendingPages(client: IDuoHubClient): Promise<boolean> {
+    const bareSig = this.readLegacyBareInboxSignatures();
+    let beforeId: number | undefined;
+    let scanned = 0;
+    const MAX_PROBE_ITEMS = 1000;
+    while (scanned < MAX_PROBE_ITEMS) {
+      const page = await client.listDigests({
+        limit: 50,
+        ...(beforeId !== undefined ? { beforeId } : {}),
+      });
+      if (!page.items.length) return false;
+      if (this.roomMatchesLegacyBareKeys(page.items, bareSig)) return true;
+      scanned += page.items.length;
+      const nextBefore = page.nextBeforeId
+        ?? (page.items.length === 50 ? Math.min(...page.items.map((d) => d.id)) - 1 : null);
+      if (nextBefore === null || !Number.isFinite(nextBefore) || nextBefore <= 0 || nextBefore === beforeId) return false;
+      beforeId = nextBefore;
+    }
+    return false;
   }
 
   /** 解析当前房间导出键前缀：主房间保持裸键，其余房间加稳定前缀避免跨房同键互相覆盖/误关。 */
-  private async resolveDigestRoomScope(client: IDuoHubClient): Promise<{ roomToken: string; prefetched?: DigestListResult }> {
+  private async resolveDigestRoomScope(client: IDuoHubClient): Promise<string> {
     const meta = this.runtimeMeta;
     const roomId = (client as { roomId?: string }).roomId || this.cloudRoom?.roomId || '';
     const identity = client.mode === 'cloud'
       ? `cloud:${roomId}`
       : `local:${this.connectedHubDir || this.resolveHubDir()}`;
-    const scopedToken = () => `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
+    const scopedToken = `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
     if (!meta.digestPrimaryRoomScope && !meta.digestLegacyPending) {
-      const hasLegacy =
-        meta.syncedResonantKeys.length > 0
-        || meta.syncedSupersededKeys.length > 0
-        || meta.syncedDigestKeys.length > 0
-        || meta.lastSyncedDigestId > 0
-        || meta.lastSyncedDigestUpdatedAtMs > 0;
-      if (hasLegacy) {
+      const bareInbox = this.readLegacyBareInboxSignatures();
+      const legacyKeys = this.legacyBareDigestKeys();
+      const hasLegacyCursor = meta.lastSyncedDigestId > 0 || meta.lastSyncedDigestUpdatedAtMs > 0;
+      const hasLegacyInboxRecord = bareInbox !== null && legacyKeys.some((k) => bareInbox.has(k));
+      if (hasLegacyCursor || hasLegacyInboxRecord) {
         meta.digestLegacyPending = true;
       } else {
         meta.digestPrimaryRoomScope = identity;
         meta.digestRoomScope = identity;
-        return { roomToken: '' };
+        return '';
       }
     }
     if (!meta.digestPrimaryRoomScope && meta.digestLegacyPending) {
       if (meta.digestRoomScope === identity) {
-        return { roomToken: scopedToken() };
+        return scopedToken;
       }
-      // 旧裸键归属未知：用旧收件箱内容签名探测当前房间是否旧主房；无法确认则先按新房前缀保护旧裸键
-      const probe = await client.listDigests({ afterId: 0, limit: 50 });
-      if (this.roomMatchesLegacyBareKeys(probe.items)) {
+      // 旧裸键归属未知：倒序分页探测当前房间最新共振/历史纪要是否与旧收件箱裸键签名一致；
+      // 探测只用于判定归属，不把倒序探测结果混入正常同步游标。
+      if (await this.probeLegacyOwnerInDescendingPages(client)) {
         const wasSwitched = meta.digestRoomScope !== undefined && meta.digestRoomScope !== identity;
         meta.digestPrimaryRoomScope = identity;
         delete meta.digestLegacyPending;
@@ -382,18 +404,18 @@ export class DuoWorld implements World {
           meta.lastSyncedDigestUpdatedAtMs = 0;
         }
         this.saveRuntimeMeta(Date.now(), true);
-        return { roomToken: '' };
+        return '';
       }
       meta.digestRoomScope = identity;
       meta.lastSyncedDigestId = 0;
       meta.lastSyncedDigestUpdatedAtMs = 0;
       this.saveRuntimeMeta(Date.now(), true);
-      return { roomToken: scopedToken(), prefetched: probe };
+      return scopedToken;
     }
     if (!meta.digestPrimaryRoomScope) {
       meta.digestPrimaryRoomScope = identity;
       meta.digestRoomScope = identity;
-      return { roomToken: '' };
+      return '';
     }
     if (meta.digestRoomScope !== identity) {
       meta.digestRoomScope = identity;
@@ -401,8 +423,8 @@ export class DuoWorld implements World {
       meta.lastSyncedDigestUpdatedAtMs = 0;
       this.saveRuntimeMeta(Date.now(), true);
     }
-    if (identity === meta.digestPrimaryRoomScope) return { roomToken: '' };
-    return { roomToken: scopedToken() };
+    if (identity === meta.digestPrimaryRoomScope) return '';
+    return scopedToken;
   }
 
   /** 新云端 Hub 契约会在快照透出纪要更新水位；旧版云端缺失该字段即不支持共鸣分级/溯源。 */
@@ -417,8 +439,7 @@ export class DuoWorld implements World {
   /** 增量拉取变更纪要，严格过滤 T1_CANDIDATE，仅追加共振/自动纪要入库行与软失效事件行到私有 keepsake-inbox/duo-digest.jsonl。 */
   private async syncDigestsToInbox(client: IDuoHubClient, force = false): Promise<void> {
     const meta = this.runtimeMeta;
-    const preflight = await this.resolveDigestRoomScope(client);
-    const roomToken = preflight.roomToken;
+    const roomToken = await this.resolveDigestRoomScope(client);
     const snapLatestId = this.lastSnapshot?.latestDigestId ?? 0;
     const snapLatestUpdated = this.lastSnapshot?.latestDigestUpdatedAtMs;
     // 本机 Hub、已有 updatedAtMs 水位、或快照带 latestDigestUpdatedAtMs 时一律走变更游标，防止首拍 lastSnapshot 为空时误退回 afterId 丢更新
@@ -426,7 +447,7 @@ export class DuoWorld implements World {
       snapLatestUpdated !== undefined
       || meta.lastSyncedDigestUpdatedAtMs > 0
       || client.mode === 'local';
-    if (!preflight.prefetched && !force) {
+    if (!force) {
       if (snapLatestUpdated !== undefined) {
         if (snapLatestUpdated <= meta.lastSyncedDigestUpdatedAtMs && snapLatestId <= meta.lastSyncedDigestId) {
           return;
@@ -436,9 +457,9 @@ export class DuoWorld implements World {
       }
     }
 
-    const res = preflight.prefetched ?? (supportsUpdatedCursor
+    const res = supportsUpdatedCursor
       ? await client.listDigests({ updatedAfterMs: meta.lastSyncedDigestUpdatedAtMs, limit: 50 })
-      : await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 50 }));
+      : await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 50 });
 
     const resonantSet = new Set(meta.syncedResonantKeys);
     const supersededSet = new Set(meta.syncedSupersededKeys);
