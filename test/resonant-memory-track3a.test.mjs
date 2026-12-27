@@ -824,3 +824,57 @@ test('轨道三 A-7：旧版 v0.3.0 数据库零侵入增量迁移 + Cloud 模�
     await new Promise((ok) => server.close(ok));
   }
 });
+
+test('轨道三 A-8：换房同键按房间维度隔离，撤销只作用本房且主房间保持旧裸键兼容', async () => {
+  const sb = makeSandbox();
+  let homeA = null;
+  let homeB = null;
+  const stop = async () => {
+    await homeB?.world.stop().catch(() => {});
+    await homeA?.world.stop().catch(() => {});
+  };
+  try {
+    for (const room of [1, 2]) {
+      if (room === 2) sb.hubDir = join(sb.base, 'hub2');
+      homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+      homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+      await homeA.world.start(homeA.host);
+      await homeB.world.start(homeB.host);
+      const saved = await tool(homeA, 'duo_digest').handler({
+        action: 'save',
+        digest_key: 'same',
+        summary: `Room ${room} 约定`,
+        tag_type: 'promise',
+        due_local_date: '2026-12-29',
+      });
+      assert.equal(saved.failed, undefined, saved.text);
+      const seconded = await tool(homeB, 'duo_digest').handler({ action: 'second', digest_key: 'same' });
+      assert.equal(seconded.failed, undefined, seconded.text);
+      await homeA.world.tick();
+      await homeB.world.tick();
+      if (room === 2) {
+        const sup = await tool(homeA, 'duo_digest').handler({ action: 'supersede', digest_key: 'same' });
+        assert.equal(sup.failed, undefined, sup.text);
+        await homeA.world.tick();
+        await homeB.world.tick();
+      }
+      await stop();
+      homeA = null;
+      homeB = null;
+    }
+    const linesA = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+    const inserts = linesA.filter((r) => r.op !== 'supersede');
+    assert.equal(inserts.length, 2, '两个房间同键约定都应导出，不能因旧键去重丢失');
+    assert.equal(inserts[0].sourceKey, 'same', '主房间继续使用旧裸键');
+    assert.match(inserts[1].sourceKey, /^room:[0-9a-f]{12}:same$/, '换房后的同键记录必须带房间前缀');
+    assert.ok(inserts.some((r) => r.summary.includes('Room 1')));
+    assert.ok(inserts.some((r) => r.summary.includes('Room 2')));
+    const sups = linesA.filter((r) => r.op === 'supersede');
+    assert.equal(sups.length, 1);
+    assert.equal(sups[0].targetSourceKey, inserts[1].sourceKey, '撤销必须只指向当前房间前缀键');
+    assert.notEqual(sups[0].targetSourceKey, 'same', '不得误关主房间旧键');
+  } finally {
+    await stop();
+    sb.cleanup();
+  }
+});

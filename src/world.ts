@@ -48,6 +48,7 @@ import {
   localIso,
   normalizeWakeTier,
   saveDuoRuntimeMeta,
+  scopeDuoDigestKey,
   wrapHumanContent,
   wrapRoommateContent,
   writeMergedTripDiaries,
@@ -283,9 +284,32 @@ export class DuoWorld implements World {
     this.freezeAnnounced = frozen;
   }
 
+  /** 解析当前房间导出键前缀：主房间保持裸键，其余房间加稳定前缀避免跨房同键互相覆盖/误关。 */
+  private prepareDigestRoomScope(client: IDuoHubClient): string {
+    const meta = this.runtimeMeta;
+    const roomId = (client as { roomId?: string }).roomId || this.cloudRoom?.roomId || '';
+    const identity = client.mode === 'cloud'
+      ? `cloud:${roomId}`
+      : `local:${this.connectedHubDir || this.resolveHubDir()}`;
+    if (!meta.digestPrimaryRoomScope) {
+      meta.digestPrimaryRoomScope = identity;
+      meta.digestRoomScope = identity;
+      return '';
+    }
+    if (meta.digestRoomScope !== identity) {
+      meta.digestRoomScope = identity;
+      meta.lastSyncedDigestId = 0;
+      meta.lastSyncedDigestUpdatedAtMs = 0;
+      this.saveRuntimeMeta(Date.now(), true);
+    }
+    if (identity === meta.digestPrimaryRoomScope) return '';
+    return `room:${createHash('sha1').update(identity).digest('hex').slice(0, 12)}`;
+  }
+
   /** 增量拉取变更纪要，严格过滤 T1_CANDIDATE，仅追加共振/自动纪要入库行与软失效事件行到私有 keepsake-inbox/duo-digest.jsonl。 */
   private async syncDigestsToInbox(client: IDuoHubClient, force = false): Promise<void> {
     const meta = this.runtimeMeta;
+    const roomToken = this.prepareDigestRoomScope(client);
     const snapLatestId = this.lastSnapshot?.latestDigestId ?? 0;
     const snapLatestUpdated = this.lastSnapshot?.latestDigestUpdatedAtMs;
     // 本机 Hub、已有 updatedAtMs 水位、或快照带 latestDigestUpdatedAtMs 时一律走变更游标，防止首拍 lastSnapshot 为空时误退回 afterId 丢更新
@@ -320,33 +344,34 @@ export class DuoWorld implements World {
         // 严格过滤：未共振的 T1_CANDIDATE 绝不写入 duo-digest.jsonl
         continue;
       }
+      const exportKey = scopeDuoDigestKey(d.digestKey, roomToken);
       if (tier === 'SUPERSEDED') {
         // 仅对曾导出的条目追加软失效事件行：除近期 500 条环缓冲外，兜底结合 source='auto' 或 secondedAtMs!==null 防历史共振条出环后漏推
         const wasExported =
-          resonantSet.has(d.digestKey)
+          resonantSet.has(exportKey)
           || d.source === 'auto'
           || d.secondedAtMs !== null;
-        if (wasExported && !supersededSet.has(d.digestKey)) {
+        if (wasExported && !supersededSet.has(exportKey)) {
           toAppendSupersede.push({ digest: d, supersededBySourceKey: d.supersededByDigestKey ?? null });
-          supersededSet.add(d.digestKey);
-          newSupersededKeys.push(d.digestKey);
+          supersededSet.add(exportKey);
+          newSupersededKeys.push(exportKey);
         }
         continue;
       }
       if (d.source === 'auto' || tier === 'T2_RESONANT') {
-        if (!resonantSet.has(d.digestKey)) {
+        if (!resonantSet.has(exportKey)) {
           toAppendResonant.push(d);
-          resonantSet.add(d.digestKey);
-          newResonantKeys.push(d.digestKey);
+          resonantSet.add(exportKey);
+          newResonantKeys.push(exportKey);
         }
       }
     }
 
     if (toAppendResonant.length > 0) {
-      appendDuoDigestInbox(this.opts.dataDir, toAppendResonant);
+      appendDuoDigestInbox(this.opts.dataDir, toAppendResonant, roomToken);
     }
     if (toAppendSupersede.length > 0) {
-      appendDuoDigestSupersedeInbox(this.opts.dataDir, toAppendSupersede);
+      appendDuoDigestSupersedeInbox(this.opts.dataDir, toAppendSupersede, roomToken);
     }
 
     if (newResonantKeys.length > 0) {

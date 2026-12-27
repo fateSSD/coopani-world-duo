@@ -472,8 +472,12 @@ export interface DuoRuntimeMeta {
   syncedDigestKeys: string[];
   /** 已追加共振/自动纪要入库行的 digestKey（FIFO 上限 500）。 */
   syncedResonantKeys: string[];
-  /** 已追加软失效同步行的 digestKey（FIFO 上限 500）。 */
+  /** 已追加软失效同步行的 digestKey（FIFO 上限 500；非主房间存带房间前缀的导出键）。 */
   syncedSupersededKeys: string[];
+  /** 当前同步纪要的房间标识（本地为 hubDir，云端为 roomId），换房时重置增量游标。 */
+  digestRoomScope?: string;
+  /** 首次使用裸键导出的主房间标识；其余房间导出时带房间前缀以隔离同键条目。 */
+  digestPrimaryRoomScope?: string;
   lastSyncedDigestId: number;
   /** 增量感知 T1→T2 晋升与 SUPERSEDED 状态变更的水位（对应 duo_digests.updated_at_ms）。 */
   lastSyncedDigestUpdatedAtMs: number;
@@ -978,8 +982,14 @@ export function saveDuoRuntimeMeta(dataDir: string, meta: DuoRuntimeMeta): void 
   writeFileAtomic(join(dataDir, DUO_RUNTIME_META_FILE), JSON.stringify(meta, null, 2));
 }
 
+/** 非主房间的导出键加稳定房间前缀；主房间保持裸键以兼容旧档与 v0.3.0 对端。 */
+export function scopeDuoDigestKey(digestKey: string, roomToken?: string): string {
+  const raw = String(digestKey ?? '');
+  return roomToken ? `${roomToken}:${raw}` : raw;
+}
+
 /** 与 keepsake-memory ingestOpenJsonlInbox 对齐的单行入库记录（sourceKey = digestKey 保持幂等与 v0.3.0 向后兼容）。 */
-export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown> {
+export function buildDuoDigestInboxRecord(d: DuoDigest, roomToken?: string): Record<string, unknown> {
   const fallbackTag = d.source === 'auto' ? '自动收束' : '桌宠手记';
   const tags = [...new Set(d.tags.length ? d.tags : ['双宠同居', topicZhLabel(d.topic), fallbackTag])]
     .map((t) => clipChars(sanitizeFridgeText(t), 20))
@@ -994,7 +1004,7 @@ export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown>
     tags,
     importance: d.source === 'auto' ? 5 : 6,
     tsMs: d.createdAtMs,
-    sourceKey: d.digestKey,
+    sourceKey: scopeDuoDigestKey(d.digestKey, roomToken),
     tier,
     tagType: d.tagType ?? 'general',
     secondedBy: d.secondedByPetId ?? null,
@@ -1016,13 +1026,15 @@ export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown>
 export function buildDuoDigestSupersedeRecord(
   d: DuoDigest,
   supersededBySourceKey?: string | null,
+  roomToken?: string,
 ): Record<string, unknown> {
+  const replacementKey = supersededBySourceKey ?? d.supersededByDigestKey ?? null;
   return {
     op: 'supersede',
     sourceWorld: 'duo-digest',
-    targetSourceKey: d.digestKey,
+    targetSourceKey: scopeDuoDigestKey(d.digestKey, roomToken),
     validUntil: localIso(d.invalidatedAtMs ?? d.updatedAtMs ?? Date.now()),
-    supersededBySourceKey: supersededBySourceKey ?? d.supersededByDigestKey ?? null,
+    supersededBySourceKey: replacementKey ? scopeDuoDigestKey(replacementKey, roomToken) : null,
     reason: d.supersededReason ? clipChars(sanitizeFridgeText(d.supersededReason), 120) : null,
   };
 }
@@ -1039,7 +1051,7 @@ const isSymlink = (p: string): boolean => {
  * 各实例只向自己私有的 <dataDir>/keepsake-inbox/duo-digest.jsonl 整行追加（单次 appendFileSync，
  * 绝不全量重写，避免破坏 keepsake-memory 的 byte offset 游标）；目录或文件是符号链接时拒绝写入。
  */
-export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDigest[]): number {
+export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDigest[], roomToken?: string): number {
   const inboxDir = join(dataDir, 'keepsake-inbox');
   const fp = join(inboxDir, DUO_DIGEST_INBOX_FILE);
   if (isSymlink(dataDir) || isSymlink(inboxDir) || isSymlink(fp)) {
@@ -1048,7 +1060,7 @@ export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDiges
   mkdirSync(inboxDir, { recursive: true });
   let written = 0;
   for (const d of digests) {
-    appendFileSync(fp, `${JSON.stringify(buildDuoDigestInboxRecord(d))}\n`, 'utf8');
+    appendFileSync(fp, `${JSON.stringify(buildDuoDigestInboxRecord(d, roomToken))}\n`, 'utf8');
     written += 1;
   }
   return written;
@@ -1058,6 +1070,7 @@ export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDiges
 export function appendDuoDigestSupersedeInbox(
   dataDir: string,
   entries: ReadonlyArray<{ digest: DuoDigest; supersededBySourceKey?: string | null }>,
+  roomToken?: string,
 ): number {
   const inboxDir = join(dataDir, 'keepsake-inbox');
   const fp = join(inboxDir, DUO_DIGEST_INBOX_FILE);
@@ -1067,7 +1080,7 @@ export function appendDuoDigestSupersedeInbox(
   mkdirSync(inboxDir, { recursive: true });
   let written = 0;
   for (const entry of entries) {
-    const rec = buildDuoDigestSupersedeRecord(entry.digest, entry.supersededBySourceKey);
+    const rec = buildDuoDigestSupersedeRecord(entry.digest, entry.supersededBySourceKey, roomToken);
     appendFileSync(fp, `${JSON.stringify(rec)}\n`, 'utf8');
     written += 1;
   }
