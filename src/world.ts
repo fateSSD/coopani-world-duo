@@ -34,17 +34,25 @@ import { connectOrSpawnHub, type DuoHubClient, type DuoHubServer } from './hub-s
 import {
   advanceSaveFloorDurable,
   batchCoopReceiptsForUpload,
+  commitSaveFloorConfirmed,
+  findOversizedCoopReceipts,
   isCoopActionType,
+  loadDailyUsage,
   loadPendingIntents,
   normalizeCoopActionParams,
   probeAndMergeLegacySaveFloors,
+  pruneDailyUsage,
   readLocalCoopGuardFile,
   readLocalCoopReceiptsFile,
+  recordDailyUsage,
   removePendingIntent,
+  repairLegacySaveFloorsViaHttp,
+  stageSaveFloorPending,
   upsertPendingIntent,
   writeDuoCoopActionsFile,
   writeDuoPublicFile,
   type CoopActionType,
+  type CoopDailyUsageEntry,
   type CoopHubMeta,
   type CoopLifeCapabilities,
   type CoopOpSummaryItem,
@@ -251,6 +259,8 @@ export class DuoWorld implements World {
   private coopSessionToken = '';
   private coopSessionHubUrl = '';
   private coopSessionPetId = '';
+  private coopSessionSig = '';
+  private inflightIntentKeys = new Set<string>();
   private lastCoopHubMeta: CoopHubMeta | null = null;
   private lastCoopOps: CoopOpSummaryItem[] = [];
   private lastCoopReconcileHold = false;
@@ -790,12 +800,9 @@ export class DuoWorld implements World {
       atHome = !inTrip;
     }
 
-    const decorSampledAtMs = share
-      ? (typeof life?.decorSampledAtMs === 'number' && Number.isFinite(life.decorSampledAtMs) && life.decorSampledAtMs > 0
-          ? Math.floor(life.decorSampledAtMs)
-          : 0)
-      : 0;
-    const decorSharingEnabled = share && Boolean(life) && decorSampledAtMs > 0;
+    const lifeMeta = this.readLocalLifeCoopMeta(nowMs);
+    const decorSampledAtMs = lifeMeta.decorValid ? lifeMeta.decorSampledAtMs : 0;
+    const decorSharingEnabled = lifeMeta.decorValid;
     const sickUntilMs = typeof life?.sickUntil === 'string' ? Date.parse(life.sickUntil) : NaN;
     const isSick = Boolean(
       share && (
@@ -819,11 +826,11 @@ export class DuoWorld implements World {
       lifeCity: safeStr(town.name, 32),
       townId: safeStr(town.id, 64),
       homeTier: safeStr((life?.home as Record<string, unknown> | undefined)?.tier, 32),
-      publicDecor: decorSharingEnabled && Array.isArray(life?.publicDecor)
-        ? (life.publicDecor as Array<{ id: string; room: string; slot?: string; name?: string }>)
-        : [],
+      publicDecor: decorSharingEnabled ? lifeMeta.publicDecor : [],
       decorSampledAtMs,
       decorSharingEnabled,
+      serviceDate: lifeMeta.serviceDate || undefined,
+      duoCoopV2: true,
       ...(isSick ? { isSick: true } : {}),
       ...(sickEpisodeId ? { sickEpisodeId } : {}),
       ...(sickSampledAtMs !== undefined ? { sickSampledAtMs } : {}),
@@ -2386,10 +2393,18 @@ export class DuoWorld implements World {
     serviceDate: string;
     lifeCapabilities: CoopLifeCapabilities;
     decorSampledAtMs: number;
+    decorValid: boolean;
     sharingEnabled: boolean;
+    identityMismatch: boolean;
+    quarantined: boolean;
+    quarantineReason: string;
+    repairPending: boolean;
+    proofIncomplete: boolean;
+    pubStateSeq: number | null;
+    publicDecor: Array<{ id: string; room: string; slot?: string; name?: string }>;
   } {
     const share = this.cfg.shareLifeAndJourney !== false;
-    const lifePub = share ? readJsonSafe(join(this.opts.dataDir, 'life-public.json')) : null;
+    const lifePub = readJsonSafe(join(this.opts.dataDir, 'life-public.json'));
     const guard = readLocalCoopGuardFile(this.opts.dataDir);
     const receipts = readLocalCoopReceiptsFile(this.opts.dataDir);
 
@@ -2397,41 +2412,75 @@ export class DuoWorld implements World {
     const herMoment = (lifePub?.herLocalMoment && typeof lifePub.herLocalMoment === 'object'
       ? (lifePub.herLocalMoment as Record<string, unknown>)
       : null);
-    const saveInstanceId = String(
-      guard?.saveInstanceId
-      || receipts?.saveInstanceId
-      || lifeCoop?.saveInstanceId
-      || lifeCoop?.saveId
-      || lifePub?.saveInstanceId
-      || lifePub?.saveId
-      || '',
+    const lifeSaveId = String(
+      lifeCoop?.saveInstanceId || lifeCoop?.saveId || lifePub?.saveInstanceId || lifePub?.saveId || '',
     ).trim();
-    const rawSaveGen = [
-      guard?.saveGeneration, receipts?.saveGeneration,
-      lifeCoop?.saveGeneration, lifeCoop?.saveGen,
-      lifePub?.saveGeneration, lifePub?.saveGen,
+    const lifeSaveGenRaw = [
+      lifeCoop?.saveGeneration, lifeCoop?.saveGen, lifePub?.saveGeneration, lifePub?.saveGen,
     ].map((x) => Number(x)).find((n) => Number.isInteger(n));
-    const saveGeneration = rawSaveGen !== undefined ? rawSaveGen : 0;
-    const stateSeq = Math.max(
-      guard?.stateSeq ?? 0,
-      receipts?.stateSeq ?? 0,
-      Number.isFinite(Number(lifePub?.coopStateSeq)) ? Math.floor(Number(lifePub.coopStateSeq)) : 0,
-      Number.isFinite(Number(lifeCoop?.stateSeq)) ? Math.floor(Number(lifeCoop.stateSeq)) : 0,
+    const lifeSaveGen = lifeSaveGenRaw !== undefined ? lifeSaveGenRaw : 0;
+    const guardSaveId = String(guard?.saveInstanceId || '').trim();
+    const guardSaveGen = guard ? Number(guard.saveGeneration) || 0 : 0;
+    const recSaveId = String(receipts?.saveInstanceId || '').trim();
+    const recSaveGen = receipts ? Number(receipts.saveGeneration) || 0 : 0;
+    let identityMismatch = false;
+    if (lifeSaveId && guardSaveId && (lifeSaveId !== guardSaveId || lifeSaveGen !== guardSaveGen)) identityMismatch = true;
+    if (lifeSaveId && recSaveId && (lifeSaveId !== recSaveId || lifeSaveGen !== recSaveGen)) identityMismatch = true;
+    if (!lifeSaveId && guardSaveId && recSaveId && (guardSaveId !== recSaveId || guardSaveGen !== recSaveGen)) identityMismatch = true;
+    const saveInstanceId = lifeSaveId || guardSaveId || recSaveId;
+    const saveGeneration = lifeSaveId ? lifeSaveGen : (guardSaveId ? guardSaveGen : recSaveGen);
+    // 只采用与稳定档代匹配的 guard 主档序号，绝不跨 guard/receipts/life-public 取最大值；
+    // 但必须与 Life 公开的主档序号交叉核验：缺 guard/序号不一致/quarantine/repairPending 一律隔离。
+    const guardMatches = Boolean(guard && guardSaveId && guardSaveId === saveInstanceId && guardSaveGen === saveGeneration);
+    const pubSeqCandidates: unknown[] = [
+      lifePub?.coopMainSave && typeof lifePub.coopMainSave === 'object' ? (lifePub.coopMainSave as Record<string, unknown>).stateSeq : undefined,
+      lifeCoop?.stateSeq,
+      lifeCoop?.mainSaveSeq,
+      lifePub?.stateSeq,
+      lifePub?.coopMainSaveSeq,
+    ];
+    let pubStateSeq: number | null = null;
+    for (const c of pubSeqCandidates) {
+      if (c === undefined || c === null || c === '') continue;
+      const n = Number(c);
+      if (Number.isInteger(n) && n >= 0) { pubStateSeq = n; break; }
+    }
+    let stateSeq = guardMatches ? guard!.stateSeq : 0;
+    let proofIncomplete = false;
+    if (pubStateSeq !== null) {
+      if (!guardMatches) proofIncomplete = true;
+      else if (Number(guard!.stateSeq) !== pubStateSeq) proofIncomplete = true;
+      else stateSeq = pubStateSeq;
+    }
+    const quarantined = Boolean(
+      lifePub?.quarantined === true
+      || (lifePub?.quarantine && typeof lifePub.quarantine === 'object' && (lifePub.quarantine as Record<string, unknown>).active === true)
+      || (lifePub?.coopQuarantine && typeof lifePub.coopQuarantine === 'object' && (lifePub.coopQuarantine as Record<string, unknown>).active === true)
+      || lifeCoop?.quarantined === true,
     );
-    // 服务日唯一权威：Life 侧 herLocalMoment(now).dateKey（绝不混用宿主机本地日 protocol.localDateKey）
-    const rawDate = typeof lifePub?.localDateKey === 'string'
-      ? lifePub.localDateKey
-      : typeof lifePub?.herLocalDateKey === 'string'
-        ? lifePub.herLocalDateKey
-        : typeof herMoment?.dateKey === 'string'
-          ? herMoment.dateKey
-          : typeof lifeCoop?.serviceDate === 'string'
-            ? lifeCoop.serviceDate
-            : typeof lifePub?.serviceDate === 'string'
-              ? lifePub.serviceDate
-              : (lifePub?.outfit && typeof (lifePub.outfit as Record<string, unknown>).dateKey === 'string'
-                  ? String((lifePub.outfit as Record<string, unknown>).dateKey)
-                  : this.computeLifeDateKeyFromJourney(nowMs) || '');
+    const quarantineReason = String(
+      lifePub?.quarantineReason
+      || (lifePub?.quarantine && typeof lifePub.quarantine === 'object' ? (lifePub.quarantine as Record<string, unknown>).reason : '')
+      || (lifePub?.coopQuarantine && typeof lifePub.coopQuarantine === 'object' ? (lifePub.coopQuarantine as Record<string, unknown>).reason : '')
+      || lifeCoop?.quarantineReason
+      || 'Life 侧处于对账隔离状态',
+    );
+    const repairPending = Boolean(
+      lifeCoop?.repairPending === true
+      || (lifePub?.coopMainSave && typeof lifePub.coopMainSave === 'object' && (lifePub.coopMainSave as Record<string, unknown>).repairPending === true),
+    );
+
+    // 服务日唯一权威：Life 侧 herLocalMoment(now).dateKey（优先，绝不混用宿主机本地日或可被改写的 localDateKey）
+    const rawDate = (typeof herMoment?.dateKey === 'string' && herMoment.dateKey)
+      || (typeof lifePub?.herLocalDateKey === 'string' && lifePub.herLocalDateKey)
+      || (typeof lifeCoop?.serviceDate === 'string' && lifeCoop.serviceDate)
+      || (typeof lifePub?.serviceDate === 'string' && lifePub.serviceDate)
+      || (lifePub?.outfit && typeof (lifePub.outfit as Record<string, unknown>).dateKey === 'string'
+        ? String((lifePub.outfit as Record<string, unknown>).dateKey)
+        : '')
+      || (typeof lifePub?.localDateKey === 'string' && lifePub.localDateKey)
+      || this.computeLifeDateKeyFromJourney(nowMs)
+      || '';
     const serviceDate = /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
 
     const capsRaw = (() => {
@@ -2464,12 +2513,20 @@ export class DuoWorld implements World {
       supportsDualTrackAuth: capsRaw.supportsDualTrackAuth !== undefined ? capsRaw.supportsDualTrackAuth : Boolean(rawProto >= 2),
       supportsSaveFloor: capsRaw.supportsSaveFloor !== undefined ? capsRaw.supportsSaveFloor : Boolean(rawProto >= 2),
     };
-    const decorSampledAtMs = share
-      ? (typeof lifePub?.decorSampledAtMs === 'number' && Number.isFinite(lifePub.decorSampledAtMs) && lifePub.decorSampledAtMs > 0
-          ? Math.floor(lifePub.decorSampledAtMs)
-          : 0)
+
+    // 装饰快照整组取自同一份 life-public（含采样时间/开关/来源档代/当前租约），绝不与 lease 回执混拼
+    const rawSampled = typeof lifePub?.decorSampledAtMs === 'number' && Number.isFinite(lifePub.decorSampledAtMs)
+      ? Math.floor(lifePub.decorSampledAtMs)
       : 0;
-    const decorSharingEnabled = share && Boolean(lifePub) && decorSampledAtMs > 0;
+    const publicSharingFlag = lifePub?.sharingEnabled !== false && lifePub?.decorSharingEnabled !== false;
+    const sampleFuture = rawSampled > nowMs;
+    const sampleValid = rawSampled > 0 && !sampleFuture;
+    // 共享开关归属：配置 shareLifeAndJourney 关闭或公共文件 sharingEnabled:false 均立即关闭；未来样本保留开关但标记非可信（不覆盖既有缓存）
+    const decorSharingEnabled = share && Boolean(lifePub) && publicSharingFlag;
+    const decorSampledAtMs = decorSharingEnabled ? rawSampled : 0;
+    const publicDecor = decorSharingEnabled && Array.isArray(lifePub?.publicDecor)
+      ? (lifePub.publicDecor as Array<{ id: string; room: string; slot?: string; name?: string }>)
+      : [];
     return {
       saveInstanceId,
       saveGeneration,
@@ -2477,17 +2534,41 @@ export class DuoWorld implements World {
       serviceDate,
       lifeCapabilities,
       decorSampledAtMs,
+      decorValid: decorSharingEnabled && sampleValid,
       sharingEnabled: decorSharingEnabled,
+      identityMismatch,
+      quarantined,
+      quarantineReason,
+      repairPending,
+      proofIncomplete,
+      pubStateSeq,
+      publicDecor: sampleValid ? publicDecor : [],
     };
   }
 
-  /** 注册并缓存本机 Hub 的 `X-Duo-Session` 会话令牌（不信任自报 petId）。 */
+  /** 注册并缓存本机 Hub 的 `X-Duo-Session` 会话令牌（不信任自报 petId；能力/档代变化即重登记防热降级）。 */
   private async ensureCoopSession(client: DuoHubClient): Promise<string> {
     const myPetId = this.resolvePetId();
-    if (this.coopSessionToken && this.coopSessionHubUrl === client.url && this.coopSessionPetId === myPetId) {
+    const meta = this.readLocalLifeCoopMeta();
+    if (!meta.saveInstanceId || meta.saveGeneration < 1) {
+      throw new Error('COOP_SAVE_IDENTITY_MISSING 本实例缺少稳定 Life 存档身份（guard/life-public 为空或损坏），拒绝空身份接入。');
+    }
+    if (meta.identityMismatch) {
+      throw new Error('COOP_SAVE_GEN_MISMATCH Life 档代/序号文件互相冲突（guard/receipts/life-public 不一致），保持对账隔离。');
+    }
+    const sig = JSON.stringify({
+      saveInstanceId: meta.saveInstanceId,
+      saveGeneration: meta.saveGeneration,
+      caps: meta.lifeCapabilities,
+    });
+    if (
+      this.coopSessionToken
+      && this.coopSessionHubUrl === client.url
+      && this.coopSessionPetId === myPetId
+      && this.coopSessionSig === sig
+    ) {
       return this.coopSessionToken;
     }
-    const meta = this.readLocalLifeCoopMeta();
     const dataDirHash = createHash('sha256').update(resolve(this.opts.dataDir || '.')).digest('hex').slice(0, 16);
     const reg = await client.registerCoopSession({
       petId: myPetId,
@@ -2501,11 +2582,311 @@ export class DuoWorld implements World {
     this.coopSessionToken = reg.sessionToken;
     this.coopSessionHubUrl = client.url;
     this.coopSessionPetId = myPetId;
+    this.coopSessionSig = sig;
     this.lastCoopHubMeta = reg.hubMeta;
     return reg.sessionToken;
   }
 
   /** 崩溃/响应丢失恢复：按原请求键查 Hub；已建单则续追，未建单则原子封键并补投双端 preauth_release。 */
+  private recordDailyUsageForCreatedOp(op: import('./coop-ops.ts').CoopOpRecord, targetServiceDate: string): void {
+    if (!this.opts.dataDir || !op) return;
+    const entries: CoopDailyUsageEntry[] = [];
+    const pushUsage = (saveId: string, saveGen: number, date: string, bucket: string) => {
+      if (!op.originHubUuid || !saveId || !(saveGen >= 1) || !date || !bucket) return;
+      entries.push({
+        originHubUuid: op.originHubUuid,
+        saveInstanceId: saveId,
+        saveGeneration: saveGen,
+        serviceDate: date,
+        bucket,
+        opId: op.opId,
+      });
+    };
+    const tDate = /^\d{4}-\d{2}-\d{2}$/.test(targetServiceDate) ? targetServiceDate : op.serviceDate;
+    if (op.actionType === 'care_sick') {
+      pushUsage(op.initiatorSaveId, op.initiatorSaveGen, op.serviceDate, 'care_sick_out');
+      pushUsage(op.targetSaveId, op.targetSaveGen, tDate, 'care_sick_in');
+    } else if (op.actionType === 'gift_roommate') {
+      pushUsage(op.targetSaveId, op.targetSaveGen, tDate, 'gift_roommate_in');
+    } else if (op.actionType === 'help_farm') {
+      pushUsage(op.initiatorSaveId, op.initiatorSaveGen, op.serviceDate, 'help_farm_out');
+      pushUsage(op.targetSaveId, op.targetSaveGen, tDate, 'help_farm_in');
+    } else if (op.actionType === 'help_pet') {
+      pushUsage(op.initiatorSaveId, op.initiatorSaveGen, op.serviceDate, 'help_pet_out');
+      pushUsage(op.targetSaveId, op.targetSaveGen, tDate, 'help_pet_in');
+    }
+    try { recordDailyUsage(this.opts.dataDir, entries); } catch { /* ignore */ }
+  }
+
+  private buildSealFromLinks(
+    intent: import('./coop-ops.ts').CoopPendingIntent,
+    iLink: { preauthKey: string; preauthId: string; envelope: import('./coop-ops.ts').CoopPreauthEnvelope },
+    tLink: { preauthKey: string; preauthId: string; envelope: import('./coop-ops.ts').CoopPreauthEnvelope },
+    localMeta: { stateSeq: number; serviceDate: string },
+    nowMs: number,
+    reason: string,
+  ): CoopSealCreateRequest {
+    const iEnv = iLink.envelope;
+    const tEnv = tLink.envelope;
+    const currentHubUuid = this.lastCoopHubMeta?.hubUuid || intent.originHubUuid || '';
+    const currentHubDir = this.connectedHubDir || this.resolveHubDir();
+    return {
+      sourceSaveInstanceId: intent.sourceSaveInstanceId,
+      sourceSaveGeneration: intent.sourceSaveGeneration,
+      clientRequestId: intent.clientRequestId,
+      actionType: intent.actionType,
+      paramsHash: intent.paramsHash,
+      leaseId: iEnv.leaseId || tEnv.leaseId || intent.leaseId || '',
+      initiatorDuoId: iEnv.initiatorDuoId || intent.initiatorDuoId || '',
+      initiatorSaveId: iEnv.initiatorSaveId || intent.initiatorSaveId || intent.sourceSaveInstanceId,
+      initiatorSaveGen: iEnv.initiatorSaveGen ?? intent.initiatorSaveGen ?? intent.sourceSaveGeneration,
+      targetDuoId: iEnv.targetDuoId || intent.targetDuoId || '',
+      targetSaveId: tEnv.targetSaveId || iEnv.targetSaveId || intent.targetSaveId || '',
+      targetSaveGen: tEnv.targetSaveGen ?? iEnv.targetSaveGen ?? intent.targetSaveGen ?? 0,
+      trustedAmountCents: iEnv.trustedAmountCents ?? intent.trustedAmountCents ?? 0,
+      originDateKey: iEnv.originDateKey || intent.serviceDate || '',
+      initiatorPreauthId: iLink.preauthId || intent.preauthId || '',
+      targetPreauthId: tLink.preauthId || intent.targetPreauthId || '',
+      reason,
+      legacyFloorCheck: probeAndMergeLegacySaveFloors({
+        dataDir: this.opts.dataDir!,
+        currentHubUuid,
+        currentHubDir,
+        saveInstanceId: intent.sourceSaveInstanceId,
+        saveGeneration: intent.sourceSaveGeneration,
+        nowMs,
+      }),
+      reportedStateSeq: localMeta.stateSeq,
+      nowMs,
+    };
+  }
+
+  /**
+   * 待决建单意图推进（两阶段建单的第二步）：
+   * - 仅在双端原档都回传真实肯定预占（PREAUTHED 且非空 preauthId）后，才以真实 ID/原件在同一创建事务建单；
+   * - 同档跨日、预占被拒/释放、确定性业务拒绝时原子封键并补投双端释放票，绝不允许空 ID 或先执行后补；
+   * - 任何异常/缺证都保留待决意图或隔离，绝不误封正常在途请求。
+   */
+  private async finalizePendingCoopIntents(client: DuoHubClient, sessionToken: string, nowMs: number): Promise<void> {
+    if (!this.opts.dataDir) return;
+    const intents = loadPendingIntents(this.opts.dataDir);
+    if (!intents.length) return;
+    const localMeta = this.readLocalLifeCoopMeta(nowMs);
+    if (!localMeta.saveInstanceId || localMeta.identityMismatch || localMeta.quarantined || localMeta.repairPending || localMeta.proofIncomplete) return;
+    const currentHubUuid = this.lastCoopHubMeta?.hubUuid || '';
+    const currentHubDir = this.connectedHubDir || this.resolveHubDir();
+    for (const intent of intents) {
+      if (intent.originHubUuid && currentHubUuid && intent.originHubUuid !== currentHubUuid) continue;
+      if (!intent.originHubUuid && intent.originHubDir && currentHubDir && resolve(intent.originHubDir) !== resolve(currentHubDir)) continue;
+      if (
+        intent.sourceSaveInstanceId !== localMeta.saveInstanceId
+        || intent.sourceSaveGeneration !== localMeta.saveGeneration
+      ) continue;
+      const key = {
+        originHubUuid: intent.originHubUuid,
+        sourceSaveInstanceId: intent.sourceSaveInstanceId,
+        sourceSaveGeneration: intent.sourceSaveGeneration,
+        clientRequestId: intent.clientRequestId,
+      };
+      if (this.inflightIntentKeys.has(this.intentInflightKey(key))) continue;
+      let found: {
+        op?: unknown;
+        links?: Array<{ role: string; preauthKey: string; preauthId: string; status: string; opId: string | null; envelope: import('./coop-ops.ts').CoopPreauthEnvelope }>;
+      } | null = null;
+      try {
+        found = await client.coopLookup(sessionToken, {
+          sourceSaveInstanceId: intent.sourceSaveInstanceId,
+          sourceSaveGeneration: intent.sourceSaveGeneration,
+          clientRequestId: intent.clientRequestId,
+        });
+      } catch {
+        continue;
+      }
+      if (found?.op) {
+        // 建单已落库（含响应丢失）：清除待决意图；后续同步会带回执行票
+        removePendingIntent(this.opts.dataDir, key);
+        continue;
+      }
+      const links = Array.isArray(found?.links) ? found!.links! : [];
+      const iRaw = links.find((l) => l.role === 'initiator');
+      const tRaw = links.find((l) => l.role === 'target');
+      if (!iRaw || !tRaw || !iRaw.envelope || !tRaw.envelope) continue;
+      const iLink = { preauthKey: iRaw.preauthKey, preauthId: iRaw.preauthId || '', status: iRaw.status || '', envelope: iRaw.envelope };
+      const tLink = { preauthKey: tRaw.preauthKey, preauthId: tRaw.preauthId || '', status: tRaw.status || '', envelope: tRaw.envelope };
+      const enriched = {
+        ...intent,
+        leaseId: iLink.envelope.leaseId || intent.leaseId,
+        initiatorDuoId: iLink.envelope.initiatorDuoId || intent.initiatorDuoId,
+        initiatorSaveId: iLink.envelope.initiatorSaveId || intent.initiatorSaveId,
+        initiatorSaveGen: iLink.envelope.initiatorSaveGen ?? intent.initiatorSaveGen,
+        targetDuoId: iLink.envelope.targetDuoId || tLink.envelope.targetDuoId || intent.targetDuoId,
+        targetSaveId: tLink.envelope.targetSaveId || iLink.envelope.targetSaveId || intent.targetSaveId,
+        targetSaveGen: tLink.envelope.targetSaveGen ?? iLink.envelope.targetSaveGen ?? intent.targetSaveGen,
+        trustedAmountCents: iLink.envelope.trustedAmountCents ?? intent.trustedAmountCents,
+        preauthId: iLink.preauthId || intent.preauthId || '',
+        targetPreauthId: tLink.preauthId || intent.targetPreauthId || '',
+        updatedAtMs: nowMs,
+      };
+      if (
+        intent.targetSaveId !== enriched.targetSaveId
+        || intent.targetSaveGen !== enriched.targetSaveGen
+        || intent.leaseId !== enriched.leaseId
+        || intent.initiatorDuoId !== enriched.initiatorDuoId
+        || intent.initiatorSaveId !== enriched.initiatorSaveId
+        || intent.initiatorSaveGen !== enriched.initiatorSaveGen
+        || intent.preauthId !== enriched.preauthId
+        || intent.targetPreauthId !== enriched.targetPreauthId
+      ) {
+        upsertPendingIntent(this.opts.dataDir, enriched);
+      }
+      const isBad = (l: { status: string }) => l.status === 'PREAUTH_REJECTED' || l.status === 'RELEASE_PENDING' || l.status === 'RELEASED';
+      if (isBad(iLink) || isBad(tLink)) {
+        try {
+          const sealed = await client.coopSealCreate(
+            sessionToken,
+            this.buildSealFromLinks(enriched, iLink, tLink, localMeta, nowMs, 'preauth_rejected_before_create'),
+          );
+          if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
+        } catch { /* keep intent for retry */ }
+        continue;
+      }
+      const iReady = iLink.status === 'PREAUTHED' && Boolean(iLink.preauthId.trim());
+      const tReady = tLink.status === 'PREAUTHED' && Boolean(tLink.preauthId.trim());
+      // 跨日（原请求服务日已过）禁止首次建单/继续等待：按 Hub 保存的原信封原子封键释额（即使仅一侧已确认）
+      if (localMeta.serviceDate && enriched.serviceDate && localMeta.serviceDate !== enriched.serviceDate) {
+        try {
+          const sealed = await client.coopSealCreate(
+            sessionToken,
+            this.buildSealFromLinks(enriched, iLink, tLink, localMeta, nowMs, 'cross_day_before_create'),
+          );
+          if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
+        } catch { /* keep intent for retry */ }
+        continue;
+      }
+      if (!iReady || !tReady) continue; // 等待双方原档真实肯定回执，绝不提前建单/发执行票
+      let legacyFloorCheck = probeAndMergeLegacySaveFloors({
+        dataDir: this.opts.dataDir,
+        currentHubUuid,
+        currentHubDir,
+        saveInstanceId: intent.sourceSaveInstanceId,
+        saveGeneration: intent.sourceSaveGeneration,
+        nowMs,
+      });
+      if (legacyFloorCheck?.needsRepairLegacyHubUuids?.length) {
+        await repairLegacySaveFloorsViaHttp({
+          dataDir: this.opts.dataDir,
+          currentHubUuid,
+          currentHubDir,
+          saveInstanceId: intent.sourceSaveInstanceId,
+          saveGeneration: intent.sourceSaveGeneration,
+          selfPetId: this.resolvePetId(),
+          nowMs,
+        }).catch(() => {});
+        legacyFloorCheck = probeAndMergeLegacySaveFloors({
+          dataDir: this.opts.dataDir,
+          currentHubUuid,
+          currentHubDir,
+          saveInstanceId: intent.sourceSaveInstanceId,
+          saveGeneration: intent.sourceSaveGeneration,
+          nowMs,
+        });
+      }
+      const iEnv = iLink.envelope;
+      const tEnv = tLink.envelope;
+      try {
+        const res = await client.coopCreate(sessionToken, {
+          clientRequestId: intent.clientRequestId,
+          actionType: intent.actionType,
+          params: intent.params,
+          serviceDate: intent.serviceDate || iEnv.originDateKey,
+          currentServiceDate: localMeta.serviceDate || intent.serviceDate,
+          initiatorSaveId: iEnv.initiatorSaveId || intent.sourceSaveInstanceId,
+          initiatorSaveGen: iEnv.initiatorSaveGen ?? intent.sourceSaveGeneration,
+          targetDuoId: tEnv.targetDuoId || intent.targetDuoId,
+          targetSaveId: tEnv.targetSaveId || iEnv.targetSaveId,
+          targetSaveGen: tEnv.targetSaveGen ?? iEnv.targetSaveGen,
+          trustedAmountCents: iEnv.trustedAmountCents ?? intent.trustedAmountCents ?? 0,
+          initiatorPreauth: { preauthId: iLink.preauthId, preauthKey: iLink.preauthKey, role: 'initiator', envelope: iEnv },
+          targetPreauth: { preauthId: tLink.preauthId, preauthKey: tLink.preauthKey, role: 'target', envelope: tEnv },
+          legacyFloorCheck,
+          reportedStateSeq: localMeta.stateSeq,
+          externalDailyUsage: loadDailyUsage(this.opts.dataDir),
+          nowMs,
+        });
+        if (res?.op) {
+          removePendingIntent(this.opts.dataDir, key);
+          if (res.created) {
+            const tp = (this.lastSnapshot?.pets ?? []).find((p) => p.petId === res.op.targetDuoId) as unknown as { serviceDate?: unknown } | undefined;
+            const tDate = typeof tp?.serviceDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(tp.serviceDate)
+              ? tp.serviceDate
+              : res.op.serviceDate;
+            this.recordDailyUsageForCreatedOp(res.op, tDate);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/COOP_CREATE_SEALED/.test(msg)) {
+          removePendingIntent(this.opts.dataDir, key);
+          continue;
+        }
+        // 确定性创建拒绝（跨日/缺证/日额/租约/能力/同城等）：原子封键并补投双端释放票，避免预占长期悬空
+        if (/COOP_CROSS_DAY_EXPIRED|COOP_RECONCILE_HOLD|COOP_DAILY_LIMIT|COOP_NO_ACTIVE_LEASE|CAP_MISSING|COOP_TARGET|COOP_INITIATOR_NOT|COOP_CITY|PREAUTH_|COOP_REQUEST_CONFLICT|COOP_SAME_SAVE|COOP_PREAUTH/.test(msg)) {
+          try {
+            const sealed = await client.coopSealCreate(
+              sessionToken,
+              this.buildSealFromLinks(enriched, iLink, tLink, localMeta, nowMs, `create_rejected:${msg.slice(0, 80)}`),
+            );
+            if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
+          } catch { /* floor/network failure: keep intent for later */ }
+        }
+        this.lastHubError = msg;
+      }
+    }
+  }
+
+  private intentInflightKey(input: {
+    originHubUuid: string;
+    sourceSaveInstanceId: string;
+    sourceSaveGeneration: number;
+    clientRequestId: string;
+  }): string {
+    return `${input.originHubUuid}:${input.sourceSaveInstanceId}:${input.sourceSaveGeneration}:${input.clientRequestId}`;
+  }
+
+  private writeCoopHoldActions(
+    reason: string,
+    meta: CoopHubMeta | null,
+    effectiveFloor: number,
+    serviceDate: string,
+    nowMs: number,
+  ): void {
+    if (!this.opts.dataDir) return;
+    try {
+      const hubMeta: CoopHubMeta = meta ?? this.lastCoopHubMeta ?? {
+        hubUuid: '',
+        roomUuid: '',
+        roomGeneration: 0,
+        protocolVersion: 2,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+      writeDuoCoopActionsFile(this.opts.dataDir, {
+        hubMeta,
+        selfPetId: this.resolvePetId(),
+        tickets: [],
+        effectiveFloor: Math.max(0, Math.floor(effectiveFloor || 0)),
+        reconcileHold: true,
+        reconcileHoldReason: reason,
+        ackedTicketIds: [],
+        ackedSeqs: [],
+        ackedReceipts: [],
+        serviceDate: serviceDate || undefined,
+        updatedAtMs: nowMs,
+      });
+    } catch { /* ignore transient disk errors */ }
+  }
+
+  /** 崩溃/响应丢失恢复：按原请求键查 Hub 原始预占信封；已建单则续追，未建单则按原信封原子封键并补投双端 preauth_release。 */
   private async recoverCoopPendingIntents(client: DuoHubClient, sessionToken: string, nowMs: number): Promise<void> {
     if (!this.opts.dataDir) return;
     const intents = loadPendingIntents(this.opts.dataDir);
@@ -2514,55 +2895,146 @@ export class DuoWorld implements World {
     const currentHubDir = this.connectedHubDir || this.resolveHubDir();
     for (const intent of intents) {
       if (intent.originHubUuid && currentHubUuid && intent.originHubUuid !== currentHubUuid) continue;
-      if (intent.originHubDir && currentHubDir && resolve(intent.originHubDir) !== resolve(currentHubDir)) {
-        if (intent.originHubDir && !intent.originHubUuid) continue;
-      }
+      if (!intent.originHubUuid && intent.originHubDir && currentHubDir && resolve(intent.originHubDir) !== resolve(currentHubDir)) continue;
       const key = {
         originHubUuid: intent.originHubUuid,
         sourceSaveInstanceId: intent.sourceSaveInstanceId,
         sourceSaveGeneration: intent.sourceSaveGeneration,
         clientRequestId: intent.clientRequestId,
       };
+      const inflightKey = this.intentInflightKey(key);
+      // 正在执行中的同请求建单流程（prepare/create 尚未返回）绝不当作崩溃残留封键
+      if (this.inflightIntentKeys.has(inflightKey)) continue;
+      const localMeta = this.readLocalLifeCoopMeta(nowMs);
+      // 同 ID 其他档代绝不代封/代领：仅同档同代可恢复原请求键
+      if (
+        !localMeta.saveInstanceId
+        || localMeta.saveInstanceId !== intent.sourceSaveInstanceId
+        || localMeta.saveGeneration !== intent.sourceSaveGeneration
+        || localMeta.identityMismatch
+        || localMeta.quarantined
+        || localMeta.repairPending
+        || localMeta.proofIncomplete
+      ) continue;
+
+      let found: { op: unknown; links?: Array<{ role: string; preauthKey: string; preauthId: string; status: string; opId: string | null; envelope: import('./coop-ops.ts').CoopPreauthEnvelope }> } | null = null;
       try {
-        const found = await client.coopLookup(sessionToken, {
+        found = await client.coopLookup(sessionToken, {
           sourceSaveInstanceId: intent.sourceSaveInstanceId,
           sourceSaveGeneration: intent.sourceSaveGeneration,
           clientRequestId: intent.clientRequestId,
         });
-        if (found?.op) {
-          removePendingIntent(this.opts.dataDir, key);
-          continue;
-        }
       } catch {
         continue;
       }
-      if (!intent.targetDuoId || !intent.serviceDate) continue;
-      let initiatorSlot: CoopPreauthSlot | null = null;
-      let targetSlot: CoopPreauthSlot | null = null;
+      if (found?.op) {
+        // 建单已成功落库（例如 create 响应丢失）：仅移除本地待决意图，由后续同步续追
+        removePendingIntent(this.opts.dataDir, key);
+        continue;
+      }
+      const linkByRole: Record<string, { preauthId: string; status: string; preauthKey: string; envelope: import('./coop-ops.ts').CoopPreauthEnvelope } | undefined> = {};
+      for (const l of Array.isArray(found?.links) ? found!.links! : []) {
+        if (l && (l.role === 'initiator' || l.role === 'target') && l.envelope) {
+          linkByRole[l.role] = { preauthId: l.preauthId || '', status: l.status || '', preauthKey: l.preauthKey, envelope: l.envelope };
+        }
+      }
+      if (linkByRole.initiator || linkByRole.target) {
+        // 原 Hub 已有预占映射：补全本地待决意图（含响应丢失的 targetSaveId 等），交 finalize 按双端确认/拒绝/跨日推进
+        const env = linkByRole.initiator?.envelope || linkByRole.target?.envelope;
+        if (env) {
+          const iEnv = linkByRole.initiator?.envelope;
+          const tEnv = linkByRole.target?.envelope;
+          const enriched = {
+            ...intent,
+            leaseId: (iEnv || env).leaseId || intent.leaseId,
+            initiatorDuoId: (iEnv || env).initiatorDuoId || intent.initiatorDuoId,
+            initiatorSaveId: (iEnv || env).initiatorSaveId || intent.initiatorSaveId,
+            initiatorSaveGen: (iEnv || env).initiatorSaveGen ?? intent.initiatorSaveGen,
+            targetDuoId: (iEnv || env).targetDuoId || intent.targetDuoId,
+            targetSaveId: tEnv?.targetSaveId || env.targetSaveId || intent.targetSaveId,
+            targetSaveGen: tEnv?.targetSaveGen ?? env.targetSaveGen ?? intent.targetSaveGen,
+            trustedAmountCents: env.trustedAmountCents ?? intent.trustedAmountCents,
+            preauthId: linkByRole.initiator?.preauthId || intent.preauthId || '',
+            targetPreauthId: linkByRole.target?.preauthId || intent.targetPreauthId || '',
+            updatedAtMs: nowMs,
+          };
+          if (
+            enriched.targetSaveId !== intent.targetSaveId
+            || enriched.targetSaveGen !== intent.targetSaveGen
+            || enriched.leaseId !== intent.leaseId
+            || enriched.initiatorDuoId !== intent.initiatorDuoId
+            || enriched.initiatorSaveId !== intent.initiatorSaveId
+            || enriched.initiatorSaveGen !== intent.initiatorSaveGen
+          ) {
+            upsertPendingIntent(this.opts.dataDir, enriched);
+          }
+        }
+        continue;
+      }
       let sealFields: CoopSealCreateRequest | null = null;
-      if (intent.targetSaveId && intent.leaseId && intent.initiatorDuoId) {
-        // 预占后建单前崩溃且已落完整信封：直接按原信封封键，不要求租约仍 ACTIVE（退租/重启后仍能释额）
-        sealFields = {
-          sourceSaveInstanceId: intent.sourceSaveInstanceId,
-          sourceSaveGeneration: intent.sourceSaveGeneration,
-          clientRequestId: intent.clientRequestId,
-          actionType: intent.actionType,
-          paramsHash: intent.paramsHash,
-          leaseId: intent.leaseId,
-          initiatorDuoId: intent.initiatorDuoId,
-          initiatorSaveId: intent.initiatorSaveId || intent.sourceSaveInstanceId,
-          initiatorSaveGen: intent.initiatorSaveGen ?? intent.sourceSaveGeneration,
-          targetDuoId: intent.targetDuoId,
-          targetSaveId: intent.targetSaveId,
-          targetSaveGen: intent.targetSaveGen ?? 0,
-          trustedAmountCents: intent.trustedAmountCents ?? 0,
-          originDateKey: intent.serviceDate,
-          initiatorPreauthId: intent.preauthId || '',
-          targetPreauthId: intent.targetPreauthId || '',
-          reason: 'pending_intent_recovery_seal',
-          nowMs,
-        };
-      } else {
+      const buildFromEnvelopes = (
+        iEnv: import('./coop-ops.ts').CoopPreauthEnvelope,
+        tEnv: import('./coop-ops.ts').CoopPreauthEnvelope,
+        initiatorPreauthId: string,
+        targetPreauthId: string,
+      ): CoopSealCreateRequest => ({
+        sourceSaveInstanceId: intent.sourceSaveInstanceId,
+        sourceSaveGeneration: intent.sourceSaveGeneration,
+        clientRequestId: intent.clientRequestId,
+        actionType: intent.actionType,
+        paramsHash: intent.paramsHash,
+        leaseId: iEnv.leaseId || tEnv.leaseId || intent.leaseId || '',
+        initiatorDuoId: iEnv.initiatorDuoId || intent.initiatorDuoId || '',
+        initiatorSaveId: iEnv.initiatorSaveId || intent.initiatorSaveId || intent.sourceSaveInstanceId,
+        initiatorSaveGen: iEnv.initiatorSaveGen ?? intent.initiatorSaveGen ?? intent.sourceSaveGeneration,
+        targetDuoId: iEnv.targetDuoId || intent.targetDuoId || '',
+        targetSaveId: tEnv.targetSaveId || iEnv.targetSaveId || intent.targetSaveId || '',
+        targetSaveGen: tEnv.targetSaveGen ?? iEnv.targetSaveGen ?? intent.targetSaveGen ?? 0,
+        trustedAmountCents: iEnv.trustedAmountCents ?? intent.trustedAmountCents ?? 0,
+        originDateKey: iEnv.originDateKey || intent.serviceDate || '',
+        initiatorPreauthId,
+        targetPreauthId,
+        reason: 'pending_intent_recovery_seal',
+        nowMs,
+      });
+
+      // ① 优先用 Hub 原始预占映射中的不可变信封（即使本地响应丢失且已跨日也能封键释额）
+      if (linkByRole.initiator && linkByRole.target) {
+        sealFields = buildFromEnvelopes(
+          linkByRole.initiator.envelope,
+          linkByRole.target.envelope,
+          linkByRole.initiator.preauthId || intent.preauthId || '',
+          linkByRole.target.preauthId || intent.targetPreauthId || '',
+        );
+      } else if (intent.targetSaveId && intent.leaseId && intent.initiatorDuoId) {
+        // ② 本地已落完整信封（prepare 响应成功但后续建单停顿/崩溃）：直接按原信封封键
+        const baseEnv = linkByRole.initiator?.envelope ?? linkByRole.target?.envelope;
+        if (baseEnv) {
+          sealFields = buildFromEnvelopes(
+            linkByRole.initiator?.envelope ?? {
+              preauthKey: '', role: 'initiator', originHubUuid: intent.originHubUuid,
+              roomUuid: intent.roomUuid, roomGeneration: intent.roomGeneration, leaseId: intent.leaseId,
+              initiatorDuoId: intent.initiatorDuoId, initiatorSaveId: intent.initiatorSaveId || intent.sourceSaveInstanceId,
+              initiatorSaveGen: intent.initiatorSaveGen ?? intent.sourceSaveGeneration, targetDuoId: intent.targetDuoId,
+              targetSaveId: intent.targetSaveId, targetSaveGen: intent.targetSaveGen ?? 0,
+              actionType: intent.actionType, paramsHash: intent.paramsHash,
+              trustedAmountCents: intent.trustedAmountCents ?? 0, originDateKey: intent.serviceDate || '',
+            },
+            linkByRole.target?.envelope ?? {
+              preauthKey: '', role: 'target', originHubUuid: intent.originHubUuid,
+              roomUuid: intent.roomUuid, roomGeneration: intent.roomGeneration, leaseId: intent.leaseId,
+              initiatorDuoId: intent.initiatorDuoId, initiatorSaveId: intent.initiatorSaveId || intent.sourceSaveInstanceId,
+              initiatorSaveGen: intent.initiatorSaveGen ?? intent.sourceSaveGeneration, targetDuoId: intent.targetDuoId,
+              targetSaveId: intent.targetSaveId, targetSaveGen: intent.targetSaveGen ?? 0,
+              actionType: intent.actionType, paramsHash: intent.paramsHash,
+              trustedAmountCents: intent.trustedAmountCents ?? 0, originDateKey: intent.serviceDate || '',
+            },
+            linkByRole.initiator?.preauthId || intent.preauthId || '',
+            linkByRole.target?.preauthId || intent.targetPreauthId || '',
+          );
+        }
+      } else if (!linkByRole.initiator && !linkByRole.target && intent.targetDuoId && intent.serviceDate) {
+        // ③ 尚无任何预占信封（prepare 未落库）：仅同日可重新 prepare 后再封键；跨日只保留待核，不重建
         try {
           const prepared = await client.coopPreparePreauth(sessionToken, {
             clientRequestId: intent.clientRequestId,
@@ -2580,8 +3052,6 @@ export class DuoWorld implements World {
             removePendingIntent(this.opts.dataDir, key);
             continue;
           }
-          initiatorSlot = prepared.initiator;
-          targetSlot = prepared.target;
           upsertPendingIntent(this.opts.dataDir, {
             ...intent,
             leaseId: prepared.leaseId,
@@ -2595,45 +3065,29 @@ export class DuoWorld implements World {
             targetPreauthId: prepared.target.preauthId,
             updatedAtMs: nowMs,
           });
-          sealFields = {
-            sourceSaveInstanceId: intent.sourceSaveInstanceId,
-            sourceSaveGeneration: intent.sourceSaveGeneration,
-            clientRequestId: intent.clientRequestId,
-            actionType: intent.actionType,
-            paramsHash: intent.paramsHash,
-            leaseId: prepared.leaseId,
-            initiatorDuoId: prepared.initiator.envelope.initiatorDuoId,
-            initiatorSaveId: prepared.initiator.envelope.initiatorSaveId,
-            initiatorSaveGen: prepared.initiator.envelope.initiatorSaveGen,
-            targetDuoId: prepared.target.envelope.targetDuoId,
-            targetSaveId: prepared.target.envelope.targetSaveId,
-            targetSaveGen: prepared.target.envelope.targetSaveGen,
-            trustedAmountCents: prepared.trustedAmountCents,
-            originDateKey: intent.serviceDate,
-            initiatorPreauthId: prepared.initiator.preauthId || intent.preauthId || '',
-            targetPreauthId: prepared.target.preauthId || intent.targetPreauthId || '',
-            reason: 'pending_intent_recovery_seal',
-            nowMs,
-          };
-        } catch (err) {
-          // reconcile_hold / 历史库缺证时禁封票：保留待决意图等待下次同步重试
-          if (err instanceof Error && /COOP_RECONCILE_HOLD/.test(err.message)) continue;
+          sealFields = buildFromEnvelopes(
+            prepared.initiator.envelope,
+            prepared.target.envelope,
+            prepared.initiator.preauthId || intent.preauthId || '',
+            prepared.target.preauthId || intent.targetPreauthId || '',
+          );
+        } catch {
           continue;
         }
       }
       if (!sealFields) continue;
       try {
         // 封票同样受动态高水位闸门约束：缺证/回退只报 reconcile_hold，保留待决意图等待核对
-        const localMeta = this.readLocalLifeCoopMeta(nowMs);
+        const latestMeta = this.readLocalLifeCoopMeta(nowMs);
         sealFields.legacyFloorCheck = probeAndMergeLegacySaveFloors({
           dataDir: this.opts.dataDir,
-          currentHubUuid,
+          currentHubUuid: this.lastCoopHubMeta?.hubUuid || currentHubUuid,
           currentHubDir,
           saveInstanceId: intent.sourceSaveInstanceId,
           saveGeneration: intent.sourceSaveGeneration,
           nowMs,
         });
-        sealFields.reportedStateSeq = localMeta.stateSeq;
+        sealFields.reportedStateSeq = latestMeta.stateSeq;
         const sealed = await client.coopSealCreate(sessionToken, sealFields);
         if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
       } catch {
@@ -2644,38 +3098,94 @@ export class DuoWorld implements World {
 
   /**
    * 本机协作同步泵：
-   * - 实时动态合并所有已知历史库的高水位下界；
-   * - 回执按 `<= 180 KiB` 分批上传防 256 KiB 413，并合并多批 ACK/票据；
-   * - 迟结先落 `duo-coop-save-floors.json` + 历史库 `duo_coop_save_floors` 再推进 ACK；
-   * - 原子写回 `duo-coop-actions.json`（零 SSE / 零间接互醒）。
+   * - 实时动态合并所有已知历史库的高水位下界（缺证/回退保持隔离，绝不跨文件取 max）；
+   * - 回执按 `<= 180 KiB` 分批上传；超大回执显式上报不发 413 哑雷；
+   * - 两阶段提交：Hub 先持久化待确认快照 → 独立水位文件/历史库 HTTP 补齐并确认 → Hub 才落状态/ACK/库水位；
+   * - 任何失败/回滚都显式写 reconcileHold 隔离旧票据；成功后以最终权威快照覆盖待办票并按 (ticketId,seq) 成对合并 ACK。
    */
   private async pumpCoopFromHub(client: DuoHubClient, snap?: HubSnapshot | null): Promise<void> {
     if (!this.opts.dataDir || this.resolveMode() !== 'local') return;
     const nowMs = Date.now();
-    const sessionToken = await this.ensureCoopSession(client);
+    let sessionToken = '';
+    try {
+      sessionToken = await this.ensureCoopSession(client);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.lastHubError = msg;
+      const m = this.readLocalLifeCoopMeta(nowMs);
+      const prev = this.opts.dataDir ? readJsonSafe(join(this.opts.dataDir, 'duo-coop-actions.json')) : null;
+      const prevFloor = Math.max(0, Math.floor(Number(prev?.effectiveFloor) || 0));
+      this.lastCoopReconcileHold = true;
+      this.lastCoopReconcileHoldReason = msg;
+      this.writeCoopHoldActions(msg, this.lastCoopHubMeta, prevFloor, m.serviceDate, nowMs);
+      return;
+    }
     if (!this.lastCoopHubMeta && snap?.hubMeta) this.lastCoopHubMeta = snap.hubMeta;
-    await this.recoverCoopPendingIntents(client, sessionToken, nowMs);
+    await this.recoverCoopPendingIntents(client, sessionToken, nowMs).catch(() => {});
+    // 双端预占已确认的待决意图：只建单不执行；建单后 final 同步会带回首张执行票
+    await this.finalizePendingCoopIntents(client, sessionToken, nowMs).catch(() => {});
     const lifeMeta = this.readLocalLifeCoopMeta(nowMs);
+    const saveInstanceId = lifeMeta.saveInstanceId;
+    const saveGeneration = lifeMeta.saveGeneration;
+    if (!saveInstanceId || saveGeneration < 1 || lifeMeta.identityMismatch) {
+      const reason = '缺少稳定同档身份或 guard/receipts/life-public 档代冲突，保持对账隔离。';
+      this.lastHubError = reason;
+      const prev = readJsonSafe(join(this.opts.dataDir, 'duo-coop-actions.json'));
+      const prevFloor = Math.max(0, Math.floor(Number(prev?.effectiveFloor) || 0));
+      this.lastCoopReconcileHold = true;
+      this.lastCoopReconcileHoldReason = reason;
+      this.writeCoopHoldActions(reason, this.lastCoopHubMeta, prevFloor, lifeMeta.serviceDate, nowMs);
+      return;
+    }
+    if (lifeMeta.quarantined || lifeMeta.repairPending || lifeMeta.proofIncomplete) {
+      const reason = lifeMeta.quarantined
+        ? `Life 侧处于对账隔离：${lifeMeta.quarantineReason || '等待核对恢复'}`
+        : lifeMeta.repairPending
+          ? 'Life 主档 guard 待修复（repairPending），保持对账隔离。'
+          : `主档 guard 序号与主档公开序号不一致或缺失（guard=${lifeMeta.stateSeq}, main=${lifeMeta.pubStateSeq ?? 'missing'}），保持对账隔离。`;
+      this.lastHubError = reason;
+      const prev = readJsonSafe(join(this.opts.dataDir, 'duo-coop-actions.json'));
+      const prevFloor = Math.max(0, Math.floor(Number(prev?.effectiveFloor) || 0));
+      this.lastCoopReconcileHold = true;
+      this.lastCoopReconcileHoldReason = reason;
+      this.writeCoopHoldActions(reason, this.lastCoopHubMeta, prevFloor, lifeMeta.serviceDate, nowMs);
+      return;
+    }
     const rcFile = readLocalCoopReceiptsFile(this.opts.dataDir);
-    const saveInstanceId = lifeMeta.saveInstanceId || rcFile?.saveInstanceId || '';
-    const saveGeneration = lifeMeta.saveInstanceId ? lifeMeta.saveGeneration : (rcFile?.saveGeneration ?? 0);
-    const reportedStateSeq = Math.max(lifeMeta.stateSeq, rcFile?.stateSeq ?? 0);
-    const hubMeta = this.lastCoopHubMeta ?? snap?.hubMeta ?? null;
-    const currentHubUuid = hubMeta?.hubUuid || '';
+    // 只采信与已验证 guard 主档同档同代的回执文件；绝不与 guard 取跨文件 max，也不跨代上传
+    const receipts = rcFile && rcFile.saveInstanceId === saveInstanceId && rcFile.saveGeneration === saveGeneration
+      ? rcFile.receipts
+      : [];
+    const reportedStateSeq = lifeMeta.stateSeq;
     const currentHubDir = this.connectedHubDir || this.resolveHubDir();
+    const currentHubUuid = this.lastCoopHubMeta?.hubUuid || snap?.hubMeta?.hubUuid || '';
 
-    const legacyFloorCheck = saveInstanceId
-      ? probeAndMergeLegacySaveFloors({
-          dataDir: this.opts.dataDir,
-          currentHubUuid,
-          currentHubDir,
-          saveInstanceId,
-          saveGeneration,
-          nowMs,
-        })
-      : undefined;
+    const probeLegacy = (activeStagedHubUuid?: string) => probeAndMergeLegacySaveFloors({
+      dataDir: this.opts.dataDir!,
+      currentHubUuid,
+      currentHubDir,
+      saveInstanceId,
+      saveGeneration,
+      ...(activeStagedHubUuid ? { activeStagedHubUuid } : {}),
+      nowMs,
+    });
+    let legacyFloorCheck = probeLegacy();
+    if (legacyFloorCheck?.needsRepairLegacyHubUuids?.length) {
+      // 历史库水位只能由原 Hub 经 HTTP floor-sync 写入；当前 Hub 的自家 pending 不抢跑，交由随后两阶段确认落库
+      const hasOwnPending = legacyFloorCheck.needsRepairLegacyHubUuids.includes(currentHubUuid);
+      await repairLegacySaveFloorsViaHttp({
+        dataDir: this.opts.dataDir,
+        currentHubUuid,
+        currentHubDir,
+        saveInstanceId,
+        saveGeneration,
+        selfPetId: this.resolvePetId(),
+        skipHubUuids: hasOwnPending ? [currentHubUuid] : undefined,
+        nowMs,
+      }).catch(() => {});
+      legacyFloorCheck = probeLegacy(hasOwnPending ? currentHubUuid : undefined);
+    }
 
-    const receipts = rcFile?.receipts ?? [];
     const basePayload = {
       saveInstanceId,
       saveGeneration,
@@ -2683,69 +3193,202 @@ export class DuoWorld implements World {
       currentServiceDate: lifeMeta.serviceDate || undefined,
       legacyFloorCheck,
     };
-    const batches = receipts.length > 0 ? batchCoopReceiptsForUpload(receipts, basePayload) : [[]];
 
-    let lastRes: import('./coop-ops.ts').CoopSyncResult | null = null;
     let hold = false;
     let holdReason = '';
     let effectiveFloor = 0;
-    const mergedTickets = new Map<string, CoopStageTicket>();
-    const mergedAckedTicketIds: string[] = [];
-    const mergedAckedSeqs: number[] = [];
-    let mergedOpsSummary: CoopOpSummaryItem[] = [];
+    let uploadError = '';
+    let lastRes: import('./coop-ops.ts').CoopSyncResult | null = null;
+    const ackPairs = new Map<string, { ticketId: string; receiptSeq: number | null }>();
+    const mergeAckPairs = (res: import('./coop-ops.ts').CoopSyncResult) => {
+      const pairs = Array.isArray(res.ackedReceipts) && res.ackedReceipts.length
+        ? res.ackedReceipts
+        : (res.ackedTicketIds || []).map((ticketId, idx) => ({
+            ticketId,
+            receiptSeq: Array.isArray(res.ackedSeqs) ? (res.ackedSeqs[idx] ?? null) : null,
+          }));
+      for (const p of pairs) {
+        if (!p || typeof p.ticketId !== 'string' || !p.ticketId) continue;
+        const seq = p.receiptSeq !== null && Number.isInteger(Number(p.receiptSeq)) && Number(p.receiptSeq) > 0
+          ? Number(p.receiptSeq)
+          : null;
+        const prev = ackPairs.get(p.ticketId);
+        if (!prev) ackPairs.set(p.ticketId, { ticketId: p.ticketId, receiptSeq: seq });
+        else if (prev.receiptSeq === null && seq !== null) prev.receiptSeq = seq;
+      }
+    };
+
+    // 超大单条回执必须可感知、可控：保留在发件箱不发送，显式上报，绝不盲发触发 413
+    const oversized = findOversizedCoopReceipts(receipts, basePayload);
+    let sendableReceipts = receipts;
+    if (oversized.length) {
+      const oversizeIds = new Set(oversized.map((r) => String(r?.ticketId || '')));
+      sendableReceipts = receipts.filter((r) => !oversizeIds.has(String(r?.ticketId || '')));
+      uploadError = `存在 ${oversized.length} 条超大回执（${oversized.slice(0, 3).map((r) => r?.ticketId || '?').join(', ')}）超过单批 180 KiB 上限，已拦截未上传并保留在发件箱；请拆分/压缩回执后重试。`;
+      this.lastHubError = uploadError;
+    }
+    const batches = sendableReceipts.length > 0 ? batchCoopReceiptsForUpload(sendableReceipts, basePayload) : [];
+
+    const runSync = async (payload: Record<string, unknown>): Promise<import('./coop-ops.ts').CoopSyncResult> => {
+      const res = await client.coopSync(sessionToken, payload as unknown as import('./coop-ops.ts').CoopSyncRequest);
+      lastRes = res;
+      if (res.hubMeta) this.lastCoopHubMeta = res.hubMeta;
+      if (Array.isArray(res.tickets)) this.lastCoopOps = res.opsSummary;
+      effectiveFloor = Math.max(effectiveFloor, Number(res.effectiveFloor) || 0);
+      return res;
+    };
 
     for (const batch of batches) {
-      const res = await client.coopSync(sessionToken, {
-        ...basePayload,
-        receipts: batch,
-        nowMs,
-      });
-      lastRes = res;
-      this.lastCoopHubMeta = res.hubMeta;
-      this.lastCoopOps = res.opsSummary;
-      mergedOpsSummary = res.opsSummary;
-      effectiveFloor = Math.max(effectiveFloor, res.effectiveFloor || 0);
-      if (res.reconcileHold) {
+      let pres: import('./coop-ops.ts').CoopSyncResult;
+      try {
+        pres = await runSync({ ...basePayload, receipts: batch, nowMs });
+      } catch (err) {
         hold = true;
-        holdReason = res.reconcileHoldReason || '';
+        holdReason = `协作同步预览失败（${err instanceof Error ? err.message : String(err)}），本轮未推进 ACK。`;
+        this.lastHubError = holdReason;
         break;
       }
-      for (const id of res.ackedTicketIds || []) if (!mergedAckedTicketIds.includes(id)) mergedAckedTicketIds.push(id);
-      for (const seq of res.ackedSeqs || []) if (!mergedAckedSeqs.includes(seq)) mergedAckedSeqs.push(seq);
-      for (const t of res.tickets || []) mergedTickets.set(t.ticketId, t);
-      if (saveInstanceId && res.effectiveFloor > 0 && res.hubMeta.hubUuid) {
-        // 严格写序：先原子落 duo-coop-save-floors.json + 历史库水位（当前库已在 sync 事务写入），后写 ACK 给 Life
-        advanceSaveFloorDurable({
-          dataDir: this.opts.dataDir,
-          hubDir: currentHubDir,
-          hubUuid: res.hubMeta.hubUuid,
-          saveInstanceId,
-          saveGeneration,
-          newConfirmedSeq: res.effectiveFloor,
-          writeHubFloor: () => {
-            // 当前库已在同一 sync 事务内写入 duo_coop_save_floors；历史库修复由 probeAndMergeLegacySaveFloors 闭环
-          },
-          nowMs,
-        });
+      if (pres.reconcileHold) {
+        hold = true;
+        holdReason = pres.reconcileHoldReason || 'reconcile_hold';
+        break;
+      }
+      let res = pres;
+      const pendingAckId = typeof pres.pendingAckId === 'string' && pres.pendingAckId.trim() ? pres.pendingAckId.trim() : '';
+      if (pendingAckId) {
+        const hubUuid = this.lastCoopHubMeta?.hubUuid || currentHubUuid;
+        const stageSeq = Math.max(Number(pres.effectiveFloor) || 0, 0);
+        try {
+          if (!hubUuid) throw new Error('缺少当前 Hub UUID，无法登记独立水位');
+          // 1) 独立水位预写（失败 EIO 直接阻断，不向 Hub 确认 ACK）
+          stageSaveFloorPending({
+            dataDir: this.opts.dataDir,
+            hubDir: currentHubDir,
+            hubUuid,
+            saveInstanceId,
+            saveGeneration,
+            seq: stageSeq,
+            nowMs,
+          });
+          // 2) 历史库水位证明：历史 Hub 只能由它自己经 HTTP floor-sync 补写；仍缺证则不确认
+          await repairLegacySaveFloorsViaHttp({
+            dataDir: this.opts.dataDir,
+            currentHubUuid: hubUuid,
+            currentHubDir,
+            saveInstanceId,
+            saveGeneration,
+            selfPetId: this.resolvePetId(),
+            skipHubUuids: [hubUuid],
+            nowMs,
+          }).catch(() => {});
+          const recheck = probeAndMergeLegacySaveFloors({
+            dataDir: this.opts.dataDir,
+            currentHubUuid: hubUuid,
+            currentHubDir,
+            saveInstanceId,
+            saveGeneration,
+            activeStagedHubUuid: hubUuid,
+            nowMs,
+          });
+          if (!recheck.legacyProofComplete || (recheck.needsRepairLegacyHubUuids?.length || 0) > 0) {
+            hold = true;
+            holdReason = `历史库水位证明未完成（待补写：${[...(recheck.missingLegacyHubUuids || []), ...(recheck.needsRepairLegacyHubUuids || [])].join(', ') || 'unknown'}），保持对账隔离。`;
+            this.lastHubError = holdReason;
+            break;
+          }
+          // 3) 独立水位确认落地（仍发生在 Hub 确认 ACK 之前）
+          commitSaveFloorConfirmed({
+            dataDir: this.opts.dataDir,
+            hubDir: currentHubDir,
+            hubUuid,
+            saveInstanceId,
+            saveGeneration,
+            seq: stageSeq,
+            nowMs,
+          });
+        } catch (err) {
+          hold = true;
+          holdReason = `独立水位/历史库确认失败（${err instanceof Error ? err.message : String(err)}），本轮未确认 Hub ACK，旧票据已隔离。`;
+          this.lastHubError = holdReason;
+          break;
+        }
+        // 4) 独立水位与各库证明齐备后，才让 Hub 单事务落状态 + ACK + 库水位
+        try {
+          res = await runSync({ ...basePayload, receipts: [], pendingAckId, nowMs });
+        } catch (err) {
+          hold = true;
+          holdReason = `Hub 确认同步失败（${err instanceof Error ? err.message : String(err)}），独立水位已确认但 ACK 未完成，将重试幂等收敛。`;
+          this.lastHubError = holdReason;
+          break;
+        }
+        if (res.reconcileHold) {
+          hold = true;
+          holdReason = res.reconcileHoldReason || 'reconcile_hold';
+          break;
+        }
+      }
+      mergeAckPairs(res);
+    }
+
+    if (!hold) {
+      // 回执确认后再次推进：若本次同步刚好补齐第二份预占确认，则在此事务性建单
+      await this.finalizePendingCoopIntents(client, sessionToken, nowMs).catch(() => {});
+      try {
+        // 最终权威同步：用最新服务端快照覆盖待办票（清掉已撤回/已 ACK 的旧票），并推进超时/清空隔离
+        const finalRes = await runSync({ ...basePayload, receipts: [], nowMs });
+        if (finalRes.reconcileHold) {
+          hold = true;
+          holdReason = finalRes.reconcileHoldReason || 'reconcile_hold';
+        } else if (finalRes.opsSummary?.length) {
+          try {
+            // APPLIED 占用仍计入当日跨库日额（换库后继续守恒），仅释放类终态裁剪
+            pruneDailyUsage(
+              this.opts.dataDir,
+              finalRes.opsSummary
+                .filter((o) => ['VOIDED', 'REFUNDED', 'CREATE_SEALED'].includes(o.state))
+                .map((o) => o.opId),
+            );
+          } catch { /* ignore */ }
+        }
+      } catch (err) {
+        hold = true;
+        holdReason = `最终权威同步失败（${err instanceof Error ? err.message : String(err)}），本轮不写出陈旧待办票。`;
+        this.lastHubError = holdReason;
       }
     }
-    this.lastCoopReconcileHold = hold;
-    this.lastCoopReconcileHoldReason = holdReason;
-    if (hold) this.lastCoopOps = mergedOpsSummary;
 
-    if (lastRes) {
+    this.lastCoopReconcileHold = hold;
+    this.lastCoopReconcileHoldReason = hold ? holdReason : '';
+    const finalMeta = this.readLocalLifeCoopMeta(nowMs);
+    const opsSummary = lastRes?.opsSummary ?? [];
+    this.lastCoopOps = opsSummary;
+    const hubForFile: CoopHubMeta = this.lastCoopHubMeta ?? snap?.hubMeta ?? {
+      hubUuid: '',
+      roomUuid: '',
+      roomGeneration: 0,
+      protocolVersion: 2,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+    const tickets = hold ? [] : (lastRes?.tickets ?? []);
+    const ackedPairs = hold ? [] : [...ackPairs.values()];
+    try {
       writeDuoCoopActionsFile(this.opts.dataDir, {
-        hubMeta: lastRes.hubMeta,
+        hubMeta: hubForFile,
         selfPetId: this.resolvePetId(),
-        tickets: hold ? [] : [...mergedTickets.values()],
+        tickets,
         effectiveFloor,
         reconcileHold: hold,
-        reconcileHoldReason: holdReason || undefined,
-        ackedTicketIds: hold ? [] : mergedAckedTicketIds,
-        ackedSeqs: hold ? [] : mergedAckedSeqs,
-        serviceDate: lifeMeta.serviceDate || undefined,
+        reconcileHoldReason: hold ? holdReason : undefined,
+        ackedTicketIds: ackedPairs.map((p) => p.ticketId),
+        ackedSeqs: ackedPairs.map((p) => p.receiptSeq).filter((n): n is number => n !== null),
+        ackedReceipts: ackedPairs,
+        uploadError: uploadError || undefined,
+        serviceDate: finalMeta.serviceDate || undefined,
         updatedAtMs: nowMs,
       });
+    } catch (err) {
+      this.lastHubError = `写入协作动态文件失败：${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -2825,15 +3468,39 @@ export class DuoWorld implements World {
       return { text: `双宠本机 Hub 暂未连上：${this.lastHubError || '请先启用本机同居并连接同一 hubDir。'}`, failed: true };
     }
     const localClient = client as DuoHubClient;
-    const sessionToken = await this.ensureCoopSession(localClient);
+    let sessionToken = '';
+    try {
+      sessionToken = await this.ensureCoopSession(localClient);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/Not found|404|COOP_SESSION|不支持|unknown/i.test(msg)) {
+        return {
+          text: `当前本机 Hub 版本较旧，尚未提供 v2.4 同居守恒协作接口（${msg}）。本次未扣款也未建单；请升级 Hub 后重试，其余同居/合租功能不受影响。`,
+          failed: true,
+        };
+      }
+      if (/COOP_SAVE_IDENTITY_MISSING|COOP_SAVE_GEN_MISMATCH/.test(msg)) {
+        return { text: `同居协作暂不可用（${msg}）。请确认 Life 存档身份完整后重试。`, failed: true };
+      }
+      return { text: `同居协作连接失败：${msg}`, failed: true };
+    }
 
     if (action === 'coop_status') {
       try {
         const res = await localClient.coopStatus(sessionToken);
         this.lastCoopHubMeta = res.hubMeta;
         this.lastCoopOps = res.ops;
+        const actFile = readJsonSafe(join(this.opts.dataDir, 'duo-coop-actions.json'));
+        const noticeLines: string[] = [];
+        if (actFile?.reconcileHold) {
+          noticeLines.push(`⚠️ 对账隔离中：${String(actFile.reconcileHoldReason || '等待同档水位核验恢复')}`);
+        }
+        if (actFile?.uploadError) {
+          noticeLines.push(`⚠️ 回执上传受阻：${String(actFile.uploadError)}`);
+        }
+        const notice = noticeLines.length ? `${noticeLines.join('\n')}\n` : '';
         if (!res.ops.length) {
-          return { text: '当前暂无进行中或近期的同居协作单。' };
+          return { text: `${notice}当前暂无进行中或近期的同居协作单。` };
         }
         const nowMs = Date.now();
         const actZh: Record<string, string> = {
@@ -2861,7 +3528,7 @@ export class DuoWorld implements World {
           const ageStr = ageMin < 1 ? '刚刚' : (ageMin < 60 ? `${ageMin} 分钟` : `${Math.floor(ageMin / 60)} 小时`);
           return `- [${o.opId}] ${actZh[o.actionType] || o.actionType} · ${stZh[o.state] || o.state} · 单龄 ${ageStr}（服务日 ${o.serviceDate}）`;
         });
-        return { text: `同居协作动态（共 ${res.ops.length} 条）：\n${lines.join('\n')}` };
+        return { text: `${notice}同居协作动态（共 ${res.ops.length} 条）：\n${lines.join('\n')}` };
       } catch (err) {
         return { text: `查询同居协作状态失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
       }
@@ -2877,6 +3544,12 @@ export class DuoWorld implements World {
     if (!lifeMeta.serviceDate) {
       return { text: '发起协作失败：未读取到 Life 服务日（herLocalMoment），不会回退使用宿主机本地日。', failed: true };
     }
+    if (lifeMeta.quarantined || lifeMeta.repairPending || lifeMeta.proofIncomplete) {
+      return {
+        text: `发起协作失败：${lifeMeta.quarantined ? `Life 对账隔离中（${lifeMeta.quarantineReason || '等待核对'}）` : lifeMeta.repairPending ? 'Life 主档 guard 待修复（repairPending）' : '主档 guard 序号与主档不一致或缺失'}，本次未预占、未建单也未扣款。`,
+        failed: true,
+      };
+    }
     const snap = await localClient.snapshot();
     this.lastSnapshot = snap;
     const lease = snap.sharedLease?.lease;
@@ -2884,6 +3557,19 @@ export class DuoWorld implements World {
       return { text: '发起协作失败：需要双方处于生效中的本机合租状态（ACTIVE）。', failed: true };
     }
     const targetDuoId = lease.proposerPetId === myId ? lease.partnerPetId : lease.proposerPetId;
+    const targetPet = (snap.pets ?? []).find((p) => p.petId === targetDuoId) ?? null;
+    const targetServiceDate = (() => {
+      const raw = (targetPet as unknown as { serviceDate?: unknown } | null)?.serviceDate;
+      return typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw : lifeMeta.serviceDate;
+    })();
+    // 记录本实例对端病次快照（来自对端投影/duo-public）：用于端热汤/买药票据绑定原始病次
+    const targetSickEpisodeId = (() => {
+      const fromPet = typeof targetPet?.sickEpisodeId === 'string' ? targetPet.sickEpisodeId.trim() : '';
+      if (fromPet) return fromPet;
+      const pub = readJsonSafe(join(this.opts.dataDir, 'duo-public.json'));
+      const ps = pub?.partnerSick && typeof pub.partnerSick === 'object' ? (pub.partnerSick as Record<string, unknown>) : null;
+      return ps && ps.isSick !== false && typeof ps.sickEpisodeId === 'string' ? ps.sickEpisodeId.trim() : '';
+    })();
     if (!this.lastCoopHubMeta && snap.hubMeta) this.lastCoopHubMeta = snap.hubMeta;
     if (!this.lastCoopHubMeta) {
       try {
@@ -2902,22 +3588,59 @@ export class DuoWorld implements World {
     let trustedAmountCents = 0;
     try {
       const rawParams: Record<string, unknown> = {};
+      // 从本实例 Life 公共快照固定唯一实例（同名异价菜品/食材/特产）：预占阶段即锁定 itemId，避免执行时错选或换货
+      const lifePubForParams = readJsonSafe(join(this.opts.dataDir, 'life-public.json'));
+      const itemCandidates: Array<{ id: string; name: string }> = [];
+      const collectCandidates = (arr: unknown) => {
+        if (!Array.isArray(arr)) return;
+        for (const x of arr) {
+          if (!x || typeof x !== 'object') continue;
+          const r = x as Record<string, unknown>;
+          const id = String(r.id ?? r.itemId ?? '').trim();
+          const name = String(r.name ?? r.item ?? '').trim();
+          if (id || name) itemCandidates.push({ id, name });
+        }
+      };
+      collectCandidates(lifePubForParams?.cookedDishes);
+      collectCandidates(lifePubForParams?.pantry);
+      collectCandidates(lifePubForParams?.specialties);
+      collectCandidates(lifePubForParams?.workOutputs);
+      collectCandidates((lifePubForParams?.giftableSummary as Record<string, unknown> | undefined)?.items);
+      const pinItem = (itemIdRaw: string, nameRaw: string): { id: string; name: string } => {
+        const idLower = itemIdRaw.trim().toLowerCase();
+        const nameLower = nameRaw.trim().toLowerCase();
+        if (idLower) {
+          const hit = itemCandidates.find((c) => c.id.toLowerCase() === idLower);
+          if (hit) return { id: hit.id || itemIdRaw.trim(), name: hit.name || nameRaw.trim() };
+          return { id: itemIdRaw.trim(), name: nameRaw.trim() };
+        }
+        if (nameLower) {
+          const hits = itemCandidates.filter((c) => c.name.toLowerCase() === nameLower);
+          if (hits.length) return { id: hits[0].id || '', name: hits[0].name || nameRaw.trim() };
+        }
+        return { id: '', name: nameRaw.trim() };
+      };
       if (coopAction === 'share_meal') {
         const dishName = String(args.dishName ?? args.item ?? '').trim();
         const itemId = String(args.itemId ?? '').trim();
-        if (dishName) rawParams.dishName = dishName;
-        if (itemId) rawParams.itemId = itemId;
+        const pinned = pinItem(itemId, dishName);
+        // 显式 itemId（或公共快照能唯一解析出的实例）优先并固定为唯一标识，避免仅凭同名错选异价菜
+        if (pinned.id) rawParams.itemId = pinned.id;
+        else if (dishName) rawParams.dishName = dishName;
       } else if (coopAction === 'care_sick') {
         rawParams.careKind = String(args.careKind ?? '').trim();
         if (rawParams.careKind === 'soup') {
           const dishName = String(args.dishName ?? args.item ?? '').trim();
           const itemId = String(args.itemId ?? '').trim();
-          if (dishName) rawParams.dishName = dishName;
-          if (itemId) rawParams.itemId = itemId;
+          const pinned = pinItem(itemId, dishName);
+          if (pinned.id) rawParams.itemId = pinned.id;
+          else if (dishName) rawParams.dishName = dishName;
         } else if (args.dishName || args.item || args.itemId) {
           rawParams.dishName = String(args.dishName ?? args.item ?? '').trim();
           rawParams.itemId = String(args.itemId ?? '').trim();
         }
+        // 绑定原始生病病次：票据/预占/入账阶段必须命中同一 sickEpisodeId，防跨病次顶替
+        if (targetSickEpisodeId) rawParams.expectedSickEpisodeId = targetSickEpisodeId;
       } else if (coopAction === 'gift_roommate') {
         rawParams.giftKind = String(args.giftKind ?? '').trim();
         if (rawParams.giftKind === 'cash') {
@@ -2929,8 +3652,9 @@ export class DuoWorld implements World {
         } else {
           const itemName = String(args.item ?? args.dishName ?? '').trim();
           const itemId = String(args.itemId ?? '').trim();
-          if (itemName) rawParams.item = itemName;
-          if (itemId) rawParams.itemId = itemId;
+          const pinned = pinItem(itemId, itemName);
+          if (pinned.id) rawParams.itemId = pinned.id;
+          else if (itemName) rawParams.item = itemName;
           if (args.amount !== undefined) rawParams.amount = args.amount;
         }
       }
@@ -2979,8 +3703,10 @@ export class DuoWorld implements World {
           updatedAtMs: nowMs,
         }
       : null;
-    // 建单前持久化待决来源意图（严禁使用构造期重算的 instanceId）
+    // 建单前持久化待决来源意图（严禁使用构造期重算的 instanceId），同时标记在途请求防正常 tick 误封键
+    const inflightKey = intentKey ? this.intentInflightKey(intentKey) : '';
     if (baseIntent) upsertPendingIntent(this.opts.dataDir, baseIntent);
+    if (inflightKey) this.inflightIntentKeys.add(inflightKey);
 
     try {
       const legacyFloorCheck = probeAndMergeLegacySaveFloors({
@@ -2991,6 +3717,7 @@ export class DuoWorld implements World {
         saveGeneration: lifeMeta.saveGeneration,
         nowMs,
       });
+      const externalDailyUsage = loadDailyUsage(this.opts.dataDir);
       const prepared = await localClient.coopPreparePreauth(sessionToken, {
         clientRequestId,
         actionType: coopAction,
@@ -3003,6 +3730,7 @@ export class DuoWorld implements World {
         trustedAmountCents,
         legacyFloorCheck,
         reportedStateSeq: lifeMeta.stateSeq,
+        externalDailyUsage,
         nowMs,
       });
       if (prepared.existingOp) {
@@ -3012,57 +3740,109 @@ export class DuoWorld implements World {
           text: `命中幂等协作单 ${prepared.existingOp.opId}（当前阶段：${prepared.existingOp.state}），未重复建单。`,
         };
       }
+      const preCreateMeta = this.readLocalLifeCoopMeta(Date.now());
+      if (
+        !preCreateMeta.saveInstanceId
+        || preCreateMeta.saveInstanceId !== lifeMeta.saveInstanceId
+        || preCreateMeta.saveGeneration !== lifeMeta.saveGeneration
+        || preCreateMeta.identityMismatch
+        || preCreateMeta.quarantined
+        || preCreateMeta.repairPending
+        || preCreateMeta.proofIncomplete
+      ) {
+        throw new Error('COOP_SAVE_GEN_MISMATCH 预占后检测到稳定档代变化/冲突，已中止建单并等待隔离。');
+      }
+      // 持久化待决意图并推进预占票；真正建单（create）只在双端原档肯定回执齐全后由 finalize 执行
       if (baseIntent) {
         upsertPendingIntent(this.opts.dataDir, {
           ...baseIntent,
           leaseId: prepared.leaseId,
+          initiatorDuoId: prepared.initiator.envelope.initiatorDuoId,
+          initiatorSaveId: prepared.initiator.envelope.initiatorSaveId,
+          initiatorSaveGen: prepared.initiator.envelope.initiatorSaveGen,
           targetSaveId: prepared.target.envelope.targetSaveId,
           targetSaveGen: prepared.target.envelope.targetSaveGen,
           trustedAmountCents: prepared.trustedAmountCents,
-          preauthId: prepared.initiator.preauthId,
-          targetPreauthId: prepared.target.preauthId,
+          preauthId: prepared.initiator.preauthId || '',
+          targetPreauthId: prepared.target.preauthId || '',
           updatedAtMs: nowMs,
         });
       }
-      const toPreauthInput = (slot: CoopPreauthSlot) => ({
-        preauthId: slot.preauthId || '',
-        preauthKey: slot.preauthKey,
-        role: slot.role,
-        envelope: slot.envelope,
-      });
-      const res = await localClient.coopCreate(sessionToken, {
-        clientRequestId,
-        actionType: coopAction,
-        params,
-        serviceDate: lifeMeta.serviceDate,
-        currentServiceDate: lifeMeta.serviceDate,
-        initiatorSaveId: prepared.initiator.envelope.initiatorSaveId,
-        initiatorSaveGen: prepared.initiator.envelope.initiatorSaveGen,
-        targetDuoId,
-        targetSaveId: prepared.target.envelope.targetSaveId,
-        targetSaveGen: prepared.target.envelope.targetSaveGen,
-        trustedAmountCents: prepared.trustedAmountCents,
-        initiatorPreauth: toPreauthInput(prepared.initiator),
-        targetPreauth: toPreauthInput(prepared.target),
-        legacyFloorCheck,
-        reportedStateSeq: lifeMeta.stateSeq,
-        nowMs,
-      });
-      if (intentKey) removePendingIntent(this.opts.dataDir, intentKey);
+      // 预占请求已安全落盘，解除在途保护，允许同步泵在双端确认后原子建单
+      if (inflightKey) this.inflightIntentKeys.delete(inflightKey);
       await this.pumpCoopFromHub(localClient, snap).catch(() => {});
+      let after: { op?: { opId: string; state: string; serviceDate?: string } | null } | null = null;
+      try {
+        after = await localClient.coopLookup(sessionToken, {
+          sourceSaveInstanceId: lifeMeta.saveInstanceId,
+          sourceSaveGeneration: lifeMeta.saveGeneration,
+          clientRequestId,
+        }) as typeof after;
+      } catch { /* pending */ }
+      if (after?.op) {
+        if (String(after.op.state) === 'CREATE_SEALED') {
+          return { text: '同居协作请求因预占未获双方肯定/已跨日而封存并释放预占，未建单也未扣款。', failed: true };
+        }
+        return {
+          text: `已建立同居协作单 ${after.op.opId}（阶段：${after.op.state}，服务日：${after.op.serviceDate || lifeMeta.serviceDate}），等待双端文件桥两阶段守恒执行。`,
+        };
+      }
       return {
-        text: res.created
-          ? `已静默建立同居协作单 ${res.op.opId}（阶段：${res.op.state}，服务日：${res.op.serviceDate}），等待双端文件桥两阶段守恒执行。`
-          : `命中幂等协作单 ${res.op.opId}（当前阶段：${res.op.state}），未重复建单。`,
+        text: `已登记同居协作请求（${coopAction}），等待双方完成不可变预占确认后自动建单执行；双方未确认前不会发执行票或扣款。`,
       };
     } catch (err) {
-      // 建单前任何失败/响应丢失：按原请求核对并原子封键，确保双端预占释放到各自 ACK
+      if (inflightKey) this.inflightIntentKeys.delete(inflightKey);
+      // 先按原请求键查 Hub：若建单其实已成功（仅响应丢失）则返回真实幂等结果，绝不误报失败
+      let recoveredOp: { opId: string; state: string; serviceDate: string } | null = null;
+      let lookupConfirmedEmpty = false;
       try {
-        await this.recoverCoopPendingIntents(localClient, sessionToken, nowMs);
-      } catch {
-        // ignore recovery errors; next sync retries
+        const found = await localClient.coopLookup(sessionToken, {
+          sourceSaveInstanceId: lifeMeta.saveInstanceId,
+          sourceSaveGeneration: lifeMeta.saveGeneration,
+          clientRequestId,
+        });
+        if (found && !found.op) {
+          const linkCount = Array.isArray(found.links) ? found.links.length : 0;
+          lookupConfirmedEmpty = linkCount === 0;
+        }
+        if (found?.op) {
+          if (String(found.op.state) === 'CREATE_SEALED') {
+            if (intentKey) removePendingIntent(this.opts.dataDir, intentKey);
+            await this.pumpCoopFromHub(localClient, snap).catch(() => {});
+            return {
+              text: `同居协作操作失败：该请求已被永久封存（CREATE_SEALED），预占正在按原信封释放，请在新请求中重试。`,
+              failed: true,
+            };
+          }
+          recoveredOp = {
+            opId: String(found.op.opId),
+            state: String(found.op.state),
+            serviceDate: String(found.op.serviceDate || lifeMeta.serviceDate),
+          };
+          if (intentKey) removePendingIntent(this.opts.dataDir, intentKey);
+        }
+      } catch { /* lookup 不可达时走恢复循环 */ }
+      if (!recoveredOp) {
+        if (lookupConfirmedEmpty && intentKey) {
+          // Hub 确认该请求没有任何预占/建单痕迹：确定性失败不保留悬空意图
+          removePendingIntent(this.opts.dataDir, intentKey);
+        } else {
+          try {
+            await this.recoverCoopPendingIntents(localClient, sessionToken, Date.now());
+          } catch {
+            // ignore recovery errors; next sync retries
+          }
+        }
+      }
+      await this.pumpCoopFromHub(localClient, snap).catch(() => {});
+      if (recoveredOp) {
+        return {
+          text: `已建立同居协作单 ${recoveredOp.opId}（阶段：${recoveredOp.state}，服务日：${recoveredOp.serviceDate}），响应丢失已按幂等结果核对，未重复建单。`,
+        };
       }
       return { text: `同居协作操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
+    } finally {
+      if (inflightKey) this.inflightIntentKeys.delete(inflightKey);
     }
   }
 
@@ -3077,13 +3857,10 @@ export class DuoWorld implements World {
     const rcTrusted = Boolean(rc && (rc.petId === myDuoPetId || (ownPetTag && rc.petId === ownPetTag)));
     const nowMs = Date.now();
     const lifeMeta = this.readLocalLifeCoopMeta(nowMs);
+    // 公共装饰整组只取 life-public 同一份可信采样（含开关/采样时间/来源档代），绝不混用 lease 回执旧家具
     const share = lifeMeta.sharingEnabled;
-    const lifePub = share ? readJsonSafe(join(this.opts.dataDir, 'life-public.json')) : null;
-    const pubDecor = !share
-      ? []
-      : ((rcTrusted && Array.isArray(rc?.publicDecor))
-          ? rc.publicDecor
-          : (Array.isArray(lifePub?.publicDecor) ? lifePub.publicDecor : []));
+    const pubDecor = lifeMeta.decorValid ? lifeMeta.publicDecor : [];
+    const decorTime = share ? lifeMeta.decorSampledAtMs : 0;
     const activeLeaseId = this.lastSnapshot?.sharedLease?.lease?.leaseId || '';
     const res = await c.syncLease({
       petId: myDuoPetId,
@@ -3091,7 +3868,7 @@ export class DuoWorld implements World {
       transferReceipts: rcTrusted && Array.isArray(rc?.transferReceipts) ? rc!.transferReceipts : [],
       rentShortfallRequests: rcTrusted && Array.isArray(rc?.rentShortfallRequests) ? rc!.rentShortfallRequests : [],
       publicDecor: pubDecor,
-      decorSampledAtMs: share ? lifeMeta.decorSampledAtMs : 0,
+      decorSampledAtMs: decorTime,
       sourceSaveId: lifeMeta.saveInstanceId,
       sourceSaveGen: lifeMeta.saveGeneration,
       leaseId: activeLeaseId,
