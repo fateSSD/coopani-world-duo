@@ -604,9 +604,17 @@ test('第三轮真实入口：任一方隔离暂停建单与首发票、恢复�
     await b.call('duo_lease', { action: 'dissolve' });
     await b.tick();
     await a.tick();
-    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'REFUND_PENDING');
+    // 契约 74/92-94：已发布 in 不得直退，先撤回 in 并等目标持久封票/拒收证据
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'IN_CANCEL_PENDING');
     assert.ok(!b.tickets().some((t) => t.stage === 'in'), '退租后未取过的首次入账票绝不发出');
-    assert.ok(a.tickets().some((t) => t.stage === 'refund'), '已扣款走原路退款核对');
+    const cancelIn = b.t('cancel_in', op.op_id);
+    assert.ok(cancelIn, '已发布 in 应撤回并下发 cancel_in 等目标持久证明');
+    assert.ok(!a.tickets().some((t) => t.stage === 'refund'), '目标证明前不得提前退款');
+    b.addReceipt(cancelIn, 'cancelled_sealed');
+    await b.tick();
+    await a.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'REFUND_PENDING');
+    assert.ok(a.tickets().some((t) => t.stage === 'refund'), '目标持久封票后走原路退款核对');
   });
   await withPair(async ({ a, b, hubDir }) => {
     // 仅一方批准时退租：不得保留悬空预占/待办，按契约封键并双端释额

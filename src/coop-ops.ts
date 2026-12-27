@@ -1759,6 +1759,7 @@ export function initCoopTables(db: DatabaseSync): void {
       payload_json TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'PENDING',
       delivered_at_ms INTEGER,
+      delivery_unknown INTEGER NOT NULL DEFAULT 0,
       created_at_ms INTEGER NOT NULL,
       updated_at_ms INTEGER NOT NULL
     );
@@ -1836,10 +1837,15 @@ export function initCoopTables(db: DatabaseSync): void {
   `);
 
   // 旧库迁移：为既有 outbox 表补充首次投递时间列（用于区分“尚未投递的首执行票”与已投递待证票）
+  // 旧表既有 out/in 票的投递史不可考：保守标记 delivery_unknown=1，绝不按“未交付”撤销或直退。
   try {
     const cols = db.prepare('PRAGMA table_info(duo_coop_stage_outbox)').all() as Array<{ name?: string }>;
     if (!cols.some((c) => c.name === 'delivered_at_ms')) {
       db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivered_at_ms INTEGER');
+    }
+    if (!cols.some((c) => c.name === 'delivery_unknown')) {
+      db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivery_unknown INTEGER NOT NULL DEFAULT 0');
+      db.exec("UPDATE duo_coop_stage_outbox SET delivery_unknown = 1 WHERE stage IN ('out','in') AND delivered_at_ms IS NULL");
     }
   } catch { /* ignore */ }
   try {
@@ -2216,28 +2222,43 @@ export class DuoCoopEngine {
       const op = rowToOp(r)!;
       const firstStage = op.state === 'OUT_PENDING' ? 'out' : 'in';
       const ticket = this.db
-        .prepare("SELECT ticket_id, delivered_at_ms FROM duo_coop_stage_outbox WHERE op_id = ? AND stage = ? AND status = 'PENDING'")
-        .get(op.opId, firstStage) as { ticket_id?: string; delivered_at_ms?: number | null } | undefined;
-      // 已交付入账票必须走目标证据核对，绝不盲退；未交付 in 才可直接退款/作废
-      if (op.state === 'IN_PENDING' && (!ticket || (ticket.delivered_at_ms !== null && ticket.delivered_at_ms !== undefined))) continue;
-      if (this.isPreExecutionEligibleInTx(op)) continue;
-      if (op.state === 'OUT_PENDING') {
-        if (ticket) {
-          // 源扣款票可能已交付但尚未执行：转撤销核对，迟到 committed 仍走退款，不吞钱
-          this.transitionToOutCancelPendingInTx(op, nowMs);
+        .prepare("SELECT ticket_id, status, delivered_at_ms, delivery_unknown FROM duo_coop_stage_outbox WHERE op_id = ? AND stage = ? AND status IN ('PENDING','ACKED') ORDER BY created_at_ms DESC LIMIT 1")
+        .get(op.opId, firstStage) as { ticket_id?: string; status?: string; delivered_at_ms?: number | null; delivery_unknown?: number | null } | undefined;
+      const ticketPossiblyDelivered = Boolean(ticket && (
+        Number(ticket.delivery_unknown) === 1
+        || (ticket.delivered_at_ms !== null && ticket.delivered_at_ms !== undefined)
+        || String(ticket.status || '') === 'ACKED'
+      ));
+      if (op.state === 'IN_PENDING') {
+        // 升级前未知投递史/已发布 in：租约仍在时保留原票与历史核对，绝不当未启动撤销/直退
+        if (this.isLeaseActiveForOpInTx(op) && ticketPossiblyDelivered) continue;
+        if (this.isPreExecutionEligibleInTx(op)) continue;
+        if (op.inPublishedAtMs !== null) {
+          // 已发布（含旧表未知投递史）：撤回 in 并等目标持久决策（迟到 committed 胜出，目标封票/拒收后才退款）
+          this.transitionToInCancelPendingInTx(op, nowMs);
+          continue;
+        }
+        if (isTransferCoopAction(op.actionType)) {
+          if (!op.escrowPayload || !op.escrowDigest) {
+            this.transitionToVoidedInTx(op, 'escrow_missing_before_in_delivery', nowMs);
+            continue;
+          }
+          this.transitionToRefundPendingInTx(op, { reason: 'lease_or_capability_lost_before_in_delivery' }, false, nowMs);
         } else {
-          this.transitionToVoidedInTx(op, 'lease_capability_availability_lost_before_out_delivery', nowMs);
+          this.transitionToVoidedInTx(op, 'lease_capability_availability_lost_before_in_delivery', nowMs);
         }
         continue;
       }
-      if (isTransferCoopAction(op.actionType)) {
-        if (!op.escrowPayload || !op.escrowDigest) {
-          this.transitionToVoidedInTx(op, 'escrow_missing_before_in_delivery', nowMs);
-          continue;
-        }
-        this.transitionToRefundPendingInTx(op, { reason: 'lease_or_capability_lost_before_in_delivery' }, false, nowMs);
+      // OUT_PENDING
+      if (this.isPreExecutionEligibleInTx(op)) continue;
+      if (ticketPossiblyDelivered) {
+        // 原 out 票可能已交付：撤回并等迟到 committed / 取消证据，不直接作废释额
+        this.transitionToOutCancelPendingInTx(op, nowMs);
+      } else if (ticket) {
+        // 源扣款票可能已交付但尚未执行：转撤销核对，迟到 committed 仍走退款，不吞钱
+        this.transitionToOutCancelPendingInTx(op, nowMs);
       } else {
-        this.transitionToVoidedInTx(op, 'lease_capability_availability_lost_before_in_delivery', nowMs);
+        this.transitionToVoidedInTx(op, 'lease_capability_availability_lost_before_out_delivery', nowMs);
       }
     }
   }
@@ -4521,16 +4542,19 @@ export class DuoCoopEngine {
     });
   }
 
-  /** 首次执行前已退租/失活/降级的未启动协作单：撤回预占票并作废释额，绝不再发首次执行票。 */
+  /** 首次执行前已退租/失活/降级的未启动协作单：仅处理确证未投递的 OUT_PENDING，撤回预占票并作废释额。
+   *  IN_PENDING 已发布或旧表投递史未知的单绝不当未启动撤销，交由 enforceFirstExecutionEligibilityInTx 走目标核对。 */
   private voidUnexecutedInactiveLeaseOpsInTx(saveId: string, saveGen: number, nowMs: number): void {
     const rows = this.db
       .prepare(
         `SELECT * FROM duo_coop_ops
-         WHERE state IN ('OUT_PENDING','IN_PENDING')
+         WHERE state = 'OUT_PENDING'
+           AND in_published_at_ms IS NULL
            AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
            AND NOT EXISTS (
              SELECT 1 FROM duo_coop_stage_outbox o
-             WHERE o.op_id = duo_coop_ops.op_id AND o.stage IN ('out','in') AND o.delivered_at_ms IS NOT NULL
+             WHERE o.op_id = duo_coop_ops.op_id AND o.stage IN ('out','in')
+               AND (o.delivered_at_ms IS NOT NULL OR o.delivery_unknown = 1 OR o.status = 'ACKED')
            )`,
       )
       .all(saveId, saveGen, saveId, saveGen) as Array<Record<string, unknown>>;
@@ -4577,7 +4601,6 @@ export class DuoCoopEngine {
     const receipts = Array.isArray(req.receipts) ? req.receipts : [];
     if (!receipts.length) return this.withTx(() => this.syncReceiptsApplyInTx(session, req, nowMs));
     return this.withTx(() => {
-      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE expires_at_ms < ?').run(nowMs);
       this.db.exec('SAVEPOINT coop_preview;');
       let res: CoopSyncResult;
       try {
@@ -4732,6 +4755,26 @@ export class DuoCoopEngine {
       }, nowMs);
       return this.holdResult(session, reason, floorEval.effectiveFloor, floorEval.missingLegacyHubUuids, meta);
     }
+    // 旧版异常终态 VOIDED 仍留有源托管实扣：仅隔离留证供独立对账，绝不翻转终态或批退
+    const legacyVoidedBad = this.db
+      .prepare(
+        `SELECT op_id, terminal_reason, escrow_digest FROM duo_coop_ops
+         WHERE state = 'VOIDED' AND escrow_digest IS NOT NULL AND escrow_digest != ''
+           AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
+         ORDER BY created_at_ms ASC LIMIT 1`,
+      )
+      .get(saveId, saveGen, saveId, saveGen) as { op_id?: string; terminal_reason?: string | null; escrow_digest?: string | null } | undefined;
+    if (legacyVoidedBad?.op_id) {
+      const reason = `历史已取消单 ${legacyVoidedBad.op_id} 仍留存源托管实扣证据（${String(legacyVoidedBad.terminal_reason || 'legacy_voided')}），已隔离留证待独立对账，不自动翻转终态或退款。`;
+      this.setSaveHoldInTx(saveId, saveGen, 'local_hold', reason, {
+        kind: 'legacy_voided_escrow_reconcile',
+        reportedSeq,
+        opId: legacyVoidedBad.op_id,
+        terminalReason: legacyVoidedBad.terminal_reason || '',
+        escrowDigest: legacyVoidedBad.escrow_digest || '',
+      }, nowMs);
+      return this.holdResult(session, reason, floorEval.effectiveFloor, [], meta);
+    }
 
     const receipts = Array.isArray(req.receipts) ? req.receipts : [];
     let maxReceiptSeq = 0;
@@ -4830,8 +4873,6 @@ export class DuoCoopEngine {
       return this.holdResult(session, reason, floor, [], meta);
     }
     this.tickTimeoutsInTx(nowMs);
-    this.voidUnexecutedInactiveLeaseOpsInTx(saveId, saveGen, nowMs);
-    this.enforceFirstExecutionEligibilityInTx(saveId, saveGen, nowMs);
 
     const ackedPairs: Array<{ ticketId: string; receiptSeq: number | null }> = [];
     const rejected: Array<{ ticketId: string; receiptSeq: number; code: string; reason: string }> = [];
@@ -4875,6 +4916,7 @@ export class DuoCoopEngine {
       if (p.receiptSeq !== null && p.receiptSeq > nextFloor) nextFloor = p.receiptSeq;
     }
     if (nextFloor > 0) this.upsertHubSaveFloorInTx(saveId, saveGen, nextFloor, meta.hubUuid, nowMs);
+    this.cleanupCoveredPendingSyncInTx(saveId, saveGen, nextFloor, nowMs);
     const tickets = this.listPendingTicketsForExecutorInTx(session.petId, saveId, saveGen, nowMs);
     return {
       ok: true,
@@ -4889,6 +4931,38 @@ export class DuoCoopEngine {
       opsSummary: this.listOpsSummaryInTx(),
       hubMeta: meta,
     };
+  }
+
+  /**
+   * 清理同档同代已被确认结果完整覆盖的旧 pending_sync 预览残留：
+   * 仅当旧预览水位不超过当前确认水位，且其中每一条回执都已在 ack 表中按同票、同序号、同指纹确认才删除；
+   * 绝不因过期/超时删除未证实水位。
+   */
+  private cleanupCoveredPendingSyncInTx(saveId: string, saveGen: number, confirmedFloor: number, _nowMs: number): void {
+    const rows = this.db
+      .prepare('SELECT pending_id, reported_state_seq, receipts_json FROM duo_coop_pending_sync WHERE save_instance_id = ? AND save_generation = ?')
+      .all(saveId, saveGen) as Array<{ pending_id?: string; reported_state_seq?: number; receipts_json?: string }>;
+    for (const row of rows) {
+      if (!row.pending_id) continue;
+      const pendingSeq = Math.max(0, Math.floor(Number(row.reported_state_seq) || 0));
+      if (confirmedFloor < pendingSeq) continue;
+      const receipts = parseJsonSafe<CoopReceiptInput[]>(row.receipts_json, []);
+      let maxSeq = 0;
+      let covered = true;
+      for (const rc of Array.isArray(receipts) ? receipts : []) {
+        const seq = Number(rc?.receiptSeq);
+        if (!Number.isInteger(seq) || seq <= 0) { covered = false; break; }
+        maxSeq = Math.max(maxSeq, seq);
+        const ack = this.db
+          .prepare('SELECT ticket_id, fingerprint FROM duo_coop_receipt_acks WHERE save_instance_id = ? AND save_generation = ? AND receipt_seq = ?')
+          .get(saveId, saveGen, seq) as { ticket_id?: string; fingerprint?: string } | undefined;
+        if (!ack?.ticket_id || String(ack.ticket_id) !== String(rc?.ticketId || '')) { covered = false; break; }
+        const fp = String(ack.fingerprint || '');
+        if (!fp || fp !== this.receiptAckFingerprintInTx(rc)) { covered = false; break; }
+      }
+      if (!covered || confirmedFloor < maxSeq) continue;
+      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(row.pending_id);
+    }
   }
 
   private recoverFrozenOpsForSaveInTx(saveId: string, saveGen: number, reportedStateSeq: number, nowMs: number): void {
@@ -5561,7 +5635,7 @@ export class DuoCoopEngine {
          ORDER BY created_at_ms ASC, rowid ASC`,
       )
       .all(petId, saveId, saveGen) as Array<{ ticket_id: string; stage: string; payload_json: string }>;
-    const mark = this.db.prepare('UPDATE duo_coop_stage_outbox SET delivered_at_ms = COALESCE(delivered_at_ms, ?) WHERE ticket_id = ?');
+    const mark = this.db.prepare('UPDATE duo_coop_stage_outbox SET delivered_at_ms = COALESCE(delivered_at_ms, ?), delivery_unknown = 0 WHERE ticket_id = ?');
     for (const r of rows) {
       if (r.stage === 'out' || r.stage === 'in') mark.run(nowMs, r.ticket_id);
     }
