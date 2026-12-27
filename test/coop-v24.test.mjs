@@ -1237,3 +1237,101 @@ test('第五轮回归：旧 outbox 迁移标记投递史未知；已发布 in �
     env.close();
   }
 });
+
+test('第六轮回归：同会话新预览保留旧 pending_sync；过期确认不删未证实预览；历史异常留证随本地隔离保留', () => {
+  const env = makeEnv();
+  try {
+    const now = env.now;
+    // 模拟旧会话/同会话未确认预览（含一条未确认回执），随后同会话新预览只含另一条
+    env.store.db.prepare('INSERT INTO duo_coop_pending_sync (pending_id, session_token, pet_id, save_instance_id, save_generation, reported_state_seq, current_service_date, receipts_json, now_ms, created_at_ms, expires_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+      .run('ps_old', env.sessionA.sessionToken, 'pa', 'saveA', 1, 9, SERVICE_DATE, JSON.stringify([{ receiptSeq: 9, ticketId: 't9', stage: 'reward', status: 'committed' }]), now, now, now + 150000);
+    const pres = env.engine.previewSync(env.sessionA, {
+      saveInstanceId: 'saveA', saveGeneration: 1, reportedStateSeq: 10, currentServiceDate: SERVICE_DATE,
+      receipts: [{ receiptSeq: 10, ticketId: 'missing10', stage: 'out', status: 'committed', executorRole: 'initiator', executorDuoId: 'pa', executorSaveId: 'saveA', executorSaveGen: 1 }],
+      legacyFloorCheck: FLOOR_OK, nowMs: now + 10,
+    });
+    assert.ok(pres.pendingAckId);
+    const ids = env.store.db.prepare('SELECT pending_id FROM duo_coop_pending_sync').all().map((r) => r.pending_id);
+    assert.ok(ids.includes('ps_old'), '同会话新预览不得删除旧未确认预览');
+    assert.ok(ids.includes(pres.pendingAckId));
+    // 过期确认只拒绝，不删除未证实水位行
+    env.store.db.prepare("UPDATE duo_coop_pending_sync SET expires_at_ms = ? WHERE pending_id = 'ps_old'").run(now - 1);
+    assert.throws(
+      () => env.engine.confirmPendingSync(env.sessionA, 'ps_old', { saveInstanceId: 'saveA', saveGeneration: 1, reportedStateSeq: 9, nowMs: now }),
+      (e) => e instanceof CoopError && e.code === 'COOP_PENDING_ACK_EXPIRED',
+    );
+    assert.ok(env.store.db.prepare("SELECT 1 AS x FROM duo_coop_pending_sync WHERE pending_id = 'ps_old'").get(), '未证实不可因超时删除');
+
+    // 旧异常 VOIDED 留证：后续本地隔离同步（带 legacyEscrowHold）保持结构化留证且不翻终态/不退款
+    const created = createWithPreauth(env, { clientRequestId: 'legacy-hold-preserve', nowMs: now + 100 });
+    env.store.db.prepare("UPDATE duo_coop_ops SET state='VOIDED', terminal_reason='legacy_bug', escrow_payload_json=?, escrow_digest=? WHERE op_id=?")
+      .run(JSON.stringify({ kind: 'money', amountCents: 1000 }), 'legacy-dig', created.op.opId);
+    env.store.db.prepare("DELETE FROM duo_coop_pending_sync").run();
+    const held = env.engine.syncReceipts(env.sessionA, {
+      saveInstanceId: 'saveA', saveGeneration: 1, reportedStateSeq: 10, currentServiceDate: SERVICE_DATE,
+      receipts: [], legacyFloorCheck: FLOOR_OK, nowMs: now + 200,
+    });
+    assert.equal(held.reconcileHold, true);
+    assert.equal(held.legacyEscrowHold?.opId, created.op.opId);
+    const held2 = env.engine.syncReceipts(env.sessionA, {
+      saveInstanceId: 'saveA', saveGeneration: 1, reportedStateSeq: 10, currentServiceDate: SERVICE_DATE,
+      receipts: [], localHoldReason: '同档同代历史异常留证持续隔离。', legacyFloorCheck: FLOOR_OK,
+      legacyEscrowHold: held.legacyEscrowHold, nowMs: now + 300,
+    });
+    assert.equal(held2.reconcileHold, true);
+    const hold = env.store.db.prepare("SELECT evidence_json FROM duo_coop_save_holds WHERE save_instance_id='saveA' AND save_generation=1").get();
+    const ev = JSON.parse(hold.evidence_json);
+    assert.equal(ev.kind, 'legacy_voided_escrow_reconcile');
+    assert.equal(ev.opId, created.op.opId);
+    assert.equal(ev.escrowDigest, 'legacy-dig');
+    assert.equal(env.engine.getOpById(created.op.opId).state, 'VOIDED');
+  } finally {
+    env.close();
+  }
+});
+
+test('第七轮迁移：已有列未完成回填仍保守标记；完成标记后新生成未投递票重开不被改写；新库正常', () => {
+  const mkOldTableSql = `CREATE TABLE duo_coop_stage_outbox (
+    ticket_id TEXT PRIMARY KEY, op_id TEXT, stage TEXT NOT NULL,
+    executor_role TEXT NOT NULL, executor_duo_id TEXT NOT NULL, executor_save_id TEXT NOT NULL,
+    executor_save_gen INTEGER NOT NULL, preauth_key TEXT, payload_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING', delivered_at_ms INTEGER, delivery_unknown INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+  )`;
+  const partialDir = mkdtempSync(join(tmpdir(), 'duo-partial-mig-'));
+  const freshDir = mkdtempSync(join(tmpdir(), 'duo-fresh-mig-'));
+  try {
+    const db0 = new DatabaseSync(join(partialDir, 'duo-hub.sqlite'));
+    db0.exec(mkOldTableSql);
+    const ins = db0.prepare('INSERT INTO duo_coop_stage_outbox (ticket_id, op_id, stage, executor_role, executor_duo_id, executor_save_id, executor_save_gen, preauth_key, payload_json, status, delivered_at_ms, delivery_unknown, created_at_ms, updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    ins.run('out_old', 'op_old', 'out', 'initiator', 'pa', 'saveA', 1, null, '{}', 'PENDING', null, 0, 100, 100);
+    ins.run('in_old', 'op_old', 'in', 'target', 'pb', 'saveB', 1, null, '{}', 'PENDING', null, 0, 100, 100);
+    db0.close();
+    // 已有列但无迁移标记（中断后重启）：保守标记旧 out/in 行
+    let st = new DuoHubStore(partialDir, { maxBurstTurns: 4, burstCooldownMin: 12, dailyChatCap: 40, ttsMutexMaxSec: 12 });
+    let rows = st.db.prepare('SELECT ticket_id, delivery_unknown FROM duo_coop_stage_outbox ORDER BY ticket_id').all();
+    assert.deepEqual(rows.map((r) => [r.ticket_id, r.delivery_unknown]), [['in_old', 1], ['out_old', 1]]);
+    // 标记落盘后新生成且确证未投递的票不得在重开时被改写
+    st.db.prepare('INSERT INTO duo_coop_stage_outbox (ticket_id, op_id, stage, executor_role, executor_duo_id, executor_save_id, executor_save_gen, preauth_key, payload_json, status, delivered_at_ms, delivery_unknown, created_at_ms, updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run('out_new', 'op_new', 'out', 'initiator', 'pa', 'saveA', 1, null, '{}', 'PENDING', null, 0, 200, 200);
+    st.close();
+    st = new DuoHubStore(partialDir, { maxBurstTurns: 4, burstCooldownMin: 12, dailyChatCap: 40, ttsMutexMaxSec: 12 });
+    rows = st.db.prepare('SELECT ticket_id, delivery_unknown FROM duo_coop_stage_outbox ORDER BY ticket_id').all();
+    assert.deepEqual(rows.map((r) => [r.ticket_id, r.delivery_unknown]), [['in_old', 1], ['out_new', 0], ['out_old', 1]]);
+    assert.ok(st.db.prepare("SELECT 1 AS x FROM duo_coop_migrations WHERE name='stage_outbox_delivery_unknown_v1'").get());
+    st.close();
+
+    // 首次建库：新票默认 0，重开不改写
+    let fresh = new DuoHubStore(freshDir, { maxBurstTurns: 4, burstCooldownMin: 12, dailyChatCap: 40, ttsMutexMaxSec: 12 });
+    fresh.db.prepare('INSERT INTO duo_coop_stage_outbox (ticket_id, op_id, stage, executor_role, executor_duo_id, executor_save_id, executor_save_gen, preauth_key, payload_json, status, delivered_at_ms, delivery_unknown, created_at_ms, updated_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run('fresh_out', 'op_f', 'out', 'initiator', 'pa', 'saveA', 1, null, '{}', 'PENDING', null, 0, 300, 300);
+    fresh.close();
+    fresh = new DuoHubStore(freshDir, { maxBurstTurns: 4, burstCooldownMin: 12, dailyChatCap: 40, ttsMutexMaxSec: 12 });
+    const fr = fresh.db.prepare("SELECT delivery_unknown FROM duo_coop_stage_outbox WHERE ticket_id='fresh_out'").get();
+    assert.equal(fr.delivery_unknown, 0, '新生成且确认未投递的票重开不被无差别改写');
+    fresh.close();
+  } finally {
+    rmSync(partialDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(freshDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});

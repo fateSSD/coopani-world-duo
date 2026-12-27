@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
@@ -209,6 +209,18 @@ function uiRoomKeyOf(s: {
   return `local:${s.hubDir || ''}:${ctxPart}`;
 }
 
+/** 连接/换代观测量：目录/云端房/三项 hubMeta + 本机 Hub 进程号（旧 Hub 无 feed hubMeta 时仍可辨别同目录重启换库）。 */
+function uiConnectionKeyOf(s: {
+  mode?: string;
+  hubDir?: string;
+  cloudHubUrl?: string;
+  cloudRoom?: { roomId?: string; inviteCode?: string } | null;
+  hubMeta?: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } | null;
+  hubPid?: number | null;
+}): string {
+  return `${uiRoomKeyOf(s)}|pid:${s.hubPid ?? ''}`;
+}
+
 export class DuoWorld implements World {
   readonly id = 'duo';
   private readonly cfg: DuoConfigSection;
@@ -242,6 +254,7 @@ export class DuoWorld implements World {
   private lastHubError = '';
   private handoffQuietUntilMs = 0;
   private lastSnapshot: HubSnapshot | null = null;
+  private feedMetaCapability: 'unknown' | 'meta' | 'old' = 'unknown';
   private readonly instanceId = randomUUID();
   private readonly deliveredIds = new Set<string>();
   private readonly pendingDigest = new Map<string, DuoMessage>();
@@ -3248,6 +3261,13 @@ export class DuoWorld implements World {
     meta: ReturnType<DuoWorld['readLocalLifeCoopMeta']>,
     reason: string,
     nowMs: number,
+    legacyEscrowHold?: {
+      saveInstanceId: string;
+      saveGeneration: number;
+      opId: string;
+      terminalReason: string;
+      escrowDigest: string;
+    } | null,
   ): Promise<import('./coop-ops.ts').CoopSyncResult | null> {
     if (!this.opts.dataDir || !meta.saveInstanceId || meta.saveGeneration < 1) return null;
     try {
@@ -3259,6 +3279,7 @@ export class DuoWorld implements World {
         receipts: [],
         externalDailyUsage: loadDailyUsage(this.opts.dataDir),
         localHoldReason: reason,
+        ...(legacyEscrowHold ? { legacyEscrowHold } : {}),
         nowMs,
       });
       if (res?.hubMeta) this.lastCoopHubMeta = res.hubMeta;
@@ -3373,6 +3394,36 @@ export class DuoWorld implements World {
       this.writeCoopHoldActions(reason, this.lastCoopHubMeta, holdFloor, lifeMeta.serviceDate, nowMs);
       return;
     }
+    const localLegacyHold = this.getLegacyEscrowHold(saveInstanceId, saveGeneration);
+    if (localLegacyHold) {
+      const reason = `同档同代存在历史异常终单 ${localLegacyHold.opId} 仍留存源托管实扣证据（${localLegacyHold.terminalReason}），已隔离留证待独立对账，不因换库/重启/新约消除，不自动翻转终态或退款。`;
+      this.lastHubError = reason;
+      const prev = readJsonSafe(join(this.opts.dataDir!, 'duo-coop-actions.json'));
+      const prevFloor = Math.max(0, Math.floor(Number(prev?.effectiveFloor) || 0));
+      this.lastCoopReconcileHold = true;
+      this.lastCoopReconcileHoldReason = reason;
+      // 仍登记当前库到本地历史登记表（只登记/读取，不写历史 Hub DB），并携带同档同代留证持续隔离
+      try {
+        probeAndMergeLegacySaveFloors({
+          dataDir: this.opts.dataDir!,
+          currentHubUuid: this.lastCoopHubMeta?.hubUuid || snap?.hubMeta?.hubUuid || '',
+          currentHubDir: this.connectedHubDir || this.resolveHubDir(),
+          saveInstanceId,
+          saveGeneration,
+          nowMs,
+        });
+      } catch { /* ignore */ }
+      const holdRes = await this.reportLocalHoldToHub(client, sessionToken, lifeMeta, reason, nowMs, {
+        saveInstanceId,
+        saveGeneration,
+        opId: localLegacyHold.opId,
+        terminalReason: localLegacyHold.terminalReason,
+        escrowDigest: localLegacyHold.escrowDigest,
+      });
+      const holdFloor = Math.max(prevFloor, Number(holdRes?.effectiveFloor) || 0);
+      this.writeCoopHoldActions(reason, this.lastCoopHubMeta, holdFloor, lifeMeta.serviceDate, nowMs);
+      return;
+    }
     const rcFile = readLocalCoopReceiptsFile(this.opts.dataDir);
     // 只采信与已验证 guard 主档同档同代的回执文件；绝不与 guard 取跨文件 max，也不跨代上传
     const receipts = rcFile && rcFile.saveInstanceId === saveInstanceId && rcFile.saveGeneration === saveGeneration
@@ -3457,6 +3508,13 @@ export class DuoWorld implements World {
       lastRes = res;
       if (res.hubMeta) this.lastCoopHubMeta = res.hubMeta;
       if (Array.isArray(res.tickets)) this.lastCoopOps = res.opsSummary;
+      if (res.legacyEscrowHold) {
+        this.recordLegacyEscrowHold({
+          ...res.legacyEscrowHold,
+          hubUuid: res.hubMeta?.hubUuid || '',
+          recordedAtMs: nowMs,
+        });
+      }
       effectiveFloor = Math.max(effectiveFloor, Number(res.effectiveFloor) || 0);
       return res;
     };
@@ -3701,6 +3759,65 @@ export class DuoWorld implements World {
       });
     } catch {
       // ignore transient disk errors
+    }
+  }
+
+  /** 记录/查询同档同代历史异常终单的本地留证（仅供隔离与人工对账，不自动清除/翻案/退款）。 */
+  private legacyEscrowHoldFile(): string {
+    return join(this.opts.dataDir || '', 'duo-coop-legacy-reconcile.json');
+  }
+
+  private recordLegacyEscrowHold(hold: {
+    saveInstanceId: string;
+    saveGeneration: number;
+    opId: string;
+    terminalReason: string;
+    escrowDigest: string;
+    hubUuid?: string;
+    recordedAtMs?: number;
+  }): void {
+    if (!this.opts.dataDir || !hold.saveInstanceId || !(hold.saveGeneration >= 1) || !hold.opId) return;
+    try {
+      const file = this.legacyEscrowHoldFile();
+      const prev = readJsonSafe(file) || {};
+      const holds = (prev.holds && typeof prev.holds === 'object') ? prev.holds as Record<string, unknown> : {};
+      const key = `${hold.saveInstanceId}:${hold.saveGeneration}`;
+      const existing = holds[key] && typeof holds[key] === 'object' ? holds[key] as Record<string, unknown> : null;
+      if (existing && String(existing.opId || '') === hold.opId && String(existing.escrowDigest || '') === hold.escrowDigest) return;
+      holds[key] = {
+        saveInstanceId: hold.saveInstanceId,
+        saveGeneration: hold.saveGeneration,
+        opId: hold.opId,
+        terminalReason: hold.terminalReason || 'legacy_voided',
+        escrowDigest: hold.escrowDigest || '',
+        hubUuid: hold.hubUuid || '',
+        recordedAtMs: hold.recordedAtMs || Date.now(),
+        action: 'isolate_only_no_flip_no_refund',
+      };
+      mkdirSync(this.opts.dataDir, { recursive: true });
+      const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`;
+      writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, updatedAtMs: Date.now(), holds }, null, 2), 'utf8');
+      renameSync(tmp, file);
+    } catch { /* ignore */ }
+  }
+
+  private getLegacyEscrowHold(saveInstanceId: string, saveGeneration: number): {
+    saveInstanceId: string;
+    saveGeneration: number;
+    opId: string;
+    terminalReason: string;
+    escrowDigest: string;
+    hubUuid?: string;
+    recordedAtMs?: number;
+  } | null {
+    if (!this.opts.dataDir || !saveInstanceId || !(saveGeneration >= 1)) return null;
+    try {
+      const raw = readJsonSafe(this.legacyEscrowHoldFile());
+      const holds = raw?.holds && typeof raw.holds === 'object' ? raw.holds as Record<string, unknown> : null;
+      const hit = holds?.[`${saveInstanceId}:${saveGeneration}`];
+      return hit && typeof hit === 'object' ? hit as Record<string, string | number> & { saveInstanceId: string; saveGeneration: number; opId: string; terminalReason: string; escrowDigest: string } : null;
+    } catch {
+      return null;
     }
   }
 
@@ -4808,14 +4925,49 @@ export class DuoWorld implements World {
           const preHubDir = this.resolveHubDir();
           const preCloudUrl = this.resolveCloudHubUrl();
           const preCloudRoom = this.cloudRoom ? { ...this.cloudRoom } : null;
+          if (preMode === 'local') {
+            // 本地新 Hub：同响应 hubMeta 为强身份；旧 Hub 无 feed hubMeta 时用读取前后新鲜快照夹逼，
+            // 绝不拿 lastSnapshot 旧缓存冒充同响应证明。
+            const needPre = this.feedMetaCapability !== 'meta';
+            const preSnap = needPre ? await client.snapshot().catch(() => null) : null;
+            const rawFeed = await client.humanFeed(limit);
+            const rawMeta = (rawFeed as { hubMeta?: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } }).hubMeta;
+            if (rawMeta && rawMeta.hubUuid && rawMeta.roomUuid) {
+              this.feedMetaCapability = 'meta';
+              const roomKey = uiRoomKeyOf({
+                mode: preMode, hubDir: preHubDir, cloudHubUrl: preCloudUrl, cloudRoom: preCloudRoom, hubMeta: rawMeta,
+              });
+              return { ...rawFeed, roomKey, roomKeyKind: 'same-response' };
+            }
+            this.feedMetaCapability = 'old';
+            const postSnap = await client.snapshot().catch(() => null);
+            const snapMeta = postSnap?.hubMeta ?? null;
+            const ctx = { mode: preMode, hubDir: preHubDir, cloudHubUrl: preCloudUrl, cloudRoom: preCloudRoom };
+            const postConn = postSnap ? uiConnectionKeyOf({ ...ctx, hubMeta: snapMeta, hubPid: postSnap.hubPid }) : '';
+            const preConn = preSnap ? uiConnectionKeyOf({ ...ctx, hubMeta: preSnap.hubMeta ?? null, hubPid: preSnap.hubPid }) : '';
+            if (!postSnap || (preSnap && preConn !== postConn)) {
+              return {
+                ...rawFeed,
+                roomKey: uiRoomKeyOf({ ...ctx, hubMeta: null }),
+                roomKeyKind: 'unstable',
+              };
+            }
+            const roomKey = uiRoomKeyOf({ ...ctx, hubMeta: snapMeta });
+            return {
+              ...rawFeed,
+              roomKey,
+              roomKeyKind: snapMeta && snapMeta.hubUuid && snapMeta.roomUuid ? 'connection-bracketed' : 'connection',
+              connectionKey: postConn,
+            };
+          }
+          // 云端模式：发起读取时绑定的云端房上下文作为连接身份
           const preHubMeta = this.lastSnapshot?.hubMeta ?? null;
           const feed = await client.humanFeed(limit);
-          // 列表响应自带读取时房间身份：本地 Hub 随同一响应返回 hubMeta；云端用发起读取时的房间上下文
           const hubMeta = (feed as { hubMeta?: { hubUuid?: string; roomUuid?: string; roomGeneration?: number } }).hubMeta ?? preHubMeta;
           const roomKey = uiRoomKeyOf({
             mode: preMode, hubDir: preHubDir, cloudHubUrl: preCloudUrl, cloudRoom: preCloudRoom, hubMeta,
           });
-          return { ...feed, roomKey };
+          return { ...feed, roomKey, roomKeyKind: 'connection' };
         }
 
         if (method === 'setWakeTier') {

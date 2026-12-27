@@ -948,6 +948,20 @@ test('第四轮真实入口：登记待双方确认与已建单分列展示，�
     assert.equal(typeof feed.roomKey, 'string');
     assert.equal(feed.roomKey, `local:${snap.hubDir}:${hm.hubUuid}:${hm.roomUuid}:${hm.roomGeneration}`);
     assert.equal(feed.hubMeta?.hubUuid, hm.hubUuid);
+    assert.equal(feed.roomKeyKind, 'same-response');
+    // 旧 Hub 无 feed hubMeta：不得拿 lastSnapshot 拼同响应；用读取前后新鲜快照夹逼并给出连接身份
+    const lc = a.world.localClient;
+    const origFeed = lc.humanFeed.bind(lc);
+    lc.humanFeed = async (n) => { const r = await origFeed(n); const { hubMeta: _hm, ...rest } = r; return rest; };
+    try {
+      const oldFeed = await a.world.webUi('zh').invoke('main', 'humanFeed', [10]);
+      assert.equal(oldFeed.hubMeta, undefined, '旧 Hub 响应不伪造 hubMeta');
+      assert.equal(oldFeed.roomKeyKind, 'connection-bracketed');
+      assert.ok(oldFeed.connectionKey && oldFeed.connectionKey.includes('|pid:'));
+      assert.equal(oldFeed.roomKey, feed.roomKey);
+    } finally {
+      lc.humanFeed = origFeed;
+    }
     void hubDir;
   });
 });

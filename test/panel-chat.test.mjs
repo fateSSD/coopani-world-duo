@@ -997,3 +997,76 @@ test('面板 0.4.1：冷却为0时普通空闲轮询不强制刷新，仅由正�
   await flush();
   assert.equal(feedCalls(), afterZero, '归零后后续秒级检查不再强刷');
 });
+
+test('面板 0.4.1：识别旧 World 透传的同响应 hubMeta 与连接换代身份，丢弃混合列表', async () => {
+  const stateA = stateOf({}, {
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    hubPid: 111,
+    pets: [
+      { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+      { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+    ],
+  });
+  const feedA = [{ id: 1, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'A消息1', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const feedB = [{ id: 301, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'B消息301', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  let armed = false;
+  let feedCount = 0;
+  // 旧 World + 新 Hub：列表响应原样带 hubMeta（无 roomKey），与快照 hubMeta 不一致应丢弃重取
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(stateA);
+      if (method === 'humanFeed') {
+        if (!armed) return { items: structuredClone(feedA) };
+        feedCount += 1;
+        if (feedCount === 1) return { items: structuredClone(feedB), hubMeta: { hubUuid: 'hubB', roomUuid: 'roomB', roomGeneration: 1 } };
+        return { items: structuredClone(feedA) };
+      }
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  assert.ok(h.inner.innerHTML.includes('A消息1'));
+  armed = true;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(h.inner.innerHTML.includes('A消息1'));
+  assert.ok(!h.inner.innerHTML.includes('B消息301'), '同响应 hubMeta 与快照不一致的列表不得写入');
+
+  // 旧 Hub + 新 World（仅目录 + 连接号）：connectionKey 不一致（同目录重启）应丢弃重取
+  const stateOld = stateOf({}, {
+    hubPid: 111,
+    pets: [
+      { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+      { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+    ],
+  });
+  let armed2 = false;
+  let feedCount2 = 0;
+  const h2 = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(stateOld);
+      if (method === 'humanFeed') {
+        if (!armed2) return { items: structuredClone(feedA), roomKey: 'local:C:/tmp/duo-hub:::', roomKeyKind: 'connection', connectionKey: 'local:C:/tmp/duo-hub:::|pid:111' };
+        feedCount2 += 1;
+        if (feedCount2 === 1) return { items: structuredClone(feedB), roomKey: 'local:C:/tmp/duo-hub:::', roomKeyKind: 'connection', connectionKey: 'local:C:/tmp/duo-hub:::|pid:222' };
+        return { items: structuredClone(feedA), roomKey: 'local:C:/tmp/duo-hub:::', roomKeyKind: 'connection', connectionKey: 'local:C:/tmp/duo-hub:::|pid:111' };
+      }
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h2.ctx);
+  await flush();
+  await flush();
+  assert.ok(h2.inner.innerHTML.includes('A消息1'), h2.inner.innerHTML.slice(0,300));
+  armed2 = true;
+  h2.intervals[0]();
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(h2.inner.innerHTML.includes('A消息1'));
+  assert.ok(!h2.inner.innerHTML.includes('B消息301'), '同目录连接号不一致的旧列表不得写入');
+});

@@ -378,17 +378,54 @@ export default {
           return `local:${s.hubDir || ''}:${ctxPart}`;
         }
 
-        function feedRoomKeyOf(res) {
-          if (!res || typeof res !== 'object') return '';
-          if (typeof res.roomKey === 'string' && res.roomKey) return res.roomKey;
-          if (res.feedRoom && typeof res.feedRoom === 'object') return roomKeyOf(res.feedRoom);
-          return '';
+        function hubMetaKeyOf(source) {
+          const hm = source && typeof source === 'object'
+            ? (source.hubMeta || (source.snapshot && source.snapshot.hubMeta) || null)
+            : null;
+          if (!hm || typeof hm !== 'object') return '';
+          const hub = String(hm.hubUuid || '');
+          const room = String(hm.roomUuid || '');
+          if (!hub && !room) return '';
+          return `${hub}:${room}:${hm.roomGeneration ?? ''}`;
+        }
+
+        function connectionKeyOf(s) {
+          if (!s) return '';
+          const pid = s?.snapshot?.hubPid ?? s?.hubPid ?? '';
+          return `${roomKeyOf(s)}|pid:${pid}`;
+        }
+
+        function identityKeyOf(s) {
+          if (!s) return '';
+          return `${roomKeyOf(s)}|${connectionKeyOf(s)}`;
+        }
+
+        function feedIdentityOf(res) {
+          if (!res || typeof res !== 'object') {
+            return { kind: '', metaKey: '', roomKey: '', connKey: '', present: false, unstable: false };
+          }
+          const kind = typeof res.roomKeyKind === 'string' ? res.roomKeyKind : '';
+          const roomKey = typeof res.roomKey === 'string' ? res.roomKey : '';
+          const metaKey = hubMetaKeyOf(res);
+          const connKey = typeof res.connectionKey === 'string' ? res.connectionKey : '';
+          if (kind === 'unstable') {
+            return { kind, metaKey, roomKey, connKey, present: false, unstable: true };
+          }
+          const strongRoomKey = Boolean(roomKey && kind !== 'connection' && kind !== 'directory-only');
+          const weakConnKey = Boolean(connKey && kind === 'connection');
+          const present = Boolean(metaKey || strongRoomKey || weakConnKey);
+          return { kind, metaKey, roomKey, connKey, present, unstable: false, strongRoomKey, weakConnKey };
         }
 
         function validRoomTarget(target, snapData) {
           const myId = snapData?.myPetId || '';
           const other = pickOtherPet((snapData?.snapshot?.pets) || [], myId);
           return target === 'all' || Boolean(target && target === myId) || Boolean(other && target === other.petId);
+        }
+
+        function normalizeRoomTargets(snapData) {
+          if (!validRoomTarget(chatTarget, snapData)) chatTarget = 'all';
+          if (!validRoomTarget(fridgeTarget, snapData)) fridgeTarget = 'all';
         }
 
         function saveRoomDraft(roomKey) {
@@ -411,8 +448,7 @@ export default {
             fridgeTarget = 'all';
             fridgeTtl = 72;
           }
-          if (!validRoomTarget(chatTarget, snapData)) chatTarget = 'all';
-          if (!validRoomTarget(fridgeTarget, snapData)) fridgeTarget = 'all';
+          normalizeRoomTargets(snapData);
           if (resetTransient) {
             leaseDissolveArmed = false;
             roundNoticeId = 0;
@@ -420,7 +456,6 @@ export default {
             feedback = null;
           }
         }
-
         function feedIdKey(m) {
           if (!m) return '';
           return String(m.id ?? m.eventId ?? `${m.tsLocal || ''}|${m.originPetId || ''}|${m.text || ''}`);
@@ -1354,15 +1389,29 @@ export default {
           help.reattach();
         }
 
-        function render() {
+        function captureSelectFocusRole() {
+          const activeEl = doc.activeElement;
+          if (!activeEl || !root.contains(activeEl)) return '';
+          if (String(activeEl.tagName || '').toUpperCase() !== 'SELECT') return '';
+          return activeEl.getAttribute?.('data-role') || '';
+        }
+
+        function render(opts = {}) {
           if (ctx.signal.aborted) return;
           if (feedDragPointers.size > 0) {
             renderQueued = true;
             return;
           }
           renderQueued = false;
+          const focusRole = opts?.preserveFocus !== false ? captureSelectFocusRole() : '';
           try {
             renderInner();
+            if (focusRole) {
+              const el = root.querySelector?.(`[data-role="${focusRole}"]`);
+              if (el && !el.disabled && typeof el.focus === 'function') {
+                try { el.focus(); } catch { /* ignore */ }
+              }
+            }
           } catch (err) {
             try {
               const preservedFeed = feedEl;
@@ -1397,8 +1446,10 @@ export default {
               const next = await ctx.invoke('snapshot', []);
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               const nextRoom = roomKeyOf(next);
-              // 列表读取与列表自身房间身份核对：宿主在 humanFeed 返回 roomKey 时直接比对；
-              // 旧宿主未携带时，并发取一次读取时快照作为房间见证，再以读取后快照确认。
+              const nextMeta = hubMetaKeyOf(next);
+              const nextConn = connectionKeyOf(next);
+              const nextIdentity = identityKeyOf(next);
+              // 列表读取与列表房间身份核对：优先同响应 hubMeta/强 roomKey/连接身份；无身份时并发取读取时快照作见证
               const feedPromise = ctx.invoke('humanFeed', [100]).then(
                 (res) => ({ ok: true, res }),
                 (err) => ({ ok: false, err }),
@@ -1410,16 +1461,26 @@ export default {
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               const feedOk = Boolean(feedOutcome.ok);
               const feedRes = feedOutcome.ok ? feedOutcome.res : null;
-              const feedIdentity = feedOk ? feedRoomKeyOf(feedRes) : '';
-              if (feedIdentity) feedRoomIdentitySupported = true;
+              const fId = feedOk ? feedIdentityOf(feedRes) : feedIdentityOf(null);
+              if (feedOk && fId.present) feedRoomIdentitySupported = true;
               const feedItemsOk = feedOk && Array.isArray(feedRes?.items);
               const feedErrText = isZh ? '对话流刷新失败，已保留上一条列表。' : 'Feed refresh failed; keeping the previous list.';
               const midSnap = await midPromise;
               if (ctx.signal.aborted || seq !== refreshSeq) return;
+              const midIdentity = midSnap ? identityKeyOf(midSnap) : '';
               const midRoom = midSnap ? roomKeyOf(midSnap) : '';
-              // 过时列表/跨房组合不得写入画面、位置、读标或计数：整组丢弃后按当前上下文重取
-              if (feedOk && feedIdentity && feedIdentity !== nextRoom) continue;
-              if (feedOk && !feedIdentity && midRoom && midRoom !== nextRoom) continue;
+              // 过时/身份不符/不稳定列表与跨房组合不得写入画面、位置、读标、计数或草稿：整组丢弃后重取
+              if (feedOk) {
+                if (fId.unstable) continue;
+                if (fId.metaKey && nextMeta && fId.metaKey !== nextMeta) continue;
+                if (fId.metaKey && !nextMeta) continue;
+                if (fId.strongRoomKey && fId.roomKey !== nextRoom) continue;
+                if (fId.weakConnKey) {
+                  if (fId.roomKey && fId.roomKey !== nextRoom) continue;
+                  if (fId.connKey !== nextConn) continue;
+                }
+                if (midSnap && midIdentity && midIdentity !== nextIdentity) continue;
+              }
               let confirm = null;
               try {
                 confirm = await ctx.invoke('snapshot', []);
@@ -1429,16 +1490,24 @@ export default {
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               const finalSnap = confirm || next;
               const finalRoom = roomKeyOf(finalSnap);
-              if (finalRoom !== nextRoom) continue;
-              if (feedOk && feedIdentity && feedIdentity !== finalRoom) continue;
-              if (feedOk && !feedIdentity && midRoom && midRoom !== finalRoom) continue;
-              // 全部一致后才提交状态；换房/换代时按房间键隔离并恢复该房自己的草稿与目标
-              const roomChanged = Boolean(prevRoom && finalRoom !== prevRoom);
+              const finalMeta = hubMetaKeyOf(finalSnap);
+              const finalConn = connectionKeyOf(finalSnap);
+              const finalIdentity = identityKeyOf(finalSnap);
+              if (finalIdentity !== nextIdentity) continue;
+              if (feedOk) {
+                if (fId.metaKey && finalMeta !== fId.metaKey) continue;
+                if (fId.strongRoomKey && fId.roomKey !== finalRoom) continue;
+                if (fId.weakConnKey && fId.connKey !== finalConn) continue;
+              }
+              // 全部一致后才提交状态；换房/换代/连接变化时按身份键隔离并恢复该房自己的草稿与目标
+              const roomChanged = Boolean(prevRoom && finalIdentity !== prevRoom);
               if (roomChanged) {
                 saveRoomDraft(prevRoom);
                 resetFeedState();
-                loadRoomDraft(finalRoom, finalSnap, true);
+                loadRoomDraft(finalIdentity, finalSnap, true);
                 feedError = '';
+              } else {
+                normalizeRoomTargets(finalSnap);
               }
               if (feedOk && feedItemsOk) {
                 feedError = '';
@@ -1447,7 +1516,7 @@ export default {
                 if (roomChanged) resetFeedState();
                 feedError = feedErrText;
               }
-              currentRoomKey = finalRoom;
+              currentRoomKey = finalIdentity;
               const latestDigestId = safeNum(finalSnap?.snapshot?.latestDigestId);
               if (seenDigestId === null) seenDigestId = latestDigestId;
               else if (latestDigestId > seenDigestId) {
@@ -1466,7 +1535,7 @@ export default {
                 if (!urlDirty) urlDraft = finalSnap?.cloudHubUrl || '';
                 lastKey = jsonKey;
                 errorMsg = '';
-                render();
+                render({ preserveFocus: !roomChanged });
               }
               return;
             }

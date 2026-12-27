@@ -433,6 +433,14 @@ export interface CoopSyncRequest {
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   /** 调用方（World）本地档案隔离/缺证原因：即使无回执也要求 Hub 记录并在隔离解除前拒绝推进 */
   localHoldReason?: string;
+  /** 调用方携带的同档同代历史异常终单留证（跨库隔离依据，仅留证不翻转/不退款） */
+  legacyEscrowHold?: {
+    saveInstanceId: string;
+    saveGeneration: number;
+    opId: string;
+    terminalReason: string;
+    escrowDigest: string;
+  };
   /** 两阶段确认：预览阶段返回 pendingAckId，客户端写完独立水位后再确认 ACK */
   pendingAckId?: string;
   nowMs?: number;
@@ -453,6 +461,14 @@ export interface CoopSyncResult {
   tickets: CoopStageTicket[];
   opsSummary: CoopOpSummaryItem[];
   hubMeta: CoopHubMeta;
+  /** 历史异常 VOIDED 仍留存源托管实扣时的结构化留证（供 Duo 跨库同档同代持续隔离，不自动清证/翻转/退款） */
+  legacyEscrowHold?: {
+    saveInstanceId: string;
+    saveGeneration: number;
+    opId: string;
+    terminalReason: string;
+    escrowDigest: string;
+  };
 }
 
 export interface CoopOpSummaryItem {
@@ -1836,16 +1852,30 @@ export function initCoopTables(db: DatabaseSync): void {
     );
   `);
 
-  // 旧库迁移：为既有 outbox 表补充首次投递时间列（用于区分“尚未投递的首执行票”与已投递待证票）
-  // 旧表既有 out/in 票的投递史不可考：保守标记 delivery_unknown=1，绝不按“未交付”撤销或直退。
+  // 旧库迁移（可中断续跑）：为既有 outbox 补齐投递时间列；旧表既有 out/in 票投递史不可考，
+  // 单独用迁移标记记录“已完成保守回填”，不能仅凭列存在判定已完成；结构/回填/标记同事务。
   try {
-    const cols = db.prepare('PRAGMA table_info(duo_coop_stage_outbox)').all() as Array<{ name?: string }>;
-    if (!cols.some((c) => c.name === 'delivered_at_ms')) {
-      db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivered_at_ms INTEGER');
-    }
-    if (!cols.some((c) => c.name === 'delivery_unknown')) {
-      db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivery_unknown INTEGER NOT NULL DEFAULT 0');
-      db.exec("UPDATE duo_coop_stage_outbox SET delivery_unknown = 1 WHERE stage IN ('out','in') AND delivered_at_ms IS NULL");
+    db.exec('CREATE TABLE IF NOT EXISTS duo_coop_migrations (name TEXT PRIMARY KEY, applied_at_ms INTEGER NOT NULL)');
+    const migrated = db.prepare('SELECT 1 AS x FROM duo_coop_migrations WHERE name = ?').get('stage_outbox_delivery_unknown_v1');
+    if (!migrated) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const cols = db.prepare('PRAGMA table_info(duo_coop_stage_outbox)').all() as Array<{ name?: string }>;
+        if (!cols.some((c) => c.name === 'delivered_at_ms')) {
+          db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivered_at_ms INTEGER');
+        }
+        if (!cols.some((c) => c.name === 'delivery_unknown')) {
+          db.exec('ALTER TABLE duo_coop_stage_outbox ADD COLUMN delivery_unknown INTEGER NOT NULL DEFAULT 0');
+        }
+        // 迁移标记未落盘即视为旧行回填未完成：对既有缺投递时间的 out/in 行保守标记未知（可重复执行且只执行一次）
+        db.exec("UPDATE duo_coop_stage_outbox SET delivery_unknown = 1 WHERE stage IN ('out','in') AND delivered_at_ms IS NULL");
+        db.prepare('INSERT OR REPLACE INTO duo_coop_migrations (name, applied_at_ms) VALUES (?, ?)')
+          .run('stage_outbox_delivery_unknown_v1', Date.now());
+        db.exec('COMMIT');
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+        throw err;
+      }
     }
   } catch { /* ignore */ }
   try {
@@ -4643,7 +4673,6 @@ export class DuoCoopEngine {
       const reportedSeq = Math.max(0, Math.floor(Number(req.reportedStateSeq) || 0));
       const pendingId = `ps_${randomUUID()}`;
       const expiresAtMs = nowMs + 120_000;
-      this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE session_token = ?').run(session.sessionToken);
       this.db.prepare(
         `INSERT INTO duo_coop_pending_sync (
           pending_id, session_token, pet_id, save_instance_id, save_generation, reported_state_seq,
@@ -4690,7 +4719,7 @@ export class DuoCoopEngine {
         throw new CoopError('COOP_PENDING_ACK_FORBIDDEN', '待确认同步不属于当前会话。', 403);
       }
       if (Number(row.expires_at_ms) < nowMs) {
-        this.db.prepare('DELETE FROM duo_coop_pending_sync WHERE pending_id = ?').run(pendingAckId);
+        // 未证实水位不可因超时删除：保留旧预览待覆盖清理，过期仅拒绝本次确认
         throw new CoopError('COOP_PENDING_ACK_EXPIRED', '待确认同步已过期，请重新上报回执。', 409);
       }
       const storedReq: CoopSyncRequest = {
@@ -4736,7 +4765,24 @@ export class DuoCoopEngine {
     const reportedSeq = Math.max(0, Math.floor(Number(req.reportedStateSeq) || 0));
     const localHoldReason = String(req.localHoldReason || '').trim();
     if (localHoldReason) {
-      this.setSaveHoldInTx(saveId, saveGen, 'local_hold', localHoldReason, { reportedSeq, reason: localHoldReason }, nowMs);
+      const incomingLegacy = req.legacyEscrowHold && req.legacyEscrowHold.opId
+        && req.legacyEscrowHold.saveInstanceId === saveId
+        && Number(req.legacyEscrowHold.saveGeneration) === saveGen
+        ? req.legacyEscrowHold : null;
+      const prevHold = this.getSaveHoldInTx(saveId, saveGen);
+      const prevLegacy = prevHold?.evidence && prevHold.evidence.kind === 'legacy_voided_escrow_reconcile' ? prevHold.evidence : null;
+      const holdEvidence = incomingLegacy
+        ? {
+            kind: 'legacy_voided_escrow_reconcile',
+            reportedSeq,
+            opId: incomingLegacy.opId,
+            terminalReason: incomingLegacy.terminalReason || '',
+            escrowDigest: incomingLegacy.escrowDigest || '',
+          }
+        : prevLegacy
+          ? { ...prevLegacy, reportedSeq }
+          : { reportedSeq, reason: localHoldReason };
+      this.setSaveHoldInTx(saveId, saveGen, 'local_hold', localHoldReason, holdEvidence, nowMs);
       return this.holdResult(session, `本地档案待核：${localHoldReason}`, 0, ['local_hold'], meta);
     }
     const floorEval = this.evaluateEffectiveFloorInTx(saveId, saveGen, reportedSeq, req.legacyFloorCheck, nowMs);
@@ -4758,8 +4804,9 @@ export class DuoCoopEngine {
     // 旧版异常终态 VOIDED 仍留有源托管实扣：仅隔离留证供独立对账，绝不翻转终态或批退
     const legacyVoidedBad = this.db
       .prepare(
-        `SELECT op_id, terminal_reason, escrow_digest FROM duo_coop_ops
-         WHERE state = 'VOIDED' AND escrow_digest IS NOT NULL AND escrow_digest != ''
+        `SELECT op_id, terminal_reason, escrow_digest, escrow_payload_json FROM duo_coop_ops
+         WHERE state = 'VOIDED'
+           AND ((escrow_digest IS NOT NULL AND escrow_digest != '') OR (escrow_payload_json IS NOT NULL AND escrow_payload_json != ''))
            AND ((initiator_save_id = ? AND initiator_save_gen = ?) OR (target_save_id = ? AND target_save_gen = ?))
          ORDER BY created_at_ms ASC LIMIT 1`,
       )
@@ -4773,7 +4820,16 @@ export class DuoCoopEngine {
         terminalReason: legacyVoidedBad.terminal_reason || '',
         escrowDigest: legacyVoidedBad.escrow_digest || '',
       }, nowMs);
-      return this.holdResult(session, reason, floorEval.effectiveFloor, [], meta);
+      return {
+        ...this.holdResult(session, reason, floorEval.effectiveFloor, [], meta),
+        legacyEscrowHold: {
+          saveInstanceId: saveId,
+          saveGeneration: saveGen,
+          opId: legacyVoidedBad.op_id,
+          terminalReason: String(legacyVoidedBad.terminal_reason || 'legacy_voided'),
+          escrowDigest: String(legacyVoidedBad.escrow_digest || ''),
+        },
+      };
     }
 
     const receipts = Array.isArray(req.receipts) ? req.receipts : [];
