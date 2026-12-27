@@ -6,12 +6,26 @@ import {
   buildAutoDigestDraft,
   charNgramJaccard,
   clipChars,
-  DIGEST_DAILY_CAP,
+  DIGEST_CIRCUIT_FAIL_THRESHOLD,
+  DIGEST_CIRCUIT_OPEN_MS,
+  DIGEST_DAILY_PIN_CAP,
+  DIGEST_SECOND_DAILY_CAP,
+  DIGEST_SECOND_NOTE_MAX,
+  DIGEST_SOURCE_KINDS,
+  DIGEST_TAG_TYPES,
+  DIGEST_WRITE_COOLDOWN_MS,
   type DigestQueryOptions,
   type DigestListResult,
   type DigestReason,
   type DigestSaveRequest,
   type DigestSaveResult,
+  type DigestSecondRequest,
+  type DigestSecondResult,
+  type DigestSourceKind,
+  type DigestSupersedeRequest,
+  type DigestSupersedeResult,
+  type DigestTagType,
+  type DigestTier,
   type DuoDigest,
   type DuoMessage,
   type FridgeNote,
@@ -188,6 +202,16 @@ export class DuoHubStore {
         );
         CREATE INDEX IF NOT EXISTS idx_duo_digests_created ON duo_digests(created_at_ms DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_duo_digests_source ON duo_digests(source, created_at_ms DESC);
+        CREATE TABLE IF NOT EXISTS duo_digest_guard_ledger (
+          pet_id TEXT NOT NULL,
+          local_day TEXT NOT NULL,
+          pet_pin_used INTEGER NOT NULL DEFAULT 0,
+          second_used INTEGER NOT NULL DEFAULT 0,
+          last_write_ts_ms INTEGER NOT NULL DEFAULT 0,
+          consecutive_rejects INTEGER NOT NULL DEFAULT 0,
+          circuit_open_until_ms INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (pet_id, local_day)
+        );
       `);
 
       // 兼容既有数据库表幂等迁移 visible_after_ms / origin_kind
@@ -198,6 +222,35 @@ export class DuoHubStore {
       if (!cols.some((c) => c.name === 'origin_kind')) {
         this.db.exec("ALTER TABLE messages ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'pet';");
       }
+
+      // 轨道三 A：duo_digests 幂等增量加列（既有历史记录与 auto 纪要默认 T2_RESONANT 零回归）
+      const digestCols = new Set(
+        (this.db.prepare('PRAGMA table_info(duo_digests)').all() as Array<{ name: string }>).map((c) => c.name),
+      );
+      const digestMigrations: Array<[string, string]> = [
+        ['tier', "ALTER TABLE duo_digests ADD COLUMN tier TEXT NOT NULL DEFAULT 'T2_RESONANT';"],
+        ['tag_type', "ALTER TABLE duo_digests ADD COLUMN tag_type TEXT NOT NULL DEFAULT 'general';"],
+        ['source_kind', "ALTER TABLE duo_digests ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'none';"],
+        ['source_ref_id', 'ALTER TABLE duo_digests ADD COLUMN source_ref_id TEXT;'],
+        ['due_local_date', 'ALTER TABLE duo_digests ADD COLUMN due_local_date TEXT;'],
+        ['seconded_by_pet_id', 'ALTER TABLE duo_digests ADD COLUMN seconded_by_pet_id TEXT;'],
+        ['seconded_at_ms', 'ALTER TABLE duo_digests ADD COLUMN seconded_at_ms INTEGER;'],
+        ['seconded_note', 'ALTER TABLE duo_digests ADD COLUMN seconded_note TEXT;'],
+        ['invalidated_at_ms', 'ALTER TABLE duo_digests ADD COLUMN invalidated_at_ms INTEGER;'],
+        ['superseded_by_id', 'ALTER TABLE duo_digests ADD COLUMN superseded_by_id INTEGER;'],
+        ['superseded_reason', 'ALTER TABLE duo_digests ADD COLUMN superseded_reason TEXT;'],
+        ['updated_at_ms', 'ALTER TABLE duo_digests ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;'],
+      ];
+      for (const [colName, ddl] of digestMigrations) {
+        if (!digestCols.has(colName)) {
+          this.db.exec(ddl);
+        }
+      }
+      this.db.exec('UPDATE duo_digests SET updated_at_ms = created_at_ms WHERE updated_at_ms = 0;');
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_duo_digests_tier ON duo_digests(tier, updated_at_ms DESC);
+        CREATE INDEX IF NOT EXISTS idx_duo_digests_updated ON duo_digests(updated_at_ms ASC, id ASC);
+      `);
       // 清理历史上可能残留的 NULL pet_id 脏行
       this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
 
@@ -235,6 +288,12 @@ export class DuoHubStore {
       burstCooldownMin: Math.min(30, Math.max(5, Number.isFinite(policy.burstCooldownMin) ? Number(policy.burstCooldownMin) : 12)),
       dailyChatCap: Math.min(200, Math.max(5, Number.isFinite(policy.dailyChatCap) ? Number(policy.dailyChatCap) : 40)),
       ttsMutexMaxSec: Math.min(25, Math.max(3, Number.isFinite(policy.ttsMutexMaxSec) ? Number(policy.ttsMutexMaxSec) : 12)),
+      dailyPinCap: Math.min(20, Math.max(1, Number.isFinite(policy.dailyPinCap) ? Math.floor(Number(policy.dailyPinCap)) : DIGEST_DAILY_PIN_CAP)),
+      dailySecondCap: Math.min(20, Math.max(1, Number.isFinite(policy.dailySecondCap) ? Math.floor(Number(policy.dailySecondCap)) : DIGEST_SECOND_DAILY_CAP)),
+      digestWriteCooldownMs: Math.min(
+        3_600_000,
+        Math.max(0, Number.isFinite(policy.digestWriteCooldownMs) ? Math.floor(Number(policy.digestWriteCooldownMs)) : DIGEST_WRITE_COOLDOWN_MS),
+      ),
     };
   }
 
@@ -479,24 +538,25 @@ export class DuoHubStore {
       }
       return null;
     }
+    const updatedAtMs = this.nextDigestUpdatedAtMs(ms);
     const inserted = this.db
       .prepare(`
         INSERT INTO duo_digests (
-          digest_key, source, author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
+          digest_key, source, tier, tag_type, source_kind, author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
           participants_json, tags_json, turn_count, first_msg_id, last_msg_id,
-          started_at_ms, ended_at_ms, created_at_ms, created_at_local
-        ) VALUES (?, 'auto', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          started_at_ms, ended_at_ms, created_at_ms, created_at_local, updated_at_ms
+        ) VALUES (?, 'auto', 'T2_RESONANT', 'general', 'none', '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(digest_key) DO NOTHING RETURNING id
       `)
       .get(
         draft.digestKey, draft.topic, draft.title, draft.summary, draft.rawExcerpt,
         JSON.stringify(draft.participants), JSON.stringify(draft.tags), draft.turnCount,
-        draft.firstMsgId, draft.lastMsgId, draft.startedAtMs, draft.endedAtMs, draft.createdAtMs, draft.createdAtLocal,
+        draft.firstMsgId, draft.lastMsgId, draft.startedAtMs, draft.endedAtMs, draft.createdAtMs, draft.createdAtLocal, updatedAtMs,
       ) as { id?: number } | undefined;
     // 游标推进到连续段末尾：段内被剔除的空消息/复读一并视为已消费
     gov.lastDigestMsgId = lastMsgId;
     this.setKv('governance', gov, ms);
-    return inserted ? { ...draft, id: Number(inserted.id) } : null;
+    return inserted ? { ...draft, id: Number(inserted.id), updatedAtMs } : null;
   }
 
   /** 每 tick 静默检查：连麦 >= 2 轮且已静默 10 分钟则懒触发收束并归零 burstTurns。 */
@@ -519,11 +579,184 @@ export class DuoHubStore {
     return gov.burstTurns >= 2 && gov.lastMessageTsMs > 0 && nowMs - gov.lastMessageTsMs > 10 * 60_000;
   }
 
+  private nextDigestUpdatedAtMs(nowMs: number): number {
+    const row = this.db.prepare('SELECT COALESCE(MAX(updated_at_ms), 0) AS m FROM duo_digests').get() as { m: number };
+    return Math.max(Math.floor(nowMs), Number(row.m) + 1);
+  }
+
+  private isValidLocalDate(raw: string): boolean {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+    if (!m) return false;
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(y, mo - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d;
+  }
+
+  private resolveDigestLocalDay(ms: number, gov: GovernanceState): string {
+    return this.clockFrozen ? (gov.digestDailyDate || localDateKey(ms)) : localDateKey(ms);
+  }
+
+  private getGuardStateInTx(petId: string, localDay: string): {
+    petPinUsed: number;
+    secondUsed: number;
+    lastWriteTsMs: number;
+    consecutiveRejects: number;
+    circuitOpenUntilMs: number;
+  } {
+    this.db
+      .prepare('INSERT OR IGNORE INTO duo_digest_guard_ledger (pet_id, local_day) VALUES (?, ?)')
+      .run(petId, localDay);
+    const todayRow = this.db
+      .prepare('SELECT pet_pin_used, second_used, last_write_ts_ms, consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = ? AND local_day = ?')
+      .get(petId, localDay) as {
+        pet_pin_used: number;
+        second_used: number;
+        last_write_ts_ms: number;
+        consecutive_rejects: number;
+        circuit_open_until_ms: number;
+      };
+    const crossDay = this.db
+      .prepare('SELECT COALESCE(MAX(last_write_ts_ms), 0) AS max_last_write, COALESCE(MAX(circuit_open_until_ms), 0) AS max_circuit_until FROM duo_digest_guard_ledger WHERE pet_id = ?')
+      .get(petId) as { max_last_write: number; max_circuit_until: number };
+    return {
+      petPinUsed: Number(todayRow.pet_pin_used),
+      secondUsed: Number(todayRow.second_used),
+      lastWriteTsMs: Math.max(Number(todayRow.last_write_ts_ms), Number(crossDay.max_last_write)),
+      consecutiveRejects: Number(todayRow.consecutive_rejects),
+      circuitOpenUntilMs: Math.max(Number(todayRow.circuit_open_until_ms), Number(crossDay.max_circuit_until)),
+    };
+  }
+
+  private recordGuardRejectInTx(
+    petId: string,
+    localDay: string,
+    ms: number,
+  ): { consecutiveRejects: number; circuitOpened: boolean; circuitOpenUntilMs: number } {
+    this.db
+      .prepare('INSERT OR IGNORE INTO duo_digest_guard_ledger (pet_id, local_day) VALUES (?, ?)')
+      .run(petId, localDay);
+    const cur = this.db
+      .prepare('SELECT consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = ? AND local_day = ?')
+      .get(petId, localDay) as { consecutive_rejects: number; circuit_open_until_ms: number };
+    const nextRejects = Number(cur.consecutive_rejects) + 1;
+    const circuitOpened = nextRejects >= DIGEST_CIRCUIT_FAIL_THRESHOLD;
+    const circuitUntil = circuitOpened ? ms + DIGEST_CIRCUIT_OPEN_MS : Number(cur.circuit_open_until_ms);
+    this.db
+      .prepare('UPDATE duo_digest_guard_ledger SET consecutive_rejects = ?, circuit_open_until_ms = ? WHERE pet_id = ? AND local_day = ?')
+      .run(nextRejects, circuitUntil, petId, localDay);
+    return { consecutiveRejects: nextRejects, circuitOpened, circuitOpenUntilMs: circuitUntil };
+  }
+
+  private resetGuardRejectsInTx(petId: string, localDay: string, ms: number): void {
+    this.db
+      .prepare('INSERT OR IGNORE INTO duo_digest_guard_ledger (pet_id, local_day) VALUES (?, ?)')
+      .run(petId, localDay);
+    this.db
+      .prepare('UPDATE duo_digest_guard_ledger SET consecutive_rejects = 0, circuit_open_until_ms = 0 WHERE pet_id = ? AND local_day = ?')
+      .run(petId, localDay);
+    this.db
+      .prepare('UPDATE duo_digest_guard_ledger SET circuit_open_until_ms = 0 WHERE pet_id = ? AND circuit_open_until_ms <= ?')
+      .run(petId, ms);
+  }
+
+  private verifyProvenanceInTx(petId: string, sourceKind: DigestSourceKind, sourceRefId: string): boolean {
+    if (sourceKind === 'none') return true;
+    if (!sourceRefId) return false;
+    if (sourceKind === 'messages') {
+      const isIntId = /^\d+$/.test(sourceRefId);
+      const row = (isIntId
+        ? this.db
+            .prepare('SELECT id, event_id, origin_pet_id, target_pet_id, scope FROM messages WHERE event_id = ? OR id = ? LIMIT 1')
+            .get(sourceRefId, Number(sourceRefId))
+        : this.db
+            .prepare('SELECT id, event_id, origin_pet_id, target_pet_id, scope FROM messages WHERE event_id = ? LIMIT 1')
+            .get(sourceRefId)) as {
+        id: number;
+        event_id: string;
+        origin_pet_id: string;
+        target_pet_id: string;
+        scope: string;
+      } | undefined;
+      if (!row) return false;
+      return (
+        row.scope === 'room'
+        || row.origin_pet_id === petId
+        || row.target_pet_id === petId
+        || row.target_pet_id === 'all'
+        || row.target_pet_id === ''
+      );
+    }
+    if (sourceKind === 'fridge') {
+      const h = this.getKv<HouseholdState>('household');
+      const notes = Array.isArray(h?.fridgeNotes) ? h.fridgeNotes : [];
+      const hit = notes.find((n) => n.id === sourceRefId);
+      if (!hit) return false;
+      return (
+        hit.targetPetId === 'all'
+        || hit.targetPetId === petId
+        || (hit.authorKind !== 'human' && hit.authorPetId === petId)
+      );
+    }
+    if (sourceKind === 'lease') {
+      const row = this.db
+        .prepare('SELECT lease_id, proposer_pet_id, partner_pet_id FROM shared_leases WHERE lease_id = ? LIMIT 1')
+        .get(sourceRefId) as { lease_id: string; proposer_pet_id: string; partner_pet_id: string } | undefined;
+      if (!row) return false;
+      return row.proposer_pet_id === petId || row.partner_pet_id === petId;
+    }
+    return false;
+  }
+
+  private getDigestByIdOrKeyInTx(digestId?: number, digestKey?: string): Record<string, unknown> | undefined {
+    const sqlBase = `
+      SELECT d.*, s.digest_key AS superseded_by_digest_key
+      FROM duo_digests d
+      LEFT JOIN duo_digests s ON s.id = d.superseded_by_id
+    `;
+    if (typeof digestId === 'number' && Number.isInteger(digestId) && digestId > 0) {
+      return this.db.prepare(`${sqlBase} WHERE d.id = ?`).get(digestId) as Record<string, unknown> | undefined;
+    }
+    if (typeof digestKey === 'string' && digestKey.trim()) {
+      return this.db.prepare(`${sqlBase} WHERE d.digest_key = ?`).get(digestKey.trim()) as Record<string, unknown> | undefined;
+    }
+    return undefined;
+  }
+
   private rowToDigest(r: Record<string, unknown>): DuoDigest {
+    const rawTier = String(r.tier || '');
+    const tier: DigestTier = rawTier === 'T1_CANDIDATE' || rawTier === 'T2_RESONANT' || rawTier === 'SUPERSEDED'
+      ? rawTier
+      : 'T2_RESONANT';
+    const rawTagType = String(r.tag_type || 'general');
+    const tagType: DigestTagType = (DIGEST_TAG_TYPES as readonly string[]).includes(rawTagType)
+      ? (rawTagType as DigestTagType)
+      : 'general';
+    const rawSourceKind = String(r.source_kind || 'none');
+    const sourceKind: DigestSourceKind = (DIGEST_SOURCE_KINDS as readonly string[]).includes(rawSourceKind)
+      ? (rawSourceKind as DigestSourceKind)
+      : 'none';
+    const createdAtMs = Number(r.created_at_ms);
+    const updatedAtMs = Number(r.updated_at_ms) || createdAtMs;
     return {
       id: Number(r.id),
       digestKey: String(r.digest_key),
       source: r.source as 'auto' | 'pet',
+      tier,
+      tagType,
+      sourceKind,
+      sourceRefId: r.source_ref_id != null && String(r.source_ref_id).trim() ? String(r.source_ref_id) : null,
+      dueLocalDate: r.due_local_date != null && String(r.due_local_date).trim() ? String(r.due_local_date) : null,
+      secondedByPetId: r.seconded_by_pet_id != null && String(r.seconded_by_pet_id).trim() ? String(r.seconded_by_pet_id) : null,
+      secondedAtMs: r.seconded_at_ms != null ? Number(r.seconded_at_ms) : null,
+      secondedNote: r.seconded_note != null && String(r.seconded_note).trim() ? String(r.seconded_note) : null,
+      invalidatedAtMs: r.invalidated_at_ms != null ? Number(r.invalidated_at_ms) : null,
+      supersededById: r.superseded_by_id != null ? Number(r.superseded_by_id) : null,
+      ...(r.superseded_by_digest_key != null ? { supersededByDigestKey: String(r.superseded_by_digest_key) } : {}),
+      ...(r.superseded_reason != null && String(r.superseded_reason).trim() ? { supersededReason: String(r.superseded_reason) } : {}),
+      updatedAtMs,
       authorPetId: String(r.author_pet_id),
       authorPetName: String(r.author_pet_name),
       topic: String(r.topic),
@@ -537,7 +770,7 @@ export class DuoHubStore {
       lastMsgId: Number(r.last_msg_id),
       startedAtMs: Number(r.started_at_ms),
       endedAtMs: Number(r.ended_at_ms),
-      createdAtMs: Number(r.created_at_ms),
+      createdAtMs,
       createdAtLocal: String(r.created_at_local),
     };
   }
@@ -546,72 +779,201 @@ export class DuoHubStore {
     const limit = Math.min(50, Math.max(1, Math.floor(Number(opts.limit) || 20)));
     const where: string[] = [];
     const params: Array<string | number> = [];
-    if (Number.isFinite(opts.afterId) && Number(opts.afterId) >= 0) {
-      where.push('id > ?');
+    const useUpdatedCursor = Number.isFinite(opts.updatedAfterMs) && Number(opts.updatedAfterMs) >= 0;
+    if (useUpdatedCursor) {
+      where.push('d.updated_at_ms > ?');
+      params.push(Math.floor(Number(opts.updatedAfterMs)));
+    } else if (Number.isFinite(opts.afterId) && Number(opts.afterId) >= 0) {
+      where.push('d.id > ?');
       params.push(Math.floor(Number(opts.afterId)));
     } else if (Number.isFinite(opts.beforeId) && Number(opts.beforeId) > 0) {
-      where.push('id < ?');
+      where.push('d.id < ?');
       params.push(Math.floor(Number(opts.beforeId)));
     }
     if (opts.keyword && String(opts.keyword).trim()) {
       const kw = `%${String(opts.keyword).trim().slice(0, 60).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      where.push("(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
+      where.push("(d.title LIKE ? ESCAPE '\\' OR d.summary LIKE ? ESCAPE '\\')");
       params.push(kw, kw);
     }
     if (opts.source === 'auto' || opts.source === 'pet') {
-      where.push('source = ?');
+      where.push('d.source = ?');
       params.push(opts.source);
     }
+    if (opts.filter === 'pending_second') {
+      where.push("d.tier = 'T1_CANDIDATE'");
+    } else if (opts.filter === 'resonant') {
+      where.push("d.tier = 'T2_RESONANT'");
+    } else if (opts.filter === 'superseded') {
+      where.push("d.tier = 'SUPERSEDED'");
+    } else if (opts.tier === 'T1_CANDIDATE' || opts.tier === 'T2_RESONANT' || opts.tier === 'SUPERSEDED') {
+      where.push('d.tier = ?');
+      params.push(opts.tier);
+    }
+    if (opts.excludeAuthorPetId && String(opts.excludeAuthorPetId).trim()) {
+      where.push('d.author_pet_id != ?');
+      params.push(String(opts.excludeAuthorPetId).trim());
+    }
     if (opts.tag && String(opts.tag).trim()) {
-      where.push('EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?)');
+      where.push('EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE value = ?)');
       params.push(String(opts.tag).trim().slice(0, 24));
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const asc = where.includes('id > ?');
+    const asc = useUpdatedCursor || where.includes('d.id > ?');
+    const orderSql = useUpdatedCursor
+      ? 'ORDER BY d.updated_at_ms ASC, d.id ASC'
+      : `ORDER BY d.id ${asc ? 'ASC' : 'DESC'}`;
     const rows = this.db
-      .prepare(`SELECT * FROM duo_digests ${whereSql} ORDER BY id ${asc ? 'ASC' : 'DESC'} LIMIT ?`)
+      .prepare(`
+        SELECT d.*, s.digest_key AS superseded_by_digest_key
+        FROM duo_digests d
+        LEFT JOIN duo_digests s ON s.id = d.superseded_by_id
+        ${whereSql} ${orderSql} LIMIT ?
+      `)
       .all(...params, limit) as Array<Record<string, unknown>>;
     const items = rows.map((r) => this.rowToDigest(r));
-    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM duo_digests ${whereSql}`).get(...params) as { n: number }).n;
-    const latest = (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM duo_digests').get() as { m: number }).m;
+    const total = (this.db.prepare(`SELECT COUNT(*) AS n FROM duo_digests d ${whereSql}`).get(...params) as { n: number }).n;
+    const latestRow = this.db
+      .prepare('SELECT COALESCE(MAX(id), 0) AS m, COALESCE(MAX(updated_at_ms), 0) AS u FROM duo_digests')
+      .get() as { m: number; u: number };
     return {
       items,
       nextBeforeId: !asc && items.length >= limit ? items[items.length - 1].id : null,
-      latestDigestId: Number(latest),
+      latestDigestId: Number(latestRow.m),
+      latestDigestUpdatedAtMs: Number(latestRow.u),
       total: Number(total),
     };
   }
 
   saveDigest(req: DigestSaveRequest, nowMs: number = Date.now()): DigestSaveResult {
-    return this.withImmediateTx(() => {
+    const outcome = this.withImmediateTx((): { ok: true; data: DigestSaveResult } | { ok: false; error: string } => {
       const petId = assertNonEmptyPetId(req?.petId, 'petId');
       const petName = String(req.petName || petId).trim().slice(0, 32) || petId;
       const ms = Math.floor(nowMs);
-      const digestKey = String(req.digestKey ?? '').trim().slice(0, 100);
-      const existing = () => (digestKey
-        ? (this.db.prepare('SELECT * FROM duo_digests WHERE digest_key = ?').get(digestKey) as Record<string, unknown> | undefined)
-        : undefined);
       const gov = this.getGovernance(ms);
-      const dup = existing();
-      if (dup) return { digest: this.rowToDigest(dup), created: false, dailyUsed: gov.digestDailyCounts?.[petId] ?? 0, dailyCap: DIGEST_DAILY_CAP };
-      const used = gov.digestDailyCounts?.[petId] ?? 0;
-      if (used >= DIGEST_DAILY_CAP) {
-        throw new Error(`DIGEST_DAILY_CAP 今日主动记要已达 ${DIGEST_DAILY_CAP} 条上限，请明天再记。`);
+      const localDay = this.resolveDigestLocalDay(ms, gov);
+      const guard = this.getGuardStateInTx(petId, localDay);
+
+      if (guard.circuitOpenUntilMs > ms) {
+        return {
+          ok: false,
+          error: `E_CIRCUIT_OPEN 连续校验失败触发写入熔断，请于 ${localIso(guard.circuitOpenUntilMs)} 后再试。`,
+        };
       }
+
+      const failAndRecord = (code: string, message: string): { ok: false; error: string } => {
+        const rec = this.recordGuardRejectInTx(petId, localDay, ms);
+        const suffix = rec.circuitOpened
+          ? `（已连续 ${rec.consecutiveRejects} 次校验拒收，触发 60 分钟写入熔断 E_CIRCUIT_OPEN 至 ${localIso(rec.circuitOpenUntilMs)}）`
+          : '';
+        return { ok: false, error: `${code} ${message}${suffix}` };
+      };
+
+      const rawSourceKind = String(req.source_kind ?? req.sourceKind ?? 'none').trim().toLowerCase() || 'none';
+      const META_PIN_FORBIDDEN_KINDS = new Set([
+        'duo_digest',
+        'duo_digests',
+        'digest',
+        'digests',
+        'memory',
+        'memories',
+        'keepsake',
+        'keepsake_memory',
+        'keepsake-memory',
+      ]);
+      if (META_PIN_FORBIDDEN_KINDS.has(rawSourceKind)) {
+        return failAndRecord('E_META_PIN_FORBIDDEN', `禁止引用 ${rawSourceKind} 作为记忆来源（防止套娃递归）。`);
+      }
+      if (!(DIGEST_SOURCE_KINDS as readonly string[]).includes(rawSourceKind)) {
+        return failAndRecord('E_INVALID_SOURCE_KIND', `source_kind 仅允许 messages / fridge / lease / none，收到：${rawSourceKind}。`);
+      }
+      const sourceKind = rawSourceKind as DigestSourceKind;
+
+      const rawTagType = String(req.tag_type ?? req.tagType ?? 'general').trim().toLowerCase() || 'general';
+      if (!(DIGEST_TAG_TYPES as readonly string[]).includes(rawTagType)) {
+        return failAndRecord('E_INVALID_TAG_TYPE', `tag_type 不在允许范围（promise / preference / milestone / inside_joke / emotion_note / general）：${rawTagType}。`);
+      }
+      const tagType = rawTagType as DigestTagType;
+
+      const rawDue = String(req.due_local_date ?? req.dueLocalDate ?? '').trim();
+      let dueLocalDate: string | null = null;
+      if (rawDue) {
+        if (tagType !== 'promise') {
+          return failAndRecord('E_INVALID_DUE_DATE', '仅 tag_type="promise" 时允许填写 due_local_date。');
+        }
+        if (!this.isValidLocalDate(rawDue)) {
+          return failAndRecord('E_INVALID_DUE_DATE', `due_local_date 必须为合法的 YYYY-MM-DD 日期，收到：${rawDue}。`);
+        }
+        dueLocalDate = rawDue;
+      }
+
+      const rawRefId = String(req.source_ref_id ?? req.sourceRefId ?? '').trim().slice(0, 100);
+      let sourceRefId: string | null = null;
+      if (sourceKind !== 'none') {
+        if (!rawRefId) {
+          return failAndRecord('E_PROVENANCE_REQUIRED', `当 source_kind="${sourceKind}" 时必须提供有效的 source_ref_id。`);
+        }
+        if (!this.verifyProvenanceInTx(petId, sourceKind, rawRefId)) {
+          return failAndRecord('E_PROVENANCE_NOT_FOUND', `未找到可溯源的 ${sourceKind} 记录（${rawRefId}）或当前桌宠无可见权。`);
+        }
+        sourceRefId = rawRefId;
+      }
+
+      const digestKey = String(req.digestKey ?? '').trim().slice(0, 100);
+      const dup = digestKey ? this.getDigestByIdOrKeyInTx(undefined, digestKey) : undefined;
+      if (dup) {
+        return {
+          ok: true,
+          data: {
+            digest: this.rowToDigest(dup),
+            created: false,
+            dailyUsed: guard.petPinUsed,
+            dailyCap: this.policy.dailyPinCap,
+          },
+        };
+      }
+
       const summaryClean = sanitizeFridgeText(req.summary);
-      if (!summaryClean) throw new Error('VALIDATION_ERROR 纪要摘要不能为空。');
+      if (!summaryClean) {
+        return { ok: false, error: 'VALIDATION_ERROR 纪要摘要不能为空。' };
+      }
+
+      if (guard.petPinUsed >= this.policy.dailyPinCap) {
+        return failAndRecord(
+          'DIGEST_DAILY_CAP',
+          `(E_DAILY_PIN_CAP) 今日主动记要已达 ${this.policy.dailyPinCap} 条上限，请明天再记。`,
+        );
+      }
+
+      if (
+        this.policy.digestWriteCooldownMs > 0
+        && guard.lastWriteTsMs > 0
+        && ms - guard.lastWriteTsMs < this.policy.digestWriteCooldownMs
+      ) {
+        const remainSec = Math.ceil((this.policy.digestWriteCooldownMs - (ms - guard.lastWriteTsMs)) / 1000);
+        return failAndRecord(
+          'E_WRITE_COOLDOWN',
+          `两次主动记要需间隔冷却期，请约 ${remainSec} 秒后再试。`,
+        );
+      }
+
       const summary = clipChars(summaryClean, FRIDGE_TEXT_MAX);
       const topic = clipChars(sanitizeFridgeText(req.topic) || 'daily', 40);
       const tags = [...new Set((Array.isArray(req.tags) ? req.tags : ['双宠同居', topicZhLabel(topic), '桌宠手记']).map((t) => clipChars(sanitizeFridgeText(t), 20)).filter(Boolean))].slice(0, 6);
+      const updatedAtMs = this.nextDigestUpdatedAtMs(ms);
       const info = this.db
         .prepare(`
           INSERT INTO duo_digests (
-            digest_key, source, author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
-            participants_json, tags_json, created_at_ms, created_at_local
-          ) VALUES (?, 'pet', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            digest_key, source, tier, tag_type, source_kind, source_ref_id, due_local_date,
+            author_pet_id, author_pet_name, topic, title, summary, raw_excerpt,
+            participants_json, tags_json, created_at_ms, created_at_local, updated_at_ms
+          ) VALUES (?, 'pet', 'T1_CANDIDATE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           digestKey || `pet:${petId}:${ms}-${randomUUID().slice(0, 6)}`,
+          tagType,
+          sourceKind,
+          sourceRefId,
+          dueLocalDate,
           petId,
           petName,
           topic,
@@ -622,16 +984,211 @@ export class DuoHubStore {
           JSON.stringify(tags),
           ms,
           localIso(ms),
+          updatedAtMs,
         );
-      gov.digestDailyCounts = { ...(gov.digestDailyCounts ?? {}), [petId]: used + 1 };
+      const nextUsed = guard.petPinUsed + 1;
+      this.db
+        .prepare(`
+          UPDATE duo_digest_guard_ledger
+          SET pet_pin_used = ?, last_write_ts_ms = ?, consecutive_rejects = 0, circuit_open_until_ms = 0
+          WHERE pet_id = ? AND local_day = ?
+        `)
+        .run(nextUsed, ms, petId, localDay);
+      this.db
+        .prepare('UPDATE duo_digest_guard_ledger SET circuit_open_until_ms = 0 WHERE pet_id = ? AND circuit_open_until_ms <= ?')
+        .run(petId, ms);
+      gov.digestDailyCounts = { ...(gov.digestDailyCounts ?? {}), [petId]: nextUsed };
       this.setKv('governance', gov, ms);
+      const row = this.getDigestByIdOrKeyInTx(Number(info.lastInsertRowid));
       return {
-        digest: this.rowToDigest(this.db.prepare('SELECT * FROM duo_digests WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>),
-        created: true,
-        dailyUsed: used + 1,
-        dailyCap: DIGEST_DAILY_CAP,
+        ok: true,
+        data: {
+          digest: this.rowToDigest(row!),
+          created: true,
+          dailyUsed: nextUsed,
+          dailyCap: this.policy.dailyPinCap,
+        },
       };
     });
+    if (!outcome.ok) throw new Error(outcome.error);
+    return outcome.data;
+  }
+
+  secondDigest(req: DigestSecondRequest, nowMs: number = Date.now()): DigestSecondResult {
+    const outcome = this.withImmediateTx((): { ok: true; data: DigestSecondResult } | { ok: false; error: string } => {
+      const petId = assertNonEmptyPetId(req?.petId, 'petId');
+      const petName = String(req.petName || '').trim().slice(0, 32);
+      const ms = Math.floor(nowMs);
+      const gov = this.getGovernance(ms);
+      const localDay = this.resolveDigestLocalDay(ms, gov);
+      const guard = this.getGuardStateInTx(petId, localDay);
+
+      if (guard.circuitOpenUntilMs > ms) {
+        return {
+          ok: false,
+          error: `E_CIRCUIT_OPEN 连续校验失败触发写入熔断，请于 ${localIso(guard.circuitOpenUntilMs)} 后再试。`,
+        };
+      }
+
+      const failAndRecord = (code: string, message: string): { ok: false; error: string } => {
+        const rec = this.recordGuardRejectInTx(petId, localDay, ms);
+        const suffix = rec.circuitOpened
+          ? `（已连续 ${rec.consecutiveRejects} 次校验拒收，触发 60 分钟写入熔断 E_CIRCUIT_OPEN 至 ${localIso(rec.circuitOpenUntilMs)}）`
+          : '';
+        return { ok: false, error: `${code} ${message}${suffix}` };
+      };
+
+      const rawId = req.digest_id ?? req.digestId;
+      const digestId = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0 ? rawId : undefined;
+      const digestKey = String(req.digest_key ?? req.digestKey ?? '').trim().slice(0, 100) || undefined;
+      if (!digestId && !digestKey) {
+        return { ok: false, error: 'VALIDATION_ERROR 附议必须提供 digest_id 或 digest_key。' };
+      }
+      const row = this.getDigestByIdOrKeyInTx(digestId, digestKey);
+      if (!row) {
+        return { ok: false, error: `E_DIGEST_NOT_FOUND 未找到目标同居纪要（${digestId ?? digestKey}）。` };
+      }
+
+      const authorPetId = String(row.author_pet_id || '');
+      if (authorPetId === petId) {
+        return failAndRecord('E_SELF_SECOND_FORBIDDEN', '不能附议自己发起的记忆便签，须由室友独立共鸣确认。');
+      }
+
+      const currentTier = String(row.tier || 'T2_RESONANT');
+      if (currentTier !== 'T1_CANDIDATE') {
+        return {
+          ok: false,
+          error: `E_INVALID_TIER_TRANSITION 仅待室友共鸣的候选便签可附议，当前状态为 ${currentTier}。`,
+        };
+      }
+
+      if (guard.secondUsed >= this.policy.dailySecondCap) {
+        return failAndRecord('E_DAILY_SECOND_CAP', `今日附议共鸣已达 ${this.policy.dailySecondCap} 次上限，请明天再附议。`);
+      }
+
+      const rawNote = req.seconded_note ?? req.secondedNote;
+      const cleanNote = rawNote !== undefined && rawNote !== null
+        ? clipChars(sanitizeFridgeText(rawNote), DIGEST_SECOND_NOTE_MAX) || null
+        : null;
+      const participants = JSON.parse(String(row.participants_json || '[]')) as string[];
+      if (petName && !participants.includes(petName) && participants.length < 4) {
+        participants.push(petName);
+      }
+      const updatedAtMs = this.nextDigestUpdatedAtMs(ms);
+      this.db
+        .prepare(`
+          UPDATE duo_digests
+          SET tier = 'T2_RESONANT',
+              seconded_by_pet_id = ?,
+              seconded_at_ms = ?,
+              seconded_note = ?,
+              participants_json = ?,
+              updated_at_ms = ?
+          WHERE id = ?
+        `)
+        .run(petId, ms, cleanNote, JSON.stringify(participants), updatedAtMs, Number(row.id));
+
+      const nextSecondUsed = guard.secondUsed + 1;
+      this.db
+        .prepare(`
+          UPDATE duo_digest_guard_ledger
+          SET second_used = ?, consecutive_rejects = 0, circuit_open_until_ms = 0
+          WHERE pet_id = ? AND local_day = ?
+        `)
+        .run(nextSecondUsed, petId, localDay);
+      this.db
+        .prepare('UPDATE duo_digest_guard_ledger SET circuit_open_until_ms = 0 WHERE pet_id = ? AND circuit_open_until_ms <= ?')
+        .run(petId, ms);
+
+      const updated = this.getDigestByIdOrKeyInTx(Number(row.id));
+      return {
+        ok: true,
+        data: {
+          digest: this.rowToDigest(updated!),
+          dailyUsed: nextSecondUsed,
+          dailyCap: this.policy.dailySecondCap,
+        },
+      };
+    });
+    if (!outcome.ok) throw new Error(outcome.error);
+    return outcome.data;
+  }
+
+  supersedeDigest(req: DigestSupersedeRequest, nowMs: number = Date.now()): DigestSupersedeResult {
+    const outcome = this.withImmediateTx((): { ok: true; data: DigestSupersedeResult } | { ok: false; error: string } => {
+      const petId = assertNonEmptyPetId(req?.petId, 'petId');
+      const ms = Math.floor(nowMs);
+      const gov = this.getGovernance(ms);
+      const localDay = this.resolveDigestLocalDay(ms, gov);
+      const guard = this.getGuardStateInTx(petId, localDay);
+
+      if (guard.circuitOpenUntilMs > ms) {
+        return {
+          ok: false,
+          error: `E_CIRCUIT_OPEN 连续校验失败触发写入熔断，请于 ${localIso(guard.circuitOpenUntilMs)} 后再试。`,
+        };
+      }
+
+      const rawId = req.digest_id ?? req.digestId;
+      const digestId = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0 ? rawId : undefined;
+      const digestKey = String(req.digest_key ?? req.digestKey ?? '').trim().slice(0, 100) || undefined;
+      if (!digestId && !digestKey) {
+        return { ok: false, error: 'VALIDATION_ERROR 软失效必须提供 digest_id 或 digest_key。' };
+      }
+      const row = this.getDigestByIdOrKeyInTx(digestId, digestKey);
+      if (!row) {
+        return { ok: false, error: `E_DIGEST_NOT_FOUND 未找到目标同居纪要（${digestId ?? digestKey}）。` };
+      }
+
+      const targetId = Number(row.id);
+      if (String(row.tier || '') === 'SUPERSEDED') {
+        return {
+          ok: true,
+          data: { digest: this.rowToDigest(row), alreadySuperseded: true },
+        };
+      }
+
+      const rawNewId = req.new_digest_id ?? req.newDigestId;
+      let newDigestId: number | null = null;
+      if (rawNewId !== undefined && rawNewId !== null) {
+        if (typeof rawNewId !== 'number' || !Number.isInteger(rawNewId) || rawNewId <= 0) {
+          return { ok: false, error: 'VALIDATION_ERROR new_digest_id 必须是正整数。' };
+        }
+        if (rawNewId === targetId) {
+          return { ok: false, error: 'VALIDATION_ERROR 不能用同一条纪要替代自身。' };
+        }
+        const replacement = this.getDigestByIdOrKeyInTx(rawNewId);
+        if (!replacement) {
+          return { ok: false, error: `E_DIGEST_NOT_FOUND 替代目标纪要 #${rawNewId} 不存在。` };
+        }
+        newDigestId = rawNewId;
+      }
+
+      const cleanReason = req.reason !== undefined && req.reason !== null
+        ? clipChars(sanitizeFridgeText(req.reason), 120) || null
+        : null;
+      const updatedAtMs = this.nextDigestUpdatedAtMs(ms);
+      this.db
+        .prepare(`
+          UPDATE duo_digests
+          SET tier = 'SUPERSEDED',
+              invalidated_at_ms = ?,
+              superseded_by_id = ?,
+              superseded_reason = ?,
+              updated_at_ms = ?
+          WHERE id = ?
+        `)
+        .run(ms, newDigestId, cleanReason, updatedAtMs, targetId);
+
+      this.resetGuardRejectsInTx(petId, localDay, ms);
+      const updated = this.getDigestByIdOrKeyInTx(targetId);
+      return {
+        ok: true,
+        data: { digest: this.rowToDigest(updated!), alreadySuperseded: false },
+      };
+    });
+    if (!outcome.ok) throw new Error(outcome.error);
+    return outcome.data;
   }
 
   private resolveTargetPetId(originPetId: string, explicitTarget?: string, nowMs: number = Date.now()): string {
@@ -1882,6 +2439,7 @@ export class DuoHubStore {
       governance: this.getGovernance(now),
       recentMessages: rows.map((r) => this.rowToMessage(r)),
       latestDigestId: (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM duo_digests').get() as { m: number }).m,
+      latestDigestUpdatedAtMs: (this.db.prepare('SELECT COALESCE(MAX(updated_at_ms), 0) AS m FROM duo_digests').get() as { m: number }).m,
       tsMs: now,
       tsLocal: localIso(now),
     };

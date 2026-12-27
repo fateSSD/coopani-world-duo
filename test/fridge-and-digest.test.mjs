@@ -375,9 +375,10 @@ test('收束窗口：>24 条旧历史不挤掉新连麦；burst_cap 不吞并数
   }
 });
 
-test('主动记要：digestKey 幂等不扣日额、单宠日限 6、跨日重置；list 关键词/来源/标签/游标筛选', () => {
+test('主动记要：digestKey 幂等不扣日额、可配单宠日限 6、跨日重置；list 关键词/来源/标签/游标筛选', () => {
   const sb = makeSandbox();
-  const store = twoPetStore(sb.hubDir);
+  // 轨道三 A 默认日限 2 且含 15 分钟冷却；此处显式覆盖旧契约配额（6 条/日、0 冷却）以验证旧分页与去重逻辑零回归
+  const store = twoPetStore(sb.hubDir, { dailyPinCap: 6, digestWriteCooldownMs: 0 });
   try {
     const now = Date.now();
     const req = (over = {}) => ({ petId: 'yinyu', petName: NAMES.yinyu, summary: '约好周末去逛公园', tags: ['约定'], ...over });
@@ -619,11 +620,29 @@ test('同居纪要整行追加 keepsake-inbox/duo-digest.jsonl：格式对齐真
     const rec = JSON.parse(line[0]);
     assert.deepEqual(
       Object.keys(rec).sort(),
-      ['importance', 'kind', 'rawQuote', 'sourceKey', 'sourceWorld', 'summary', 'tags', 'tsMs'],
+      [
+        'dueLocalDate',
+        'importance',
+        'kind',
+        'rawQuote',
+        'secondedBy',
+        'secondedNote',
+        'sourceKey',
+        'sourceKind',
+        'sourceRefId',
+        'sourceWorld',
+        'summary',
+        'tagType',
+        'tags',
+        'tier',
+        'tsMs',
+        'validFrom',
+      ],
     );
     assert.equal(rec.sourceWorld, 'duo-digest');
     assert.equal(rec.kind, 'episodic');
     assert.equal(rec.sourceKey, auto.digestKey);
+    assert.equal(rec.tier, 'T2_RESONANT');
     assert.equal(rec.tsMs, auto.createdAtMs);
     assert.equal(rec.importance, 5);
     assert.ok(rec.tags.includes('自动收束'));
@@ -635,15 +654,23 @@ test('同居纪要整行追加 keepsake-inbox/duo-digest.jsonl：格式对齐真
     await homes.a.world.tick();
     assert.equal(readInbox(sb, 'a').trimEnd().split('\n').length, 1);
 
-    // 主动记要立即追加；重复 digestKey 不追加
+    // 轨道三 A：主动记要落为 T1_CANDIDATE（日限默认 2），未共振前绝不写入 duo-digest.jsonl；重复 digestKey 幂等去重
     const key = 'pet:yinyu:fixed-1';
     const saved = await tool(homes.a, 'duo_digest').handler({ action: 'save', summary: '约好周六早上八点出门', digestKey: key });
-    assert.ok(saved.text.includes('1/6'), saved.text);
+    assert.ok(saved.text.includes('1/2'), saved.text);
     const again = await tool(homes.a, 'duo_digest').handler({ action: 'save', summary: '重复保存', digestKey: key });
     assert.ok(again.text.includes('去重'));
+    await homes.a.world.tick();
+    assert.equal(readInbox(sb, 'a').trimEnd().split('\n').length, 1, 'T1_CANDIDATE 未共振前不得写入 duo-digest.jsonl');
+    // 室友独立附议共振后晋升 T2_RESONANT，双方同步补推 1 行
+    const seconded = await tool(homes.b, 'duo_digest').handler({ action: 'second', digest_key: key, seconded_note: '准时出发' });
+    assert.equal(seconded.failed, undefined, seconded.text);
+    await homes.a.world.tick();
     const lines2 = readInbox(sb, 'a').trimEnd().split('\n');
     assert.equal(lines2.length, 2);
     assert.equal(JSON.parse(lines2[1]).sourceKey, key);
+    assert.equal(JSON.parse(lines2[1]).tier, 'T2_RESONANT');
+    assert.equal(JSON.parse(lines2[1]).secondedBy, 'chloe');
     assert.equal(JSON.parse(lines2[1]).importance, 6);
     const metaA = readMeta(sb, 'a');
     assert.equal(metaA.syncedDigestKeys.length, 500);

@@ -564,9 +564,39 @@ test('面板 0.3.0：「同居纪要」页签渲染时间线、筛选与游标�
   // 「？」弹窗同样挂在 root 内
   clickButton(inner, 'help', { 'data-help': 'digests' });
   assert.equal(inner.children[0].className, 'duo-help-backdrop');
-  assert.ok(inner.children[0].innerHTML.includes('6 条'), '纪要说明含每日主动记要上限');
+  assert.ok(inner.children[0].innerHTML.includes('2 条'), '纪要说明含每日主动记要上限（默认 2 条）');
+  assert.ok(inner.children[0].innerHTML.includes('待室友共鸣') && inner.children[0].innerHTML.includes('双宠共鸣'), '纪要说明含双宠共鸣规则');
   inner.fire('keydown', { key: 'Escape' });
   assert.equal(inner.children.length, 0);
+});
+
+test('面板 0.3.0：「同居纪要」共振状态纯中文徽标、附言转义防 XSS，不泄露裸英文枚举', async () => {
+  const dayA = '2026-12-27T11:00:00+08:00';
+  const listDigests = {
+    items: [
+      { id: 3, source: 'pet', tier: 'T1_CANDIDATE', tagType: 'promise', dueLocalDate: '2026-12-30', title: '周末约定', summary: '周日去爬山', rawExcerpt: '', tags: ['约定'], turnCount: 0, participants: ['小银鱼'], createdAtLocal: dayA },
+      { id: 2, source: 'pet', tier: 'T2_RESONANT', tagType: 'inside_joke', secondedByPetId: 'petb', secondedNote: '记住了<script>alert(1)</script>', title: '专属暗号', summary: '喝奶茶暗号', rawExcerpt: '', tags: ['趣事'], turnCount: 0, participants: ['小银鱼', '克罗艾'], createdAtLocal: dayA },
+      { id: 1, source: 'pet', tier: 'SUPERSEDED', tagType: 'preference', supersededReason: '改喝乌龙茶了', title: '旧偏好', summary: '喜欢冰美式', rawExcerpt: '', tags: ['偏好'], turnCount: 0, participants: ['小银鱼'], createdAtLocal: dayA },
+    ],
+    nextBeforeId: null,
+    total: 3,
+    latestDigestId: 3,
+  };
+  const h = makeCtx({ listDigests });
+  panel.panels.digests.mount(h.ctx);
+  await flush();
+  const html = h.inner.innerHTML;
+  assert.ok(html.includes('待室友共鸣'), '展示 T1 纯中文徽标');
+  assert.ok(html.includes('双宠共鸣'), '展示 T2 纯中文徽标');
+  assert.ok(html.includes('已更新替代'), '展示 SUPERSEDED 纯中文徽标');
+  assert.ok(html.includes('is-superseded'), '已更新替代卡片带软失效样式');
+  assert.ok(html.includes('约定日期：2026-12-30'), '展示约定日期');
+  assert.ok(html.includes('共鸣附言：记住了&lt;script&gt;alert(1)&lt;/script&gt;'), '附言单次转义防 XSS');
+  assert.ok(!html.includes('<script>alert(1)</script>'), '严禁未转义脚本注入');
+  assert.ok(!html.includes('&amp;lt;script&amp;gt;'), '严禁双重转义');
+  for (const raw of ['T1_CANDIDATE', 'T2_RESONANT', 'SUPERSEDED', 'inside_joke', 'emotion_note']) {
+    assert.ok(!html.includes(raw), `严禁在中文 UI 泄露裸英文枚举：${raw}`);
+  }
 });
 
 test('面板 0.3.0：输入冰箱贴后「贴上冰箱」就地解禁；任何操作结束都不整体解禁按钮', async () => {

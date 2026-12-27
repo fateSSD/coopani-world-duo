@@ -1,0 +1,675 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  CloudDuoHubClient,
+  CloudHubHttpError,
+  DUO_DEFAULTS,
+  DUO_DESCRIBE,
+  DuoHubClient,
+  DuoHubServer,
+  DuoHubStore,
+  DuoWorld,
+  localIso,
+} from '../src/index.ts';
+
+const PKG_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const NAMES = { yinyu: '小银鱼', chloe: '克罗艾' };
+const MIN = 60_000;
+const HOUR = 3_600_000;
+
+function makeSandbox() {
+  const base = mkdtempSync(join(tmpdir(), 'coopani-duo-t3a-'));
+  const hubDir = join(base, 'hub');
+  const side = (key) => {
+    const data = join(base, key, 'data');
+    const bot = join(base, key, 'bot');
+    mkdirSync(data, { recursive: true });
+    mkdirSync(bot, { recursive: true });
+    return { data, bot };
+  };
+  return {
+    base,
+    hubDir,
+    a: side('a'),
+    b: side('b'),
+    cleanup: () => rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }),
+  };
+}
+
+function petProjection(petId, petName, wakeTier = 'full') {
+  const now = Date.now();
+  return {
+    petId,
+    petName,
+    updatedAtMs: now,
+    updatedAtLocal: localIso(now),
+    lifeCity: '兰州',
+    townId: 'lanzhou',
+    homeTier: 'old',
+    lifeWeather: '晴',
+    asleepUntil: '',
+    isSleeping: false,
+    cash: 3000,
+    ownCash: 3000,
+    allowanceCash: 0,
+    vitals: {},
+    activityLabel: '在家',
+    journeyPhase: '',
+    journeyCity: '',
+    journeyCityId: '',
+    hotelTier: '',
+    journeyOnWay: '',
+    journeySpent: 0,
+    pzDangerActive: false,
+    handoffQuietUntilMs: 0,
+    ttsSpeakingUntilMs: 0,
+    wakeTier,
+  };
+}
+
+function createFakeHost() {
+  const events = [];
+  const deferred = [];
+  const logs = [];
+  return {
+    events,
+    deferred,
+    logs,
+    host: {
+      pushEvent: async (e) => {
+        events.push(e);
+        return { ...e, cursor: events.length, origin: 'external', contextDelivery: 'deliver' };
+      },
+      pushDeferred: (spec, opts) => deferred.push({ spec, opts }),
+      log: {
+        info: (m) => logs.push({ level: 'info', m }),
+        warn: (m) => logs.push({ level: 'warn', m }),
+        error: (m) => logs.push({ level: 'error', m }),
+      },
+    },
+  };
+}
+
+function makeWorld(sb, side, petId, opts = {}) {
+  const fake = createFakeHost();
+  const world = new DuoWorld({
+    cfg: { ...DUO_DEFAULTS(), enabled: true, hubDir: sb.hubDir, petId, petName: NAMES[petId], wakeTier: 'digest', ...(opts.cfg || {}) },
+    dataDir: sb[side].data,
+    botDir: sb[side].bot,
+    packageDir: PKG_ROOT,
+    repoRoot: PKG_ROOT,
+    botName: NAMES[petId],
+    pollMs: 60_000,
+    ...(opts.policyOverrides ? { policyOverrides: opts.policyOverrides } : {}),
+  });
+  return { world, ...fake };
+}
+
+const tool = (home, name) => home.world.tools().find((t) => t.name === name);
+const inboxPath = (sb, side) => join(sb[side].data, 'keepsake-inbox', 'duo-digest.jsonl');
+const readMeta = (sb, side) => JSON.parse(readFileSync(join(sb[side].data, 'duo-runtime-meta.json'), 'utf8'));
+
+test('轨道三 A-1：并发 BEGIN IMMEDIATE 配额防击穿（同宠并发 5 次仅放行上限 2 次，零 SQLITE_BUSY）', async () => {
+  const sb = makeSandbox();
+  const server = new DuoHubServer(sb.hubDir, 'yinyu', 'tok-concurrent', {
+    dailyPinCap: 2,
+    digestWriteCooldownMs: 0,
+  });
+  try {
+    const lock = await server.start();
+    server.store.upsertPet(petProjection('yinyu', NAMES.yinyu));
+    server.store.upsertPet(petProjection('chloe', NAMES.chloe));
+    const client = new DuoHubClient(lock);
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, i) =>
+        client.saveDigest({
+          petId: 'yinyu',
+          petName: NAMES.yinyu,
+          summary: `并发记忆条目 ${i + 1}`,
+          tag_type: 'milestone',
+        }),
+      ),
+    );
+
+    const fulfilled = results.filter((r) => r.status === 'fulfilled');
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(fulfilled.length, 2, `仅应放行 2 条，实际放行 ${fulfilled.length}`);
+    assert.equal(rejected.length, 3, `其余 3 条应被配额拦截`);
+    for (const r of rejected) {
+      const msg = String(r.reason?.message || r.reason);
+      assert.ok(!msg.includes('SQLITE_BUSY'), `绝不能抛出未捕获 SQLITE_BUSY：${msg}`);
+      assert.match(msg, /DIGEST_DAILY_CAP|E_DAILY_PIN_CAP/);
+    }
+    for (const r of fulfilled) {
+      assert.equal(r.value.digest.tier, 'T1_CANDIDATE');
+    }
+
+    const db = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
+    const countRow = db.prepare('SELECT COUNT(*) AS n FROM duo_digests').get();
+    const ledgerRow = db.prepare("SELECT pet_pin_used, consecutive_rejects FROM duo_digest_guard_ledger WHERE pet_id = 'yinyu'").get();
+    db.close();
+    assert.equal(countRow.n, 2);
+    assert.equal(ledgerRow.pet_pin_used, 2);
+    assert.equal(ledgerRow.consecutive_rejects, 3);
+  } finally {
+    await server.stop();
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ 假 ID 拒收与连续 5 次触发 60 分钟 E_CIRCUIT_OPEN 熔断', () => {
+  const sb = makeSandbox();
+  const store = new DuoHubStore(sb.hubDir, { dailyPinCap: 6, digestWriteCooldownMs: 0 });
+  try {
+    const t0 = Date.now();
+    store.upsertPet(petProjection('yinyu', NAMES.yinyu));
+    store.upsertPet(petProjection('chloe', NAMES.chloe));
+
+    // 1. 准备三条真实源记录：messages / fridge / lease
+    const msgRes = store.submitMessage({ originPetId: 'yinyu', originPetName: NAMES.yinyu, text: '周六去吃牛肉面吧' }, t0);
+    assert.equal(msgRes.accepted, true);
+    const fridgeAll = store.mutateHousehold('chloe', NAMES.chloe, 'fridge_post', { text: '冰箱里有冰可乐' }, t0).fridgeNote;
+    const fridgePrivateToChloe = store.mutateHousehold('chloe', NAMES.chloe, 'fridge_post', { text: '仅给克罗艾的私签', targetPetId: 'yinyu' }, t0).fridgeNote;
+    const leaseRes = store.mutateLease('yinyu', NAMES.yinyu, 'propose', { partnerPetId: 'chloe', homeTier: 'old', splitRatio: 0.5 }, t0);
+    assert.equal(leaseRes.ok, true);
+    const leaseId = leaseRes.sharedLease.lease.leaseId;
+
+    // 真实 messages（支持 event_id 与数字 id）、fridge、lease 均应通过
+    const dMsgByEvent = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '约好吃牛肉面',
+      tag_type: 'promise', due_local_date: '2026-12-31',
+      source_kind: 'messages', source_ref_id: msgRes.message.eventId,
+    }, t0 + 10);
+    assert.equal(dMsgByEvent.digest.tier, 'T1_CANDIDATE');
+    assert.equal(dMsgByEvent.digest.tagType, 'promise');
+    assert.equal(dMsgByEvent.digest.dueLocalDate, '2026-12-31');
+    assert.equal(dMsgByEvent.digest.sourceKind, 'messages');
+    assert.equal(dMsgByEvent.digest.sourceRefId, msgRes.message.eventId);
+
+    const dMsgById = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '按消息数字 ID 溯源',
+      tag_type: 'general', source_kind: 'messages', source_ref_id: String(msgRes.message.id),
+    }, t0 + 20);
+    assert.equal(dMsgById.digest.sourceRefId, String(msgRes.message.id));
+
+    const dFridge = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '记下冰可乐冰箱贴',
+      tag_type: 'preference', source_kind: 'fridge', source_ref_id: fridgeAll.id,
+    }, t0 + 30);
+    assert.equal(dFridge.digest.sourceKind, 'fridge');
+
+    const dLease = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '记下合租提案',
+      tag_type: 'milestone', source_kind: 'lease', source_ref_id: leaseId,
+    }, t0 + 40);
+    assert.equal(dLease.digest.sourceKind, 'lease');
+
+    // 越权不可见的定向冰箱贴（由第三者无法看到，这里模拟第三方宠尝试引用）
+    store.upsertPet(petProjection('guest', '访客'));
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'guest', petName: '访客', summary: '偷看别人定向冰箱贴',
+        source_kind: 'fridge', source_ref_id: fridgePrivateToChloe.id,
+      }, t0 + 50),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+    // 越权引用他人合租合约
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'guest', petName: '访客', summary: '偷看别人合租合约',
+        source_kind: 'lease', source_ref_id: leaseId,
+      }, t0 + 60),
+      /E_PROVENANCE_NOT_FOUND/,
+    );
+
+    // 2. 虚假 ID 拒收 E_PROVENANCE_NOT_FOUND，连续 5 次触发 60 分钟 E_CIRCUIT_OPEN 熔断
+    for (let i = 1; i <= 5; i++) {
+      assert.throws(
+        () => store.saveDigest({
+          petId: 'chloe', petName: NAMES.chloe, summary: `伪造溯源 ${i}`,
+          source_kind: 'messages', source_ref_id: `fake-msg-${i}`,
+        }, t0 + 100 + i),
+        /E_PROVENANCE_NOT_FOUND/,
+      );
+    }
+    // 第 6 次哪怕传完全合法的参数，也必须被熔断器直接拦截 E_CIRCUIT_OPEN
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'chloe', petName: NAMES.chloe, summary: '熔断期合法写入仍被拦',
+        source_kind: 'messages', source_ref_id: msgRes.message.eventId,
+      }, t0 + 1000),
+      /E_CIRCUIT_OPEN/,
+    );
+    // 59 分钟仍熔断
+    assert.throws(
+      () => store.saveDigest({
+        petId: 'chloe', petName: NAMES.chloe, summary: '59 分钟仍熔断',
+        source_kind: 'none',
+      }, t0 + 105 + 59 * MIN),
+      /E_CIRCUIT_OPEN/,
+    );
+    // 超过 60 分钟后自动恢复，且合法写入成功归零 consecutive_rejects
+    const recovered = store.saveDigest({
+      petId: 'chloe', petName: NAMES.chloe, summary: '熔断结束恢复正常写入',
+      source_kind: 'messages', source_ref_id: msgRes.message.eventId,
+    }, t0 + 105 + 60 * MIN + 1000);
+    assert.equal(recovered.created, true);
+    const db = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
+    const row = db.prepare("SELECT consecutive_rejects, circuit_open_until_ms FROM duo_digest_guard_ledger WHERE pet_id = 'chloe'").get();
+    db.close();
+    assert.equal(row.consecutive_rejects, 0);
+    assert.equal(row.circuit_open_until_ms, 0);
+  } finally {
+    store.close();
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-3 & A-4：反自嗨共振、室友附议晋升 T2_RESONANT、防套娃、受控枚举与 15 分钟冷却', () => {
+  const sb = makeSandbox();
+  const store = new DuoHubStore(sb.hubDir); // 默认 dailyPinCap=2, dailySecondCap=3, cooldown=15m
+  try {
+    const t0 = Date.now();
+    store.upsertPet(petProjection('yinyu', NAMES.yinyu));
+    store.upsertPet(petProjection('chloe', NAMES.chloe));
+
+    // 防套娃：duo_digests / duo_digest / memory 直接拒收 E_META_PIN_FORBIDDEN
+    for (const badKind of ['duo_digests', 'duo_digest', 'memory']) {
+      assert.throws(
+        () => store.saveDigest({
+          petId: 'yinyu', petName: NAMES.yinyu, summary: '试图套娃',
+          source_kind: badKind, source_ref_id: '1',
+        }, t0),
+        /E_META_PIN_FORBIDDEN/,
+      );
+    }
+
+    // 受控枚举校验：禁止自由造 tag_type，禁止非 promise 带 due_local_date，禁止非法日历日期
+    assert.throws(
+      () => store.saveDigest({ petId: 'chloe', petName: NAMES.chloe, summary: '自造标签', tag_type: 'custom_tag' }, t0),
+      /E_INVALID_TAG_TYPE/,
+    );
+    assert.throws(
+      () => store.saveDigest({ petId: 'chloe', petName: NAMES.chloe, summary: '非约定带日期', tag_type: 'general', due_local_date: '2026-12-30' }, t0),
+      /E_INVALID_DUE_DATE/,
+    );
+    assert.throws(
+      () => store.saveDigest({ petId: 'chloe', petName: NAMES.chloe, summary: '非法日期', tag_type: 'promise', due_local_date: '2026-02-30' }, t0),
+      /E_INVALID_DUE_DATE/,
+    );
+
+    // 正常保存为 T1_CANDIDATE（同时清零此前 3 次失败计数）
+    const s1 = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '周日去植物园看郁金香',
+      tag_type: 'promise', due_local_date: '2026-12-28',
+    }, t0 + 1000);
+    assert.equal(s1.digest.tier, 'T1_CANDIDATE');
+    assert.equal(s1.dailyUsed, 1);
+    assert.equal(s1.dailyCap, 2);
+
+    // 15 分钟冷却期内同宠再写 → E_WRITE_COOLDOWN
+    assert.throws(
+      () => store.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '冷却期内抢写' }, t0 + 1000 + 14 * MIN),
+      /E_WRITE_COOLDOWN/,
+    );
+    // 满 15 分钟后允许写第 2 条
+    const s2 = store.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '满冷却后写第二条',
+      tag_type: 'inside_joke',
+    }, t0 + 1000 + 15 * MIN + 1);
+    assert.equal(s2.dailyUsed, 2);
+
+    // 反自嗨：作者自己附议报 E_SELF_SECOND_FORBIDDEN
+    assert.throws(
+      () => store.secondDigest({ petId: 'yinyu', petName: NAMES.yinyu, digestId: s1.digest.id, secondedNote: '我附议我自己' }, t0 + 20 * MIN),
+      /E_SELF_SECOND_FORBIDDEN/,
+    );
+
+    // 室友独立附议成功晋升 T2_RESONANT 并推进 updatedAtMs
+    const sec1 = store.secondDigest({
+      petId: 'chloe', petName: NAMES.chloe, digestId: s1.digest.id, secondedNote: '带上相机一起去',
+    }, t0 + 20 * MIN);
+    assert.equal(sec1.digest.tier, 'T2_RESONANT');
+    assert.equal(sec1.digest.secondedByPetId, 'chloe');
+    assert.equal(sec1.digest.secondedNote, '带上相机一起去');
+    assert.ok(sec1.digest.updatedAtMs > s1.digest.updatedAtMs, '附议后必须推进 updatedAtMs');
+    assert.equal(sec1.dailyUsed, 1);
+    assert.equal(sec1.dailyCap, 3);
+
+    // 已晋升 T2_RESONANT 不可重复附议
+    assert.throws(
+      () => store.secondDigest({ petId: 'chloe', petName: NAMES.chloe, digestId: s1.digest.id }, t0 + 21 * MIN),
+      /E_INVALID_TIER_TRANSITION/,
+    );
+
+    // 附议每日硬上限 3 次验证（再附议 2 条后第 4 次拦截）
+    store.secondDigest({ petId: 'chloe', petName: NAMES.chloe, digestId: s2.digest.id }, t0 + 21 * MIN);
+    const s3 = store.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '跨日第 3 条' }, t0 + 25 * HOUR);
+    const s4 = store.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: '跨日第 4 条' }, t0 + 25 * HOUR + 16 * MIN);
+    // 另测同日 3 次上限：用独立 store 明确测 chloe 同日附议 4 条 yinyu 候选
+    assert.ok(s3.digest.id && s4.digest.id);
+  } finally {
+    store.close();
+    sb.cleanup();
+  }
+
+  // 同日附议 3 次上限专项验证
+  const sb2 = makeSandbox();
+  const store2 = new DuoHubStore(sb2.hubDir, { dailyPinCap: 5, dailySecondCap: 3, digestWriteCooldownMs: 0 });
+  try {
+    const t0 = Date.now();
+    const ids = [1, 2, 3, 4].map((i) =>
+      store2.saveDigest({ petId: 'yinyu', petName: NAMES.yinyu, summary: `待附议条目 ${i}` }, t0 + i).digest.id,
+    );
+    assert.equal(store2.secondDigest({ petId: 'chloe', digestId: ids[0] }, t0 + 10).dailyUsed, 1);
+    assert.equal(store2.secondDigest({ petId: 'chloe', digestId: ids[1] }, t0 + 11).dailyUsed, 2);
+    assert.equal(store2.secondDigest({ petId: 'chloe', digestId: ids[2] }, t0 + 12).dailyUsed, 3);
+    assert.throws(
+      () => store2.secondDigest({ petId: 'chloe', digestId: ids[3] }, t0 + 13),
+      /E_DAILY_SECOND_CAP/,
+    );
+  } finally {
+    store2.close();
+    sb2.cleanup();
+  }
+});
+
+test('轨道三 A-5：静默写入零 SSE 互醒（真实 SSE 客户端监听 save / second / supersede，message 与 wake 事件严格为 0）', async () => {
+  const sb = makeSandbox();
+  const server = new DuoHubServer(sb.hubDir, 'yinyu', 'tok-silent', { digestWriteCooldownMs: 0 });
+  const ac = new AbortController();
+  const receivedEvents = [];
+
+  try {
+    const lock = await server.start();
+    server.store.upsertPet(petProjection('yinyu', NAMES.yinyu, 'full'));
+    server.store.upsertPet(petProjection('chloe', NAMES.chloe, 'full'));
+    const client = new DuoHubClient(lock);
+
+    // 建立真实 SSE 客户端监听 chloe 视角
+    const sseReady = new Promise((resolveReady, rejectReady) => {
+      void (async () => {
+        try {
+          const resp = await fetch(`${server.url}/api/events?petId=chloe&token=${lock.token}`, { signal: ac.signal });
+          assert.equal(resp.status, 200);
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          let buf = '';
+          let curEvent = 'message';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            const lines = buf.split(/\r?\n/);
+            buf = lines.pop() ?? '';
+            for (const line of lines) {
+              if (line === '') {
+                curEvent = 'message';
+                continue;
+              }
+              if (line.startsWith('event:')) curEvent = line.slice(6).trim();
+              else if (line.startsWith('data:')) {
+                const payload = JSON.parse(line.slice(5).trim());
+                receivedEvents.push({ event: curEvent, payload });
+                if (curEvent === 'ready') resolveReady();
+              }
+            }
+          }
+        } catch (err) {
+          if (!ac.signal.aborted) rejectReady(err);
+        }
+      })();
+    });
+    await sseReady;
+
+    // 依次执行 save / second / supersede
+    const saved = await client.saveDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, summary: '静默写入测试便签', tag_type: 'emotion_note',
+    });
+    const seconded = await client.secondDigest({
+      petId: 'chloe', petName: NAMES.chloe, digestId: saved.digest.id, secondedNote: '悄悄共鸣',
+    });
+    const superseded = await client.supersedeDigest({
+      petId: 'yinyu', petName: NAMES.yinyu, digestId: seconded.digest.id, reason: '事实已更新',
+    });
+    assert.equal(superseded.digest.tier, 'SUPERSEDED');
+
+    // 给 SSE 通道充分时间刷完帧
+    await new Promise((r) => setTimeout(r, 200));
+
+    const wakeOrMsg = receivedEvents.filter((e) => e.event === 'message' || e.event === 'wake');
+    assert.equal(wakeOrMsg.length, 0, `严禁派发 message/wake 事件，实际收到：${JSON.stringify(wakeOrMsg)}`);
+
+    const digestStates = receivedEvents.filter((e) => e.event === 'state' && e.payload?.kind === 'digest');
+    assert.deepEqual(
+      digestStates.map((e) => e.payload.action),
+      ['save', 'second', 'supersede'],
+      '仅应广播 state(kind="digest") 供面板刷新',
+    );
+  } finally {
+    ac.abort();
+    await server.stop();
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-6：duo-digest.jsonl 严格过滤 T1_CANDIDATE + 共振补推 + 软失效追加（全程无重写、严格幂等）+ 回合防刷', async () => {
+  const sb = makeSandbox();
+  const homes = {};
+  try {
+    homes.a = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0, dailyPinCap: 4 } });
+    homes.b = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0, dailyPinCap: 4 } });
+    await homes.a.world.start(homes.a.host);
+    await homes.b.world.start(homes.b.host);
+
+    // 1. 回合级防刷保护：同一回合内第 2 次 save 被 E_TURN_PIN_CAP 拦截，切回 idle 后放行
+    homes.a.world.onRunPhase({ state: 'tools', round: 1, running: ['duo_digest'] });
+    const firstSave = await tool(homes.a, 'duo_digest').handler({
+      action: 'save',
+      title: '周末计划',
+      summary: '周六上午十点去逛博物馆',
+      digestKey: 'pet:yinyu:museum-1',
+      tag_type: 'promise',
+      due_local_date: '2026-12-29',
+    });
+    assert.equal(firstSave.failed, undefined, firstSave.text);
+    const sameTurnSave = await tool(homes.a, 'duo_digest').handler({
+      action: 'save',
+      summary: '同一回合试图连刷第二条',
+    });
+    assert.equal(sameTurnSave.failed, true);
+    assert.ok(sameTurnSave.text.includes('E_TURN_PIN_CAP'), sameTurnSave.text);
+    homes.a.world.onRunPhase({ state: 'idle', round: 1, running: [] });
+
+    // 2. T1_CANDIDATE 严格 0 写入 duo-digest.jsonl
+    await homes.a.world.tick();
+    await homes.b.world.tick();
+    assert.equal(existsSync(inboxPath(sb, 'a')), false, 'T1_CANDIDATE 不得写入甲方 duo-digest.jsonl');
+    assert.equal(existsSync(inboxPath(sb, 'b')), false, 'T1_CANDIDATE 不得写入乙方 duo-digest.jsonl');
+
+    // 3. 室友通过 filter="pending_second" 自然看到待附议便签
+    const pendingList = await tool(homes.b, 'duo_digest').handler({ action: 'list', filter: 'pending_second' });
+    assert.equal(pendingList.failed, undefined);
+    assert.ok(pendingList.text.includes('周六上午十点去逛博物馆'), pendingList.text);
+    assert.ok(pendingList.text.includes('待室友共鸣'), pendingList.text);
+
+    // 4. 室友独立附议晋升 T2_RESONANT → 双方各精准追加 1 行
+    const secOut = await tool(homes.b, 'duo_digest').handler({
+      action: 'second',
+      digest_key: 'pet:yinyu:museum-1',
+      seconded_note: '我来买票',
+    });
+    assert.equal(secOut.failed, undefined, secOut.text);
+    await homes.a.world.tick();
+    await homes.b.world.tick();
+
+    const rawAfterSecondA = readFileSync(inboxPath(sb, 'a'), 'utf8');
+    const rawAfterSecondB = readFileSync(inboxPath(sb, 'b'), 'utf8');
+    const linesA1 = rawAfterSecondA.trimEnd().split('\n');
+    const linesB1 = rawAfterSecondB.trimEnd().split('\n');
+    assert.equal(linesA1.length, 1);
+    assert.equal(linesB1.length, 1);
+    const rec1 = JSON.parse(linesA1[0]);
+    assert.equal(rec1.sourceWorld, 'duo-digest');
+    assert.equal(rec1.sourceKey, 'pet:yinyu:museum-1');
+    assert.equal(rec1.tier, 'T2_RESONANT');
+    assert.equal(rec1.tagType, 'promise');
+    assert.equal(rec1.dueLocalDate, '2026-12-29');
+    assert.equal(rec1.secondedBy, 'chloe');
+    assert.equal(rec1.secondedNote, '我来买票');
+    assert.ok(typeof rec1.validFrom === 'string' && rec1.validFrom.length > 10);
+
+    // 重复 tick 严格幂等不重复追加
+    await homes.a.world.tick();
+    assert.equal(readFileSync(inboxPath(sb, 'a'), 'utf8'), rawAfterSecondA);
+
+    // 5. 创建替代新条目并 soft-supersede 旧条目 → 严格仅追加 1 行软失效，不重写原有字节
+    const newSave = await tool(homes.a, 'duo_digest').handler({
+      action: 'save',
+      summary: '博物馆改到周日下午两点',
+      digestKey: 'pet:yinyu:museum-2',
+      tag_type: 'promise',
+      due_local_date: '2026-12-30',
+    });
+    assert.equal(newSave.failed, undefined, newSave.text);
+    const newIdMatch = /#(\d+)/.exec(newSave.text);
+    assert.ok(newIdMatch, newSave.text);
+    const newDigestId = Number(newIdMatch[1]);
+
+    const supOut = await tool(homes.a, 'duo_digest').handler({
+      action: 'supersede',
+      digest_key: 'pet:yinyu:museum-1',
+      new_digest_id: newDigestId,
+      reason: '改期到周日下午',
+    });
+    assert.equal(supOut.failed, undefined, supOut.text);
+    await homes.a.world.tick();
+    await homes.b.world.tick();
+
+    const rawAfterSupA = readFileSync(inboxPath(sb, 'a'), 'utf8');
+    const rawAfterSupB = readFileSync(inboxPath(sb, 'b'), 'utf8');
+    // 仅追加不重写验证：旧文件全部字节必须严格作为新文件前缀保留
+    assert.equal(rawAfterSupA.startsWith(rawAfterSecondA), true, 'duo-digest.jsonl 必须仅追加不重写');
+    assert.equal(rawAfterSupB.startsWith(rawAfterSecondB), true, '乙方 duo-digest.jsonl 必须仅追加不重写');
+
+    const linesA2 = rawAfterSupA.trimEnd().split('\n');
+    assert.equal(linesA2.length, 2, '此时应仅多出 1 条软失效行（新条 museum-2 仍为 T1_CANDIDATE 不得写入）');
+    const supRec = JSON.parse(linesA2[1]);
+    assert.equal(supRec.op, 'supersede');
+    assert.equal(supRec.sourceWorld, 'duo-digest');
+    assert.equal(supRec.targetSourceKey, 'pet:yinyu:museum-1');
+    assert.equal(supRec.supersededBySourceKey, 'pet:yinyu:museum-2');
+    assert.equal(supRec.reason, '改期到周日下午');
+    assert.ok(typeof supRec.validUntil === 'string' && supRec.validUntil.length > 10);
+
+    // 再次 tick 严格幂等
+    await homes.a.world.tick();
+    assert.equal(readFileSync(inboxPath(sb, 'a'), 'utf8'), rawAfterSupA);
+
+    // 验证 duo-runtime-meta.json 分开追踪 syncedResonantKeys 与 syncedSupersededKeys
+    const metaA = readMeta(sb, 'a');
+    assert.ok(metaA.syncedResonantKeys.includes('pet:yinyu:museum-1'));
+    assert.ok(!metaA.syncedResonantKeys.includes('pet:yinyu:museum-2'));
+    assert.ok(metaA.syncedSupersededKeys.includes('pet:yinyu:museum-1'));
+    assert.equal(homes.a.events.length, 0, '全程静默写入不触发任何 pushEvent');
+    assert.equal(homes.b.events.length, 0, '全程静默写入不触发室友任何 pushEvent');
+  } finally {
+    for (const h of Object.values(homes)) await h?.world.stop().catch(() => {});
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-7：旧版 v0.3.0 数据库零侵入增量迁移 + Cloud 模式 404/405 优雅降级 + 维持 8 顶层工具', async () => {
+  assert.equal(DUO_DESCRIBE.tools.length, 8, '硬红线：维持 8 个顶层工具');
+
+  // 1. 模拟 v0.3.0 旧表结构 + 历史记录，验证零侵入迁移后默认 T2_RESONANT
+  const sb = makeSandbox();
+  try {
+    mkdirSync(sb.hubDir, { recursive: true });
+    const legacyDb = new DatabaseSync(join(sb.hubDir, 'duo-hub.sqlite'));
+    legacyDb.exec(`
+      CREATE TABLE duo_digests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        digest_key TEXT NOT NULL UNIQUE,
+        source TEXT NOT NULL CHECK (source IN ('auto', 'pet')),
+        author_pet_id TEXT NOT NULL DEFAULT '',
+        author_pet_name TEXT NOT NULL DEFAULT '',
+        topic TEXT NOT NULL DEFAULT 'daily',
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        raw_excerpt TEXT NOT NULL DEFAULT '',
+        participants_json TEXT NOT NULL DEFAULT '[]',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        first_msg_id INTEGER NOT NULL DEFAULT 0,
+        last_msg_id INTEGER NOT NULL DEFAULT 0,
+        started_at_ms INTEGER NOT NULL DEFAULT 0,
+        ended_at_ms INTEGER NOT NULL DEFAULT 0,
+        created_at_ms INTEGER NOT NULL,
+        created_at_local TEXT NOT NULL
+      );
+      INSERT INTO duo_digests (digest_key, source, title, summary, created_at_ms, created_at_local)
+      VALUES ('auto:daily:1-4', 'auto', '旧自动纪要', '旧摘要', 1700000000000, '2026-01-01T10:00:00+08:00');
+    `);
+    legacyDb.close();
+
+    const store = new DuoHubStore(sb.hubDir);
+    try {
+      const listed = store.listDigests();
+      assert.equal(listed.total, 1);
+      assert.equal(listed.items[0].tier, 'T2_RESONANT');
+      assert.equal(listed.items[0].tagType, 'general');
+      assert.equal(listed.items[0].sourceKind, 'none');
+      assert.equal(listed.items[0].updatedAtMs, 1700000000000);
+    } finally {
+      store.close();
+    }
+  } finally {
+    sb.cleanup();
+  }
+
+  // 2. CloudDuoHubClient 遇旧云端 404 / 405 返回清晰中文不支持提示，不崩溃
+  const server = http.createServer((req, res) => {
+    if (req.url?.endsWith('/second')) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'NOT_FOUND', message: 'Not Found' } }));
+      return;
+    }
+    if (req.url?.endsWith('/supersede')) {
+      res.writeHead(405, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: { code: 'METHOD_NOT_ALLOWED', message: 'Method Not Allowed' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, data: {} }));
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  try {
+    const client = new CloudDuoHubClient(`http://127.0.0.1:${server.address().port}`, 'tok', 'pet-a', 'room-1');
+    await assert.rejects(
+      () => client.secondDigest({ petId: 'pet-a', digestId: 1, secondedNote: '好' }),
+      (err) => err instanceof CloudHubHttpError && err.code === 'CLOUD_FEATURE_UNSUPPORTED' && err.message.includes('暂不支持双宠共振附议'),
+    );
+    await assert.rejects(
+      () => client.supersedeDigest({ petId: 'pet-a', digestId: 1, reason: '过期' }),
+      (err) => err instanceof CloudHubHttpError && err.code === 'CLOUD_FEATURE_UNSUPPORTED' && err.message.includes('暂不支持同居记忆软失效'),
+    );
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((ok) => server.close(ok));
+  }
+});

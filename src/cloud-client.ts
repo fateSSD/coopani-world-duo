@@ -9,6 +9,10 @@ import type {
   DigestListResult,
   DigestSaveRequest,
   DigestSaveResult,
+  DigestSecondRequest,
+  DigestSecondResult,
+  DigestSupersedeRequest,
+  DigestSupersedeResult,
   DuoDigest,
   DuoMode,
   GovernanceState,
@@ -446,6 +450,10 @@ export class CloudDuoHubClient implements IDuoHubClient {
   /** 云端按 Bearer 识别宠物身份，仅转发纪要正文字段。 */
   saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult> {
     const { title, summary, rawExcerpt, topic, tags, digestKey, participants } = req;
+    const tagType = req.tag_type ?? req.tagType;
+    const sourceKind = req.source_kind ?? req.sourceKind;
+    const sourceRefId = req.source_ref_id ?? req.sourceRefId;
+    const dueLocalDate = req.due_local_date ?? req.dueLocalDate;
     return cloudFetch<DigestSaveResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests`, {
       token: this.token,
       body: {
@@ -456,8 +464,69 @@ export class CloudDuoHubClient implements IDuoHubClient {
         ...(tags !== undefined ? { tags } : {}),
         ...(digestKey !== undefined ? { digestKey } : {}),
         ...(participants !== undefined ? { participants } : {}),
+        ...(tagType !== undefined ? { tag_type: tagType } : {}),
+        ...(sourceKind !== undefined ? { source_kind: sourceKind } : {}),
+        ...(sourceRefId !== undefined ? { source_ref_id: sourceRefId } : {}),
+        ...(dueLocalDate !== undefined ? { due_local_date: dueLocalDate } : {}),
       },
     });
+  }
+
+  /** 云端附议共振接口：旧云端返回 404/405 时降级为清晰中文不支持提示，不崩溃。 */
+  async secondDigest(req: DigestSecondRequest): Promise<DigestSecondResult> {
+    const id = req.digest_id ?? req.digestId;
+    const digestKey = req.digest_key ?? req.digestKey;
+    const secondedNote = req.seconded_note ?? req.secondedNote;
+    const path = typeof id === 'number' && Number.isInteger(id) && id > 0
+      ? `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests/${id}/second`
+      : `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests/second`;
+    try {
+      return await cloudFetch<DigestSecondResult>(this.url, 'POST', path, {
+        token: this.token,
+        body: {
+          ...(digestKey !== undefined ? { digest_key: digestKey } : {}),
+          ...(secondedNote !== undefined ? { seconded_note: secondedNote } : {}),
+        },
+      });
+    } catch (err) {
+      if (err instanceof CloudHubHttpError && (err.status === 404 || err.status === 405)) {
+        throw new CloudHubHttpError(
+          err.status,
+          'CLOUD_FEATURE_UNSUPPORTED',
+          '当前云端 Hub 版本暂不支持双宠共振附议（second）功能，请升级云端总服或切回本机模式。',
+        );
+      }
+      throw err;
+    }
+  }
+
+  /** 云端双时态软失效接口：旧云端返回 404/405 时降级为清晰中文不支持提示，不崩溃。 */
+  async supersedeDigest(req: DigestSupersedeRequest): Promise<DigestSupersedeResult> {
+    const id = req.digest_id ?? req.digestId;
+    const digestKey = req.digest_key ?? req.digestKey;
+    const newDigestId = req.new_digest_id ?? req.newDigestId;
+    const path = typeof id === 'number' && Number.isInteger(id) && id > 0
+      ? `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests/${id}/supersede`
+      : `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/digests/supersede`;
+    try {
+      return await cloudFetch<DigestSupersedeResult>(this.url, 'POST', path, {
+        token: this.token,
+        body: {
+          ...(digestKey !== undefined ? { digest_key: digestKey } : {}),
+          ...(newDigestId !== undefined ? { new_digest_id: newDigestId } : {}),
+          ...(req.reason !== undefined ? { reason: req.reason } : {}),
+        },
+      });
+    } catch (err) {
+      if (err instanceof CloudHubHttpError && (err.status === 404 || err.status === 405)) {
+        throw new CloudHubHttpError(
+          err.status,
+          'CLOUD_FEATURE_UNSUPPORTED',
+          '当前云端 Hub 版本暂不支持同居记忆软失效（supersede）功能，请升级云端总服或切回本机模式。',
+        );
+      }
+      throw err;
+    }
   }
 
   updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState> {

@@ -34,11 +34,14 @@ import { connectOrSpawnHub, type DuoHubClient, type DuoHubServer } from './hub-s
 import { writeDuoSharedLeaseTicket, readLocalLeaseReceiptFile } from './shared-lease.ts';
 import {
   appendDuoDigestInbox,
+  appendDuoDigestSupersedeInbox,
   CLOCK_ROLLBACK_TOLERANCE_MS,
   DIGEST_SYNCED_KEYS_MAX,
   isUnreadFridgeNote,
   clipChars,
+  type DigestListFilter,
   type DigestQueryOptions,
+  type DuoDigest,
   FRIDGE_DAILY_CAP,
   FRIDGE_MAX_ACTIVE,
   loadDuoRuntimeMeta,
@@ -52,6 +55,7 @@ import {
   type DuoMessage,
   type DuoMode,
   type DuoRuntimeMeta,
+  type HubPolicyOptions,
   type HubSnapshot,
   type IDuoHubClient,
   type InboxScope,
@@ -117,6 +121,8 @@ export interface DuoWorldOptions {
   botName?: string;
   persist?: (patch: Partial<DuoConfigSection>) => void;
   pollMs?: number;
+  /** 仅测试/高级注入用：覆盖 Hub 治理与共振纪要限流策略。 */
+  policyOverrides?: Partial<HubPolicyOptions>;
 }
 
 function readJsonSafe(filePath: string): Record<string, unknown> | null {
@@ -211,6 +217,11 @@ export class DuoWorld implements World {
   /** 我所贴便签的已读指纹，用于发现室友已读/揭下。 */
   private readonly myFridgeNotes = new Map<string, { sig: string; expiresAtMs?: number; text: string }>();
   private readonly fridgeSelfActed = new Set<string>();
+  /** 轨道三 A：回合级防刷保护（单回合最多成功写入 1 条手记）与待附议搭便车缓存（最多 2 条）。 */
+  private digestTurnSeq = 0;
+  private digestSavedInTurnSeq = -1;
+  private inActiveRun = false;
+  private pendingSecondHints: DuoDigest[] = [];
 
   constructor(opts: DuoWorldOptions) {
     this.opts = opts;
@@ -272,17 +283,100 @@ export class DuoWorld implements World {
     this.freezeAnnounced = frozen;
   }
 
-  /** 增量拉取新纪要，整行追加到本实例私有的 keepsake-inbox/duo-digest.jsonl（零 EventBus）。 */
-  private async syncDigestsToInbox(client: IDuoHubClient): Promise<void> {
+  /** 增量拉取变更纪要，严格过滤 T1_CANDIDATE，仅追加共振/自动纪要入库行与软失效事件行到私有 keepsake-inbox/duo-digest.jsonl。 */
+  private async syncDigestsToInbox(client: IDuoHubClient, force = false): Promise<void> {
     const meta = this.runtimeMeta;
-    if ((this.lastSnapshot?.latestDigestId ?? 0) <= meta.lastSyncedDigestId) return;
-    const res = await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 20 });
-    const synced = new Set(meta.syncedDigestKeys);
-    appendDuoDigestInbox(this.opts.dataDir, res.items.filter((d) => !synced.has(d.digestKey)));
-    // FIFO 环缓冲：新键在前，最多保留 500 条
-    meta.syncedDigestKeys = [...new Set([...res.items.map((d) => d.digestKey), ...meta.syncedDigestKeys])].slice(0, DIGEST_SYNCED_KEYS_MAX);
-    meta.lastSyncedDigestId = res.items.length ? res.items[res.items.length - 1].id : res.latestDigestId;
+    const snapLatestId = this.lastSnapshot?.latestDigestId ?? 0;
+    const snapLatestUpdated = this.lastSnapshot?.latestDigestUpdatedAtMs;
+    const supportsUpdatedCursor = snapLatestUpdated !== undefined;
+    if (!force) {
+      if (supportsUpdatedCursor) {
+        if (snapLatestUpdated <= meta.lastSyncedDigestUpdatedAtMs && snapLatestId <= meta.lastSyncedDigestId) {
+          return;
+        }
+      } else if (snapLatestId <= meta.lastSyncedDigestId) {
+        return;
+      }
+    }
+
+    const res = supportsUpdatedCursor
+      ? await client.listDigests({ updatedAfterMs: meta.lastSyncedDigestUpdatedAtMs, limit: 50 })
+      : await client.listDigests({ afterId: meta.lastSyncedDigestId, limit: 50 });
+
+    const resonantSet = new Set(meta.syncedResonantKeys);
+    const supersededSet = new Set(meta.syncedSupersededKeys);
+    const toAppendResonant: DuoDigest[] = [];
+    const toAppendSupersede: Array<{ digest: DuoDigest; supersededBySourceKey?: string | null }> = [];
+    const newResonantKeys: string[] = [];
+    const newSupersededKeys: string[] = [];
+
+    for (const d of res.items) {
+      const tier = d.tier ?? (d.source === 'auto' ? 'T2_RESONANT' : 'T1_CANDIDATE');
+      if (tier === 'T1_CANDIDATE') {
+        // 严格过滤：未共振的 T1_CANDIDATE 绝不写入 duo-digest.jsonl
+        continue;
+      }
+      if (d.source === 'auto' || tier === 'T2_RESONANT') {
+        if (!resonantSet.has(d.digestKey)) {
+          toAppendResonant.push(d);
+          resonantSet.add(d.digestKey);
+          newResonantKeys.push(d.digestKey);
+        }
+      } else if (tier === 'SUPERSEDED') {
+        // 仅对已导出到 duo-digest.jsonl 的条目追加轻量软失效事件行（严格幂等）
+        if (resonantSet.has(d.digestKey) && !supersededSet.has(d.digestKey)) {
+          toAppendSupersede.push({ digest: d, supersededBySourceKey: d.supersededByDigestKey ?? null });
+          supersededSet.add(d.digestKey);
+          newSupersededKeys.push(d.digestKey);
+        }
+      }
+    }
+
+    if (toAppendResonant.length > 0) {
+      appendDuoDigestInbox(this.opts.dataDir, toAppendResonant);
+    }
+    if (toAppendSupersede.length > 0) {
+      appendDuoDigestSupersedeInbox(this.opts.dataDir, toAppendSupersede);
+    }
+
+    if (newResonantKeys.length > 0) {
+      // FIFO 环缓冲：新键在前，最多保留 500 条，同时镜像旧字段 syncedDigestKeys 保持兼容
+      meta.syncedResonantKeys = [...new Set([...newResonantKeys.reverse(), ...meta.syncedResonantKeys])].slice(0, DIGEST_SYNCED_KEYS_MAX);
+      meta.syncedDigestKeys = [...meta.syncedResonantKeys];
+    }
+    if (newSupersededKeys.length > 0) {
+      meta.syncedSupersededKeys = [...new Set([...newSupersededKeys.reverse(), ...meta.syncedSupersededKeys])].slice(0, DIGEST_SYNCED_KEYS_MAX);
+    }
+
+    let maxId = meta.lastSyncedDigestId;
+    let maxUpdated = meta.lastSyncedDigestUpdatedAtMs;
+    for (const d of res.items) {
+      if (d.id > maxId) maxId = d.id;
+      const u = d.updatedAtMs || d.createdAtMs || 0;
+      if (u > maxUpdated) maxUpdated = u;
+    }
+    if (res.items.length < 50) {
+      if (res.latestDigestId > maxId) maxId = res.latestDigestId;
+      if (typeof res.latestDigestUpdatedAtMs === 'number' && res.latestDigestUpdatedAtMs > maxUpdated) {
+        maxUpdated = res.latestDigestUpdatedAtMs;
+      }
+    }
+    meta.lastSyncedDigestId = maxId;
+    meta.lastSyncedDigestUpdatedAtMs = maxUpdated;
     this.saveRuntimeMeta(Date.now(), true);
+
+    await this.refreshPendingSecondHints(client).catch(() => {});
+  }
+
+  /** 刷新本地缓存的最多 2 条室友待附议候选（仅供自然对话搭便车摘要展示，绝不主动唤醒）。 */
+  private async refreshPendingSecondHints(client: IDuoHubClient): Promise<void> {
+    const myId = this.resolvePetId();
+    const pending = await client.listDigests({
+      filter: 'pending_second',
+      excludeAuthorPetId: myId,
+      limit: 2,
+    });
+    this.pendingSecondHints = pending.items.slice(0, 2);
   }
 
   /** 冰箱贴两条搭车通知：待读便签快照（投递时二次校验）与室友已读/揭下动态。 */
@@ -710,6 +804,9 @@ export class DuoWorld implements World {
     this.fridgePendingSig = '';
     this.myFridgeNotes.clear();
     this.fridgeSelfActed.clear();
+    this.inActiveRun = false;
+    this.digestSavedInTurnSeq = -1;
+    this.pendingSecondHints = [];
     this.clearDeliveryQueues();
     this.resetCloudBackoff();
     this.failedJoinCode = '';
@@ -848,12 +945,13 @@ export class DuoWorld implements World {
     }
   }
 
-  private currentPolicy() {
+  private currentPolicy(): HubPolicyOptions {
     return {
       maxBurstTurns: this.cfg.maxBurstTurns,
       burstCooldownMin: this.cfg.burstCooldownMin,
       dailyChatCap: this.cfg.dailyChatCap,
       ttsMutexMaxSec: this.cfg.ttsMutexMaxSec,
+      ...(this.opts.policyOverrides ?? {}),
     };
   }
 
@@ -1096,7 +1194,11 @@ export class DuoWorld implements World {
                   `- (${m.tsLocal.slice(11, 16)}) [role=${m.role} · 轮=${m.burstTurn}${m.finalTurn ? ' · finalTurn' : ''}] ${m.wrappedText}`,
               )
               .join('\n');
-            return `[双宠顺口提 · 共 ${list.length} 条]\n${body}`;
+            const pendingHints = this.pendingSecondHints.slice(0, 2);
+            const pendingBlock = pendingHints.length > 0
+              ? `\n[待室友共鸣便签 · 最多显示 2 条]\n${pendingHints.map((d) => `- [#${d.id} · ${d.digestKey}] ${wrapRoommateContent(d.authorPetName || '室友', d.summary)}（可用 duo_digest(action="second", digest_id=${d.id}) 独立共鸣）`).join('\n')}`
+              : '';
+            return `[双宠顺口提 · 共 ${list.length} 条]\n${body}${pendingBlock}`;
           },
         },
         { trigger: 'piggyback' },
@@ -1143,10 +1245,16 @@ export class DuoWorld implements World {
     if (!this.host) return;
     const myId = this.resolvePetId();
     const other = this.pickOtherPet(snap.pets, myId);
+    const pendingHints = this.pendingSecondHints.slice(0, 2);
     const lines = [
       `[双宠状态续接] 当前共有 ${snap.pets.length} 只桌宠在线；同居城市：${snap.household.homeCity}，共同旅行基金：${snap.household.sharedSavings} 元。`,
       other ? `室友「${other.petName}」近况：${formatPeerLiveStatus(other, Date.now())}。` : '',
       snap.trip ? `当前结伴行程：「${snap.trip.city}」阶段 ${snap.trip.phase}。` : '',
+      ...(pendingHints.length > 0
+        ? [
+            `待室友共鸣便签（${pendingHints.length} 条）：${pendingHints.map((d) => `#${d.id} ${wrapRoommateContent(d.authorPetName || '室友', d.summary)}`).join('；')}`,
+          ]
+        : []),
       '提示：如需给室友或用户发声，请记得使用发声/传话工具。',
     ].filter(Boolean);
     this.host.pushDeferred(
@@ -1172,6 +1280,16 @@ export class DuoWorld implements World {
   }
 
   onRunPhase(phase: RunPhase): void {
+    const state = typeof phase?.state === 'string' ? phase.state : '';
+    if (state === 'idle' || state === 'done' || state === 'ended' || state === 'error') {
+      this.inActiveRun = false;
+      this.digestTurnSeq += 1;
+    } else if (state) {
+      if (!this.inActiveRun) {
+        this.inActiveRun = true;
+        this.digestTurnSeq += 1;
+      }
+    }
     if (this.stopped || !this.client) return;
     const running = Array.isArray(phase?.running) ? phase.running : [];
     const isSpeakingTool = running.some((name) => name === 'pet_say' || name === 'pet_ask');
@@ -1550,6 +1668,9 @@ export class DuoWorld implements World {
               snap.trip
                 ? `- 结伴行程：「${snap.trip.city}」阶段 ${snap.trip.phase}（${snap.trip.days} 天 · ${snap.trip.budgetSplit} · 已花销 ${snap.trip.expenses.reduce((s, e) => s + e.amount, 0).toFixed(2)} 元）`
                 : '- 结伴行程：暂无进行中的同行计划。',
+              ...(this.pendingSecondHints.length > 0
+                ? [`- 待室友共鸣便签：${this.pendingSecondHints.length} 条（可用 duo_digest(action="list", filter="pending_second") 查看并独立附议）。`]
+                : []),
             ];
             return { text: lines.join('\n') };
           } catch (err) {
@@ -1811,46 +1932,157 @@ export class DuoWorld implements World {
               failed: true,
             };
           }
+          const myId = this.resolvePetId();
+          const myName = this.resolvePetName();
+          const tierZh = (tier?: string): string => {
+            if (tier === 'T1_CANDIDATE') return '待室友共鸣';
+            if (tier === 'SUPERSEDED') return '已更新替代';
+            return '双宠共鸣';
+          };
+          const tagTypeZh = (tt?: string): string => {
+            const map: Record<string, string> = {
+              promise: '约定',
+              preference: '偏好',
+              milestone: '里程碑',
+              inside_joke: '专属梗',
+              emotion_note: '心情手记',
+              general: '日常',
+            };
+            return (tt && map[tt]) || '日常';
+          };
+          const parseOptInt = (v: unknown): number | undefined => {
+            if (typeof v === 'number' && Number.isInteger(v) && v > 0) return v;
+            if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+              const n = Number(v.trim());
+              return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+            }
+            return undefined;
+          };
           try {
             if (action === 'list') {
+              const rawFilter = typeof args?.filter === 'string' ? args.filter.trim() : '';
+              const filter: DigestListFilter | undefined =
+                rawFilter === 'all' || rawFilter === 'pending_second' || rawFilter === 'resonant' || rawFilter === 'superseded'
+                  ? rawFilter
+                  : undefined;
               const res = await client.listDigests({
                 keyword: typeof args?.keyword === 'string' ? args.keyword.trim() : undefined,
                 source: args?.source === 'auto' || args?.source === 'pet' ? args.source : undefined,
+                filter,
                 limit: typeof args?.limit === 'number' && Number.isFinite(args.limit) ? Math.floor(args.limit) : undefined,
               });
               if (res.items.length === 0) return { text: '暂时没有符合条件的同居纪要。' };
-              const lines = res.items.map(
-                (d) => `- [${d.createdAtLocal.slice(0, 16).replace('T', ' ')}] ${d.source === 'auto' ? '自动收束' : '桌宠手记'} · ${d.title}：${d.summary}`,
-              );
+              const lines = res.items.map((d) => {
+                const statusLabel = tierZh(d.tier);
+                const catLabel = tagTypeZh(d.tagType);
+                const duePart = d.dueLocalDate ? ` · 约定日期 ${d.dueLocalDate}` : '';
+                const secondPart = d.secondedNote ? ` · 共鸣附言「${d.secondedNote}」` : '';
+                const actionHint = d.tier === 'T1_CANDIDATE'
+                  ? (d.authorPetId === myId ? '（你发起，等待室友共鸣）' : `（待你共鸣，可调用 action="second", digest_id=${d.id}）`)
+                  : '';
+                return `- [#${d.id} · ${d.createdAtLocal.slice(0, 16).replace('T', ' ')}] ${d.source === 'auto' ? '自动收束' : '桌宠手记'} · ${statusLabel} · ${catLabel}${duePart} · ${d.title}：${d.summary}${secondPart}${actionHint}`;
+              });
               return { text: `同居纪要（共 ${res.total} 条，显示 ${res.items.length} 条）：\n${lines.join('\n')}` };
             }
             if (action === 'save') {
+              if (this.inActiveRun && this.digestSavedInTurnSeq === this.digestTurnSeq) {
+                return {
+                  text: '记要失败（E_TURN_PIN_CAP）：单回合最多成功写入 1 条手记，请等待下一回合再记。',
+                  failed: true,
+                };
+              }
               const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
               if (!summary) return { text: '记要失败：summary 不能为空。', failed: true };
               const res = await client.saveDigest({
-                petId: this.resolvePetId(),
-                petName: this.resolvePetName(),
+                petId: myId,
+                petName: myName,
                 summary,
                 title: typeof args?.title === 'string' ? args.title.trim() : undefined,
                 rawExcerpt: typeof args?.rawExcerpt === 'string' ? args.rawExcerpt : undefined,
                 topic: typeof args?.topic === 'string' ? args.topic.trim() : undefined,
                 tags: Array.isArray(args?.tags) ? args.tags.filter((t) => typeof t === 'string') : undefined,
-                digestKey: typeof args?.digestKey === 'string' ? args.digestKey.trim() : undefined,
+                digestKey: typeof (args?.digestKey ?? args?.digest_key) === 'string'
+                  ? String(args?.digestKey ?? args?.digest_key).trim()
+                  : undefined,
+                tag_type: typeof (args?.tag_type ?? args?.tagType) === 'string'
+                  ? String(args?.tag_type ?? args?.tagType).trim()
+                  : undefined,
+                source_kind: typeof (args?.source_kind ?? args?.sourceKind) === 'string'
+                  ? String(args?.source_kind ?? args?.sourceKind).trim()
+                  : undefined,
+                source_ref_id: (args?.source_ref_id ?? args?.sourceRefId) !== undefined
+                  ? String(args?.source_ref_id ?? args?.sourceRefId).trim()
+                  : undefined,
+                due_local_date: typeof (args?.due_local_date ?? args?.dueLocalDate) === 'string'
+                  ? String(args?.due_local_date ?? args?.dueLocalDate).trim()
+                  : undefined,
               });
               if (res.created) {
-                // 刚写入的纪要立即沉淀到本实例私有 keepsake-inbox
-                if (this.lastSnapshot) {
-                  this.lastSnapshot.latestDigestId = Math.max(this.lastSnapshot.latestDigestId ?? 0, res.digest.id);
-                  await this.syncDigestsToInbox(client).catch(() => {});
-                }
+                this.digestSavedInTurnSeq = this.digestTurnSeq;
               }
               return {
                 text: res.created
-                  ? `已记下同居手记「${res.digest.title}」（今日主动记要 ${res.dailyUsed}/${res.dailyCap} 条），并同步到拾光手账收件箱。`
+                  ? `已静默记下待共鸣手记「${res.digest.title}」（#${res.digest.id} · 状态：待室友共鸣 · 今日主动记要 ${res.dailyUsed}/${res.dailyCap} 条）；待室友独立共鸣确认后再同步至拾光手账收件箱。`
                   : `这条纪要之前已经记过（按 digestKey 去重，未重复保存）：${res.digest.title}`,
               };
             }
-            return { text: '纪要操作失败：action 必须是 save 或 list。', failed: true };
+            if (action === 'second') {
+              const digestId = parseOptInt(args?.digest_id ?? args?.digestId);
+              const digestKey = typeof (args?.digest_key ?? args?.digestKey) === 'string'
+                ? String(args?.digest_key ?? args?.digestKey).trim()
+                : undefined;
+              if (!digestId && !digestKey) {
+                return { text: '附议失败：必须提供 digest_id 或 digest_key。', failed: true };
+              }
+              const secondedNote = typeof (args?.seconded_note ?? args?.secondedNote) === 'string'
+                ? String(args?.seconded_note ?? args?.secondedNote)
+                : undefined;
+              const res = await client.secondDigest({
+                petId: myId,
+                petName: myName,
+                digestId,
+                digestKey,
+                secondedNote,
+              });
+              if (this.lastSnapshot) {
+                this.lastSnapshot.latestDigestId = Math.max(this.lastSnapshot.latestDigestId ?? 0, res.digest.id);
+                this.lastSnapshot.latestDigestUpdatedAtMs = Math.max(this.lastSnapshot.latestDigestUpdatedAtMs ?? 0, res.digest.updatedAtMs);
+              }
+              await this.syncDigestsToInbox(client, true).catch(() => {});
+              return {
+                text: `已对「${res.digest.title}」（#${res.digest.id}）完成独立共鸣确认（状态：双宠共鸣 · 今日附议 ${res.dailyUsed}/${res.dailyCap} 次），并静默同步至拾光手账收件箱。`,
+              };
+            }
+            if (action === 'supersede') {
+              const digestId = parseOptInt(args?.digest_id ?? args?.digestId);
+              const digestKey = typeof (args?.digest_key ?? args?.digestKey) === 'string'
+                ? String(args?.digest_key ?? args?.digestKey).trim()
+                : undefined;
+              if (!digestId && !digestKey) {
+                return { text: '软失效失败：必须提供 digest_id 或 digest_key。', failed: true };
+              }
+              const newDigestId = parseOptInt(args?.new_digest_id ?? args?.newDigestId);
+              const reason = typeof args?.reason === 'string' ? args.reason : undefined;
+              const res = await client.supersedeDigest({
+                petId: myId,
+                petName: myName,
+                digestId,
+                digestKey,
+                newDigestId,
+                reason,
+              });
+              if (this.lastSnapshot) {
+                this.lastSnapshot.latestDigestId = Math.max(this.lastSnapshot.latestDigestId ?? 0, res.digest.id);
+                this.lastSnapshot.latestDigestUpdatedAtMs = Math.max(this.lastSnapshot.latestDigestUpdatedAtMs ?? 0, res.digest.updatedAtMs);
+              }
+              await this.syncDigestsToInbox(client, true).catch(() => {});
+              return {
+                text: res.alreadySuperseded
+                  ? `纪要「${res.digest.title}」（#${res.digest.id}）此前已标记为已更新替代，未重复写入。`
+                  : `已静默将纪要「${res.digest.title}」（#${res.digest.id}）标记为已更新替代${res.digest.supersededById ? `（替代条目 #${res.digest.supersededById}）` : ''}。`,
+              };
+            }
+            return { text: '纪要操作失败：action 必须是 save / list / second / supersede。', failed: true };
           } catch (err) {
             return { text: `纪要操作失败：${err instanceof Error ? err.message : String(err)}`, failed: true };
           }
@@ -2115,15 +2347,20 @@ export class DuoWorld implements World {
           const client = await this.ensureClientForTool();
           if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
           const q = (argList[0] && typeof argList[0] === 'object' ? argList[0] : {}) as DigestQueryOptions;
-          // 三个数值游标必须是有限数，否则整条分页方向会被带偏
+          // 数值游标必须是有限数，否则整条分页方向会被带偏
           const cursor = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+          const filter = q.filter === 'all' || q.filter === 'pending_second' || q.filter === 'resonant' || q.filter === 'superseded'
+            ? q.filter
+            : undefined;
           return await client.listDigests({
             limit: cursor(q.limit),
             beforeId: cursor(q.beforeId),
             afterId: cursor(q.afterId),
+            updatedAfterMs: cursor(q.updatedAfterMs),
             keyword: typeof q.keyword === 'string' ? q.keyword.trim() || undefined : undefined,
             source: q.source === 'auto' || q.source === 'pet' ? q.source : undefined,
             tag: typeof q.tag === 'string' ? q.tag.trim() || undefined : undefined,
+            filter,
           });
         }
 

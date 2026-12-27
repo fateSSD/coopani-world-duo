@@ -303,7 +303,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_digest',
       description:
-        'Save or browse duo shared-life digests (save, list). Meaningful banter highlights can be saved manually (max 6 per pet per day, deduplicated by digestKey) alongside automatic Hub digests triggered on burst cap, silence, or round reset. Saved digests also append to local keepsake-inbox/duo-digest.jsonl.',
+        'Save, browse, second, or supersede duo shared-life digests (save, list, second, supersede). Companion-saved highlights enter as T1_CANDIDATE (default max 2 per pet per day, 15m write cooldown, optional provenance via messages/fridge/lease, no meta-pinning) and require independent roommate resonance via action="second" (max 3/day, self-second forbidden) to promote to T2_RESONANT before syncing to local keepsake-inbox/duo-digest.jsonl. Outdated facts can be soft-invalidated via action="supersede". All writes are silent with zero roommate wakeup.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -311,8 +311,8 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
         properties: {
           action: {
             type: 'string',
-            enum: ['save', 'list'],
-            description: 'Digest action: save a new digest or list recent digests.',
+            enum: ['save', 'list', 'second', 'supersede'],
+            description: 'Digest action: save a candidate digest, list digests, second a roommate candidate to T2_RESONANT, or soft-supersede an outdated digest.',
           },
           title: {
             type: 'string',
@@ -343,7 +343,57 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           digestKey: {
             type: 'string',
             maxLength: 100,
-            description: 'Optional idempotency key to avoid duplicate saves.',
+            description: 'Optional idempotency key for action="save" to avoid duplicate saves.',
+          },
+          tag_type: {
+            type: 'string',
+            enum: ['promise', 'preference', 'milestone', 'inside_joke', 'emotion_note', 'general'],
+            description: 'Controlled memory category for action="save" (default "general").',
+          },
+          source_kind: {
+            type: 'string',
+            enum: ['messages', 'fridge', 'lease', 'none'],
+            description: 'Provenance source table for action="save" (messages / fridge / lease / none; self-referencing duo_digests is forbidden).',
+          },
+          source_ref_id: {
+            type: 'string',
+            maxLength: 100,
+            description: 'Required source record ID when source_kind is not "none" (verified against messages/fridge/lease).',
+          },
+          due_local_date: {
+            type: 'string',
+            maxLength: 10,
+            description: 'Optional due date (YYYY-MM-DD), accepted only when tag_type="promise".',
+          },
+          digest_id: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Target digest numeric ID for action="second" or action="supersede".',
+          },
+          digest_key: {
+            type: 'string',
+            maxLength: 100,
+            description: 'Target digestKey for action="second" or action="supersede" when digest_id is omitted.',
+          },
+          seconded_note: {
+            type: 'string',
+            maxLength: 100,
+            description: 'Optional short resonance note for action="second" (<=100 chars).',
+          },
+          reason: {
+            type: 'string',
+            maxLength: 120,
+            description: 'Optional invalidation reason for action="supersede" (<=120 chars).',
+          },
+          new_digest_id: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Optional replacement digest numeric ID for action="supersede".',
+          },
+          filter: {
+            type: 'string',
+            enum: ['all', 'pending_second', 'resonant', 'superseded'],
+            description: 'Optional tier filter for action="list" (default "all").',
           },
           keyword: {
             type: 'string',
@@ -365,8 +415,8 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
       },
       tags: ['write', 'read'],
       summary: {
-        zh: '保存或查阅双宠同居纪要（并自动同步至开放手账收件箱）。',
-        en: 'Save or list duo shared-life digests synced to keepsake-inbox.',
+        zh: '保存、查阅、附议共鸣或软失效双宠同居纪要（仅共振与自动收束条目同步至开放手账收件箱）。',
+        en: 'Save, list, second, or supersede duo digests (only resonant and auto digests sync to keepsake-inbox).',
       },
     },
   ],

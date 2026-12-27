@@ -15,12 +15,18 @@ import { join } from 'node:path';
 import { DuoHubStore } from './hub-store.ts';
 import {
   writeFileAtomic,
-  type DuoMessage,
-  type DigestQueryOptions,
+  type DigestListFilter,
   type DigestListResult,
+  type DigestQueryOptions,
   type DigestSaveRequest,
   type DigestSaveResult,
+  type DigestSecondRequest,
+  type DigestSecondResult,
+  type DigestSupersedeRequest,
+  type DigestSupersedeResult,
+  type DigestTier,
   type DuoDigest,
+  type DuoMessage,
   type DuoMode,
   type GovernanceState,
   type HouseholdState,
@@ -92,9 +98,26 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 /** 业务错误码 → HTTP 状态；未识别的错误码一律 400。 */
 function httpStatusForError(msg: string): number {
   const head = msg.split(/\s/)[0];
-  if (head === 'FRIDGE_REMOVE_FORBIDDEN' || head === 'FRIDGE_ACK_FORBIDDEN') return 403;
-  if (head === 'FRIDGE_NOTE_NOT_FOUND') return 404;
-  if (head === 'FRIDGE_DAILY_CAP' || head === 'DIGEST_DAILY_CAP') return 429;
+  if (
+    head === 'FRIDGE_REMOVE_FORBIDDEN'
+    || head === 'FRIDGE_ACK_FORBIDDEN'
+    || head === 'E_SELF_SECOND_FORBIDDEN'
+    || head === 'E_META_PIN_FORBIDDEN'
+  ) return 403;
+  if (
+    head === 'FRIDGE_NOTE_NOT_FOUND'
+    || head === 'E_PROVENANCE_NOT_FOUND'
+    || head === 'E_DIGEST_NOT_FOUND'
+  ) return 404;
+  if (head === 'E_INVALID_TIER_TRANSITION') return 409;
+  if (
+    head === 'FRIDGE_DAILY_CAP'
+    || head === 'DIGEST_DAILY_CAP'
+    || head === 'E_DAILY_PIN_CAP'
+    || head === 'E_DAILY_SECOND_CAP'
+    || head === 'E_WRITE_COOLDOWN'
+    || head === 'E_CIRCUIT_OPEN'
+  ) return 429;
   return 400;
 }
 
@@ -239,9 +262,13 @@ export class DuoHubServer {
             limit: num('limit'),
             beforeId: num('beforeId'),
             afterId: num('afterId'),
+            updatedAfterMs: num('updatedAfterMs'),
             keyword: str('keyword'),
             source: str('source') as 'all' | 'auto' | 'pet' | undefined,
             tag: str('tag'),
+            filter: str('filter') as DigestListFilter | undefined,
+            tier: str('tier') as DigestTier | undefined,
+            excludeAuthorPetId: str('excludeAuthorPetId'),
           }));
           return;
         }
@@ -255,8 +282,31 @@ export class DuoHubServer {
 
         if (u.pathname === '/api/digests') {
           const saved = this.store.saveDigest(body as unknown as DigestSaveRequest);
-          this.broadcast('state', { kind: 'digest', digestId: saved.digest.id });
+          // 静默写入零 SSE 互醒铁律：仅广播 state(kind='digest') 供面板刷新，绝不发 message/wake
+          this.broadcast('state', { kind: 'digest', action: 'save', digestId: saved.digest.id, tier: saved.digest.tier });
           sendJson(res, 200, saved);
+          return;
+        }
+
+        const digestSubMatch = /^\/api\/digests\/(\d+)\/(second|supersede)$/.exec(u.pathname);
+        if (digestSubMatch || u.pathname === '/api/digests/second' || u.pathname === '/api/digests/supersede') {
+          const urlDigestId = digestSubMatch ? Number(digestSubMatch[1]) : undefined;
+          const subAction = digestSubMatch ? digestSubMatch[2] : (u.pathname.endsWith('/second') ? 'second' : 'supersede');
+          if (subAction === 'second') {
+            const seconded = this.store.secondDigest({
+              ...(body as unknown as DigestSecondRequest),
+              ...(urlDigestId !== undefined ? { digestId: urlDigestId } : {}),
+            });
+            this.broadcast('state', { kind: 'digest', action: 'second', digestId: seconded.digest.id, tier: seconded.digest.tier });
+            sendJson(res, 200, seconded);
+            return;
+          }
+          const superseded = this.store.supersedeDigest({
+            ...(body as unknown as DigestSupersedeRequest),
+            ...(urlDigestId !== undefined ? { digestId: urlDigestId } : {}),
+          });
+          this.broadcast('state', { kind: 'digest', action: 'supersede', digestId: superseded.digest.id, tier: superseded.digest.tier });
+          sendJson(res, 200, superseded);
           return;
         }
 
@@ -616,6 +666,22 @@ export class DuoHubClient implements IDuoHubClient {
 
   saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult> {
     return this.request('POST', '/api/digests', req);
+  }
+
+  secondDigest(req: DigestSecondRequest): Promise<DigestSecondResult> {
+    const id = req.digest_id ?? req.digestId;
+    const path = typeof id === 'number' && Number.isInteger(id) && id > 0
+      ? `/api/digests/${id}/second`
+      : '/api/digests/second';
+    return this.request('POST', path, req);
+  }
+
+  supersedeDigest(req: DigestSupersedeRequest): Promise<DigestSupersedeResult> {
+    const id = req.digest_id ?? req.digestId;
+    const path = typeof id === 'number' && Number.isInteger(id) && id > 0
+      ? `/api/digests/${id}/supersede`
+      : '/api/digests/supersede';
+    return this.request('POST', path, req);
   }
 
   setClockRollbackFrozen(petId: string, frozen: boolean): Promise<{ ok: boolean }> {

@@ -22,6 +22,12 @@ export interface HubPolicyOptions {
   burstCooldownMin?: number;
   dailyChatCap?: number;
   ttsMutexMaxSec?: number;
+  /** 单宠每日自标重要记忆配额上限（默认 2，范围 1..20）。 */
+  dailyPinCap?: number;
+  /** 单宠每日附议共鸣配额上限（默认 3，范围 1..20）。 */
+  dailySecondCap?: number;
+  /** 同宠两次成功自标写入的冷却毫秒数（默认 15 分钟，单测可覆盖为 0）。 */
+  digestWriteCooldownMs?: number;
 }
 
 export interface CloudRoomInfo {
@@ -315,10 +321,39 @@ export interface GovernanceState {
   digestDailyCounts?: Record<string, number>;
 }
 
+export type DigestTier = 'T1_CANDIDATE' | 'T2_RESONANT' | 'SUPERSEDED';
+export type DigestTagType = 'promise' | 'preference' | 'milestone' | 'inside_joke' | 'emotion_note' | 'general';
+export type DigestSourceKind = 'messages' | 'fridge' | 'lease' | 'none';
+export type DigestListFilter = 'all' | 'pending_second' | 'resonant' | 'superseded';
+
+export const DIGEST_TAG_TYPES = [
+  'promise',
+  'preference',
+  'milestone',
+  'inside_joke',
+  'emotion_note',
+  'general',
+] as const;
+
+export const DIGEST_SOURCE_KINDS = ['messages', 'fridge', 'lease', 'none'] as const;
+
 export interface DuoDigest {
   id: number;
   digestKey: string;
   source: 'auto' | 'pet';
+  tier: DigestTier;
+  tagType: DigestTagType;
+  sourceKind: DigestSourceKind;
+  sourceRefId: string | null;
+  dueLocalDate: string | null;
+  secondedByPetId: string | null;
+  secondedAtMs: number | null;
+  secondedNote: string | null;
+  invalidatedAtMs: number | null;
+  supersededById: number | null;
+  supersededByDigestKey?: string | null;
+  supersededReason?: string | null;
+  updatedAtMs: number;
   authorPetId: string;
   authorPetName: string;
   topic: string;
@@ -342,15 +377,20 @@ export interface DigestQueryOptions {
   limit?: number;
   beforeId?: number;
   afterId?: number;
+  updatedAfterMs?: number;
   keyword?: string;
   source?: 'all' | 'auto' | 'pet';
   tag?: string;
+  filter?: DigestListFilter;
+  tier?: DigestTier;
+  excludeAuthorPetId?: string;
 }
 
 export interface DigestListResult {
   items: DuoDigest[];
   nextBeforeId: number | null;
   latestDigestId: number;
+  latestDigestUpdatedAtMs?: number;
   total: number;
 }
 
@@ -364,6 +404,14 @@ export interface DigestSaveRequest {
   tags?: string[];
   digestKey?: string;
   participants?: string[];
+  tagType?: string;
+  tag_type?: string;
+  sourceKind?: string;
+  source_kind?: string;
+  sourceRefId?: string;
+  source_ref_id?: string;
+  dueLocalDate?: string;
+  due_local_date?: string;
 }
 
 export interface DigestSaveResult {
@@ -371,6 +419,40 @@ export interface DigestSaveResult {
   created: boolean;
   dailyUsed: number;
   dailyCap: number;
+}
+
+export interface DigestSecondRequest {
+  petId: string;
+  petName?: string;
+  digestId?: number;
+  digest_id?: number;
+  digestKey?: string;
+  digest_key?: string;
+  secondedNote?: string;
+  seconded_note?: string;
+}
+
+export interface DigestSecondResult {
+  digest: DuoDigest;
+  dailyUsed: number;
+  dailyCap: number;
+}
+
+export interface DigestSupersedeRequest {
+  petId: string;
+  petName?: string;
+  digestId?: number;
+  digest_id?: number;
+  digestKey?: string;
+  digest_key?: string;
+  newDigestId?: number;
+  new_digest_id?: number;
+  reason?: string;
+}
+
+export interface DigestSupersedeResult {
+  digest: DuoDigest;
+  alreadySuperseded: boolean;
 }
 
 export interface ClockRollbackAlert {
@@ -386,9 +468,15 @@ export interface DuoRuntimeMeta {
   schemaVersion: 1;
   last_tick_at_ms: number;
   clock_rollback_alert: ClockRollbackAlert | null;
-  /** FIFO 上限 500，防重复追加 duo-digest.jsonl。 */
+  /** FIFO 上限 500，与 syncedResonantKeys 同步维护以兼容旧版本读取方。 */
   syncedDigestKeys: string[];
+  /** 已追加共振/自动纪要入库行的 digestKey（FIFO 上限 500）。 */
+  syncedResonantKeys: string[];
+  /** 已追加软失效同步行的 digestKey（FIFO 上限 500）。 */
+  syncedSupersededKeys: string[];
   lastSyncedDigestId: number;
+  /** 增量感知 T1→T2 晋升与 SUPERSEDED 状态变更的水位（对应 duo_digests.updated_at_ms）。 */
+  lastSyncedDigestUpdatedAtMs: number;
   /** 防重复推同一批未读冰箱贴快照。 */
   lastFridgeUnreadSig: string;
 }
@@ -396,7 +484,13 @@ export interface DuoRuntimeMeta {
 export const FRIDGE_TEXT_MAX = 120;
 export const FRIDGE_MAX_ACTIVE = 8;
 export const FRIDGE_DAILY_CAP = 5;
-export const DIGEST_DAILY_CAP = 6;
+export const DIGEST_DAILY_PIN_CAP = 2;
+export const DIGEST_SECOND_DAILY_CAP = 3;
+export const DIGEST_WRITE_COOLDOWN_MS = 15 * 60_000;
+export const DIGEST_CIRCUIT_FAIL_THRESHOLD = 5;
+export const DIGEST_CIRCUIT_OPEN_MS = 60 * 60_000;
+export const DIGEST_SECOND_NOTE_MAX = 100;
+export const DIGEST_DAILY_CAP = DIGEST_DAILY_PIN_CAP;
 export const DIGEST_SYNCED_KEYS_MAX = 500;
 /** 时钟回拨容差：倒退超过 60 秒才判定回拨。 */
 export const CLOCK_ROLLBACK_TOLERANCE_MS = 60_000;
@@ -414,6 +508,8 @@ export interface HubSnapshot {
   recentMessages: DuoMessage[];
   /** 轻量整数：最新纪要 id，供客户端增量拉取（不把纪要正文塞进快照）。 */
   latestDigestId?: number;
+  /** 轻量整数：最新纪要变更水位（含附议晋升与软失效），供客户端精准增量同步。 */
+  latestDigestUpdatedAtMs?: number;
   tsMs: number;
   tsLocal: string;
 }
@@ -445,6 +541,8 @@ export interface IDuoHubClient {
   resetBurst(opts?: { saveDigest?: boolean; reason?: 'human_reset' | 'manual_close' }): Promise<GovernanceState & { digest?: DuoDigest | null }>;
   listDigests(opts?: DigestQueryOptions): Promise<DigestListResult>;
   saveDigest(req: DigestSaveRequest): Promise<DigestSaveResult>;
+  secondDigest(req: DigestSecondRequest): Promise<DigestSecondResult>;
+  supersedeDigest(req: DigestSupersedeRequest): Promise<DigestSupersedeResult>;
   updatePolicy(policy: HubPolicyOptions): Promise<GovernanceState>;
   inbox(petId: string, scope: InboxScope, unreadOnly?: boolean, limit?: number, excludeQuiet?: boolean): Promise<{ items: DuoMessage[] }>;
   markReadByIds(petId: string, messageIds: readonly number[]): Promise<{ updated: number }>;
@@ -797,6 +895,18 @@ export function buildAutoDigestDraft(
     draft: {
       digestKey: `auto:${topic}:${first.id}-${last.id}`,
       source: 'auto',
+      tier: 'T2_RESONANT',
+      tagType: 'general',
+      sourceKind: 'none',
+      sourceRefId: null,
+      dueLocalDate: null,
+      secondedByPetId: null,
+      secondedAtMs: null,
+      secondedNote: null,
+      invalidatedAtMs: null,
+      supersededById: null,
+      supersededReason: null,
+      updatedAtMs: opts.nowMs,
       authorPetId: '',
       authorPetName: '',
       topic,
@@ -831,17 +941,32 @@ export function loadDuoRuntimeMeta(dataDir: string): DuoRuntimeMeta {
     last_tick_at_ms: 0,
     clock_rollback_alert: null,
     syncedDigestKeys: [],
+    syncedResonantKeys: [],
+    syncedSupersededKeys: [],
     lastSyncedDigestId: 0,
+    lastSyncedDigestUpdatedAtMs: 0,
     lastFridgeUnreadSig: '',
   };
   try {
     const raw = JSON.parse(readFileSync(join(dataDir, DUO_RUNTIME_META_FILE), 'utf8')) as Partial<DuoRuntimeMeta> | null;
     if (!raw || typeof raw !== 'object') return base;
+    const legacyKeys = Array.isArray(raw.syncedDigestKeys) ? raw.syncedDigestKeys.filter((k) => typeof k === 'string') : [];
+    const resonantKeys = Array.isArray(raw.syncedResonantKeys)
+      ? raw.syncedResonantKeys.filter((k) => typeof k === 'string')
+      : [...legacyKeys];
+    const supersededKeys = Array.isArray(raw.syncedSupersededKeys)
+      ? raw.syncedSupersededKeys.filter((k) => typeof k === 'string')
+      : [];
     return {
       ...base,
       ...raw,
       clock_rollback_alert: raw.clock_rollback_alert && typeof raw.clock_rollback_alert === 'object' ? raw.clock_rollback_alert : null,
-      syncedDigestKeys: Array.isArray(raw.syncedDigestKeys) ? raw.syncedDigestKeys.filter((k) => typeof k === 'string') : [],
+      syncedDigestKeys: resonantKeys.length ? resonantKeys : legacyKeys,
+      syncedResonantKeys: resonantKeys,
+      syncedSupersededKeys: supersededKeys,
+      lastSyncedDigestUpdatedAtMs: typeof raw.lastSyncedDigestUpdatedAtMs === 'number' && Number.isFinite(raw.lastSyncedDigestUpdatedAtMs)
+        ? raw.lastSyncedDigestUpdatedAtMs
+        : 0,
     };
   } catch {
     return base;
@@ -853,13 +978,14 @@ export function saveDuoRuntimeMeta(dataDir: string, meta: DuoRuntimeMeta): void 
   writeFileAtomic(join(dataDir, DUO_RUNTIME_META_FILE), JSON.stringify(meta, null, 2));
 }
 
-/** 与 keepsake-memory ingestOpenJsonlInbox 对齐的单行记录（sourceKey = digestKey 保证幂等）。 */
+/** 与 keepsake-memory ingestOpenJsonlInbox 对齐的单行入库记录（sourceKey = digestKey 保持幂等与 v0.3.0 向后兼容）。 */
 export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown> {
   const fallbackTag = d.source === 'auto' ? '自动收束' : '桌宠手记';
   const tags = [...new Set(d.tags.length ? d.tags : ['双宠同居', topicZhLabel(d.topic), fallbackTag])]
     .map((t) => clipChars(sanitizeFridgeText(t), 20))
     .filter(Boolean)
     .slice(0, 6);
+  const tier: DigestTier = d.tier ?? (d.source === 'auto' ? 'T2_RESONANT' : 'T1_CANDIDATE');
   const rec: Record<string, unknown> = {
     sourceWorld: 'duo-digest',
     kind: 'episodic',
@@ -869,6 +995,14 @@ export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown>
     importance: d.source === 'auto' ? 5 : 6,
     tsMs: d.createdAtMs,
     sourceKey: d.digestKey,
+    tier,
+    tagType: d.tagType ?? 'general',
+    secondedBy: d.secondedByPetId ?? null,
+    secondedNote: d.secondedNote ? clipChars(sanitizeFridgeText(d.secondedNote), DIGEST_SECOND_NOTE_MAX) : null,
+    dueLocalDate: d.dueLocalDate ?? null,
+    sourceKind: d.sourceKind ?? 'none',
+    sourceRefId: d.sourceRefId ?? null,
+    validFrom: localIso(d.secondedAtMs ?? d.createdAtMs),
   };
   // 单行 UTF-8 严格 <= 2KB：超限时按码点对半削减摘录
   while (rec.rawQuote && Buffer.byteLength(JSON.stringify(rec), 'utf8') > 2048) {
@@ -876,6 +1010,21 @@ export function buildDuoDigestInboxRecord(d: DuoDigest): Record<string, unknown>
     rec.rawQuote = quote.slice(0, Math.floor(quote.length / 2)).join('');
   }
   return rec;
+}
+
+/** 构造已导出记忆的软失效同步事件行（仅追加不重写，保护 keepsake-memory byte offset 游标）。 */
+export function buildDuoDigestSupersedeRecord(
+  d: DuoDigest,
+  supersededBySourceKey?: string | null,
+): Record<string, unknown> {
+  return {
+    op: 'supersede',
+    sourceWorld: 'duo-digest',
+    targetSourceKey: d.digestKey,
+    validUntil: localIso(d.invalidatedAtMs ?? d.updatedAtMs ?? Date.now()),
+    supersededBySourceKey: supersededBySourceKey ?? d.supersededByDigestKey ?? null,
+    reason: d.supersededReason ? clipChars(sanitizeFridgeText(d.supersededReason), 120) : null,
+  };
 }
 
 const isSymlink = (p: string): boolean => {
@@ -900,6 +1049,26 @@ export function appendDuoDigestInbox(dataDir: string, digests: readonly DuoDiges
   let written = 0;
   for (const d of digests) {
     appendFileSync(fp, `${JSON.stringify(buildDuoDigestInboxRecord(d))}\n`, 'utf8');
+    written += 1;
+  }
+  return written;
+}
+
+/** 追加软失效事件行到私有 <dataDir>/keepsake-inbox/duo-digest.jsonl（同样严守仅追加与拒符号链接）。 */
+export function appendDuoDigestSupersedeInbox(
+  dataDir: string,
+  entries: ReadonlyArray<{ digest: DuoDigest; supersededBySourceKey?: string | null }>,
+): number {
+  const inboxDir = join(dataDir, 'keepsake-inbox');
+  const fp = join(inboxDir, DUO_DIGEST_INBOX_FILE);
+  if (isSymlink(dataDir) || isSymlink(inboxDir) || isSymlink(fp)) {
+    throw new Error('keepsake-inbox 或 duo-digest.jsonl 是符号链接，已拒绝写入。');
+  }
+  mkdirSync(inboxDir, { recursive: true });
+  let written = 0;
+  for (const entry of entries) {
+    const rec = buildDuoDigestSupersedeRecord(entry.digest, entry.supersededBySourceKey);
+    appendFileSync(fp, `${JSON.stringify(rec)}\n`, 'utf8');
     written += 1;
   }
   return written;
