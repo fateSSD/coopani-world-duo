@@ -33,6 +33,92 @@ import type {
 
 export const HUB_AUTH_FILENAME = 'coopanion-hub-auth.json';
 
+/**
+ * 云端上传序列化前严格白名单脱敏（v2.4 P1-2 / 硬红线 #4）：
+ * 仅保留云端房间允许的公开展示字段，严禁外发本机身份/令牌/档代/装饰采样/托管原件/病次/私密摘要/协作票据。
+ */
+export function sanitizeProjectionForCloud(proj: PetProjection): PetProjection {
+  const safeNum = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  const safeOptNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const cleanStrList = (v: unknown, maxItems: number, maxLen: number) =>
+    Array.isArray(v)
+      ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim().slice(0, maxLen)).filter(Boolean).slice(0, maxItems)
+      : undefined;
+  const vRaw = proj.vitals && typeof proj.vitals === 'object' ? proj.vitals : {};
+  const cleanVitals = {
+    ...(safeOptNum(vRaw.food) !== undefined ? { food: safeOptNum(vRaw.food) } : {}),
+    ...(safeOptNum(vRaw.energy) !== undefined ? { energy: safeOptNum(vRaw.energy) } : {}),
+    ...(safeOptNum(vRaw.clean) !== undefined ? { clean: safeOptNum(vRaw.clean) } : {}),
+    ...(safeOptNum(vRaw.fun) !== undefined ? { fun: safeOptNum(vRaw.fun) } : {}),
+    ...(safeOptNum(vRaw.social) !== undefined ? { social: safeOptNum(vRaw.social) } : {}),
+  };
+  const thoughts = cleanStrList(proj.thoughts, 3, 80);
+  const wishlist = cleanStrList(proj.wishlist, 20, 40);
+  const publicDecor = Array.isArray(proj.publicDecor)
+    ? proj.publicDecor
+        .filter((x): x is { id: string; room: string; slot?: string; name?: string } => Boolean(x && typeof x === 'object'))
+        .slice(0, 24)
+        .map((x) => ({
+          id: safeStr(x.id, 64),
+          room: safeStr(x.room, 32),
+          ...(x.slot ? { slot: safeStr(x.slot, 32) } : {}),
+          ...(x.name ? { name: safeStr(x.name, 48) } : {}),
+        }))
+    : undefined;
+  const plannedRoute = proj.plannedRoute === null
+    ? null
+    : (proj.plannedRoute && typeof proj.plannedRoute === 'object'
+        ? {
+            ...(typeof proj.plannedRoute.toCity === 'string' ? { toCity: proj.plannedRoute.toCity.slice(0, 48) } : {}),
+            ...(typeof proj.plannedRoute.toCityId === 'string' ? { toCityId: proj.plannedRoute.toCityId.slice(0, 64) } : {}),
+            ...(typeof proj.plannedRoute.days === 'number' && Number.isFinite(proj.plannedRoute.days) ? { days: proj.plannedRoute.days } : {}),
+            ...(typeof proj.plannedRoute.transportMode === 'string' ? { transportMode: proj.plannedRoute.transportMode.slice(0, 32) } : {}),
+            ...(Array.isArray(proj.plannedRoute.userSpots)
+              ? { userSpots: proj.plannedRoute.userSpots.filter((s): s is string => typeof s === 'string').slice(0, 12).map((s) => s.slice(0, 40)) }
+              : {}),
+          }
+        : undefined);
+
+  return {
+    petId: safeStr(proj.petId, 64),
+    petName: safeStr(proj.petName, 32) || 'Coopanion',
+    updatedAtMs: safeNum(proj.updatedAtMs, Date.now()),
+    updatedAtLocal: safeStr(proj.updatedAtLocal, 48),
+    lifeCity: safeStr(proj.lifeCity, 32),
+    ...(proj.townId ? { townId: safeStr(proj.townId, 64) } : {}),
+    ...(proj.homeTier ? { homeTier: safeStr(proj.homeTier, 32) } : {}),
+    ...(publicDecor && publicDecor.length ? { publicDecor } : {}),
+    lifeWeather: safeStr(proj.lifeWeather, 32),
+    asleepUntil: safeStr(proj.asleepUntil, 48),
+    isSleeping: Boolean(proj.isSleeping),
+    cash: safeNum(proj.cash, 0),
+    ownCash: safeNum(proj.ownCash, 0),
+    allowanceCash: safeNum(proj.allowanceCash, 0),
+    vitals: cleanVitals,
+    activityLabel: safeStr(proj.activityLabel, 80) || '日常待机',
+    ...(proj.activityKind ? { activityKind: proj.activityKind } : {}),
+    ...(proj.activityId ? { activityId: safeStr(proj.activityId, 64) } : {}),
+    ...(proj.activityScene ? { activityScene: safeStr(proj.activityScene, 80) } : {}),
+    ...(proj.activityUntil ? { activityUntil: safeStr(proj.activityUntil, 48) } : {}),
+    ...(typeof proj.atHome === 'boolean' ? { atHome: proj.atHome } : {}),
+    journeyPhase: safeStr(proj.journeyPhase, 32),
+    journeyCity: safeStr(proj.journeyCity, 48),
+    journeyCityId: safeStr(proj.journeyCityId, 64),
+    hotelTier: safeStr(proj.hotelTier, 32),
+    journeyOnWay: safeStr(proj.journeyOnWay, 80),
+    journeySpent: Math.max(0, safeNum(proj.journeySpent, 0)),
+    pzDangerActive: Boolean(proj.pzDangerActive),
+    handoffQuietUntilMs: safeNum(proj.handoffQuietUntilMs, 0),
+    ttsSpeakingUntilMs: safeNum(proj.ttsSpeakingUntilMs, 0),
+    wakeTier: proj.wakeTier,
+    ...(proj.profileSummary ? { profileSummary: safeStr(proj.profileSummary, 200) } : {}),
+    ...(thoughts && thoughts.length ? { thoughts } : {}),
+    ...(wishlist && wishlist.length ? { wishlist } : {}),
+    ...(plannedRoute !== undefined ? { plannedRoute } : {}),
+  };
+}
+
 export interface CloudHubAuthRecord {
   schema: 1;
   hubUrl: string;
@@ -381,10 +467,11 @@ export class CloudDuoHubClient implements IDuoHubClient {
     proj: PetProjection,
     opts: { policy?: HubPolicyOptions; includeUnread?: boolean; unreadLimit?: number } = {},
   ): Promise<SyncPullResult> {
+    const cleanProj = sanitizeProjectionForCloud(proj);
     return cloudFetch<SyncPullResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/sync`, {
       token: this.token,
       body: {
-        projection: proj,
+        projection: cleanProj,
         ...(opts.policy ? { policy: opts.policy } : {}),
         includeUnread: opts.includeUnread ?? true,
         unreadLimit: opts.unreadLimit ?? 15,

@@ -86,6 +86,16 @@ export interface SharedDecorItem {
   ownerPetId?: string;
 }
 
+/** 原子公共装饰快照（契约 v2.4 P1-2：与采样时间、来源档代、租约、共享开关一体传递）。 */
+export interface SharedPublicDecorSnapshot {
+  items: SharedDecorItem[];
+  decorSampledAtMs: number;
+  sourceSaveId: string;
+  sourceSaveGen: number;
+  leaseId: string;
+  sharingEnabled: boolean;
+}
+
 export interface SharedLeaseRecord {
   leaseId: string;
   status: SharedLeaseStatus;
@@ -176,6 +186,8 @@ export interface DuoSharedLeaseTicket {
     dissolveReason?: string;
   } | null;
   partnerPublicDecor: SharedDecorItem[];
+  /** v2.4 原子公共装饰快照（含采样时间、来源档代、租约与共享态，schemaVersion 仍保持 1 向后兼容）。 */
+  partnerPublicDecorSnapshot?: SharedPublicDecorSnapshot;
   pendingTransfers: LeasePendingTransferView[];
 }
 
@@ -282,6 +294,11 @@ export function initSharedLeaseTables(db: DatabaseSync): void {
       updated_at_ms INTEGER NOT NULL
     );
   `);
+  addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN decor_sampled_at_ms INTEGER NOT NULL DEFAULT 0");
+  addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN source_save_id TEXT NOT NULL DEFAULT ''");
+  addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN source_save_gen INTEGER NOT NULL DEFAULT 0");
+  addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN lease_id TEXT NOT NULL DEFAULT ''");
+  addCol("ALTER TABLE shared_lease_public_decor ADD COLUMN sharing_enabled INTEGER NOT NULL DEFAULT 1");
 }
 
 export function writeDuoSharedLeaseTicket(dataDir: string, ticket: DuoSharedLeaseTicket): string {
@@ -389,13 +406,64 @@ export class SharedLeaseEngine {
     return nowMs - Number(p.updatedAtMs) <= SHARED_LEASE_ONLINE_WINDOW_MS;
   }
 
-  private getPeerDecor(petId: string): SharedDecorItem[] {
-    const row = this.db.prepare('SELECT decor_json FROM shared_lease_public_decor WHERE pet_id = ?').get(petId) as { decor_json?: string } | undefined;
-    if (row?.decor_json) {
-      try { return sanitizeDecorList(JSON.parse(row.decor_json)); } catch { /* ignore */ }
+  private getPeerDecorSnapshot(petId: string, activeLeaseId: string): SharedPublicDecorSnapshot {
+    const row = this.db
+      .prepare(
+        'SELECT decor_json, decor_sampled_at_ms, source_save_id, source_save_gen, lease_id, sharing_enabled FROM shared_lease_public_decor WHERE pet_id = ?',
+      )
+      .get(petId) as
+      | {
+          decor_json?: string;
+          decor_sampled_at_ms?: number;
+          source_save_id?: string;
+          source_save_gen?: number;
+          lease_id?: string;
+          sharing_enabled?: number;
+        }
+      | undefined;
+    if (row) {
+      const sharingEnabled = Number(row.sharing_enabled ?? 1) !== 0;
+      const sampledAtMs = Number(row.decor_sampled_at_ms ?? 0);
+      const rowLeaseId = String(row.lease_id || '');
+      const leaseMismatch = Boolean(rowLeaseId && activeLeaseId && rowLeaseId !== activeLeaseId);
+      // 关共享 / 缺采样 / 旧租约快照一律清空，原子快照才可被采信
+      if (!sharingEnabled || !Number.isFinite(sampledAtMs) || sampledAtMs <= 0 || leaseMismatch) {
+        return {
+          items: [],
+          decorSampledAtMs: 0,
+          sourceSaveId: String(row.source_save_id ?? ''),
+          sourceSaveGen: Number(row.source_save_gen ?? 0),
+          leaseId: activeLeaseId || rowLeaseId,
+          sharingEnabled: false,
+        };
+      }
+      let items: SharedDecorItem[] = [];
+      if (row.decor_json) {
+        try {
+          items = sanitizeDecorList(JSON.parse(row.decor_json));
+        } catch {
+          items = [];
+        }
+      }
+      return {
+        items,
+        decorSampledAtMs: sampledAtMs,
+        sourceSaveId: String(row.source_save_id ?? ''),
+        sourceSaveGen: Number(row.source_save_gen ?? 0),
+        leaseId: rowLeaseId || activeLeaseId,
+        sharingEnabled: true,
+      };
     }
     const p = this.getPeer(petId);
-    return p?.publicDecor ? sanitizeDecorList(p.publicDecor) : [];
+    const items = p?.publicDecor ? sanitizeDecorList(p.publicDecor) : [];
+    return {
+      items,
+      decorSampledAtMs: Number(p?.updatedAtMs ?? 0),
+      sourceSaveId: '',
+      sourceSaveGen: 0,
+      leaseId: activeLeaseId,
+      sharingEnabled: items.length > 0,
+    };
   }
 
   getLeaseById(leaseId: string): SharedLeaseRecord | null {
@@ -756,6 +824,11 @@ export class SharedLeaseEngine {
     transferReceipts?: unknown;
     rentShortfallRequests?: unknown;
     publicDecor?: unknown;
+    decorSampledAtMs?: number;
+    sourceSaveId?: string;
+    sourceSaveGen?: number;
+    leaseId?: string;
+    sharingEnabled?: boolean;
     heartbeatAtMs?: number;
     nowMs?: number;
   }): void {
@@ -763,13 +836,71 @@ export class SharedLeaseEngine {
     const petId = String(input.petId || '').trim();
     if (!petId) return;
 
-    // 记录公共区家具与心跳（单人单写）
-    const decor = sanitizeDecorList(input.publicDecor);
+    // 原子公共装饰快照（P1-2）：关共享显式清空废缓存；严格拒任何未来时间戳（0 秒宽限）！
     const hb = Number.isFinite(Number(input.heartbeatAtMs)) && Number(input.heartbeatAtMs) > 0 ? Number(input.heartbeatAtMs) : nowMs;
-    this.db.prepare(
-      `INSERT INTO shared_lease_public_decor (pet_id, decor_json, heartbeat_at_ms, updated_at_ms) VALUES (?, ?, ?, ?)
-       ON CONFLICT(pet_id) DO UPDATE SET decor_json = excluded.decor_json, heartbeat_at_ms = excluded.heartbeat_at_ms, updated_at_ms = excluded.updated_at_ms`,
-    ).run(petId, JSON.stringify(decor), hb, nowMs);
+    const sharingEnabled = input.sharingEnabled !== false;
+    const rawSampled = input.decorSampledAtMs !== undefined && Number.isFinite(Number(input.decorSampledAtMs))
+      ? Number(input.decorSampledAtMs)
+      : 0;
+    const isFutureSample = sharingEnabled && rawSampled > nowMs;
+    if (!sharingEnabled) {
+      this.db.prepare(
+        `INSERT INTO shared_lease_public_decor (
+          pet_id, decor_json, heartbeat_at_ms, updated_at_ms,
+          decor_sampled_at_ms, source_save_id, source_save_gen, lease_id, sharing_enabled
+        ) VALUES (?, '[]', ?, ?, 0, ?, ?, ?, 0)
+        ON CONFLICT(pet_id) DO UPDATE SET
+          decor_json = '[]',
+          heartbeat_at_ms = excluded.heartbeat_at_ms,
+          updated_at_ms = excluded.updated_at_ms,
+          decor_sampled_at_ms = 0,
+          source_save_id = excluded.source_save_id,
+          source_save_gen = excluded.source_save_gen,
+          lease_id = excluded.lease_id,
+          sharing_enabled = 0`,
+      ).run(
+        petId,
+        hb,
+        nowMs,
+        String(input.sourceSaveId ?? '').slice(0, 128),
+        Number.isInteger(Number(input.sourceSaveGen)) ? Number(input.sourceSaveGen) : 0,
+        String(input.leaseId ?? '').slice(0, 64),
+      );
+    } else if (!isFutureSample) {
+      const decor = sanitizeDecorList(input.publicDecor);
+      const sampledAtMs = Number.isFinite(rawSampled) && rawSampled >= 0 ? Math.floor(rawSampled) : nowMs;
+      this.db.prepare(
+        `INSERT INTO shared_lease_public_decor (
+          pet_id, decor_json, heartbeat_at_ms, updated_at_ms,
+          decor_sampled_at_ms, source_save_id, source_save_gen, lease_id, sharing_enabled
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+        ON CONFLICT(pet_id) DO UPDATE SET
+          decor_json = excluded.decor_json,
+          heartbeat_at_ms = excluded.heartbeat_at_ms,
+          updated_at_ms = excluded.updated_at_ms,
+          decor_sampled_at_ms = excluded.decor_sampled_at_ms,
+          source_save_id = excluded.source_save_id,
+          source_save_gen = excluded.source_save_gen,
+          lease_id = excluded.lease_id,
+          sharing_enabled = 1`,
+      ).run(
+        petId,
+        JSON.stringify(decor),
+        hb,
+        nowMs,
+        sampledAtMs,
+        String(input.sourceSaveId ?? '').slice(0, 128),
+        Number.isInteger(Number(input.sourceSaveGen)) ? Number(input.sourceSaveGen) : 0,
+        String(input.leaseId ?? '').slice(0, 64),
+      );
+    } else {
+      // 未来时间戳仅更新心跳，绝不采信非法装饰快照
+      this.db.prepare(
+        `INSERT INTO shared_lease_public_decor (pet_id, decor_json, heartbeat_at_ms, updated_at_ms, sharing_enabled)
+         VALUES (?, '[]', ?, ?, 0)
+         ON CONFLICT(pet_id) DO UPDATE SET heartbeat_at_ms = excluded.heartbeat_at_ms, updated_at_ms = excluded.updated_at_ms`,
+      ).run(petId, hb, nowMs);
+    }
 
     this.leaseTick(nowMs);
 
@@ -995,7 +1126,17 @@ export class SharedLeaseEngine {
       };
     }
 
-    const partnerDecor = l.status === 'ACTIVE' ? this.getPeerDecor(partnerPetId) : [];
+    const partnerDecorSnap: SharedPublicDecorSnapshot = l.status === 'ACTIVE'
+      ? this.getPeerDecorSnapshot(partnerPetId, l.leaseId)
+      : {
+          items: [],
+          decorSampledAtMs: 0,
+          sourceSaveId: '',
+          sourceSaveGen: 0,
+          leaseId: l.leaseId,
+          sharingEnabled: false,
+        };
+    const partnerDecor = partnerDecorSnap.sharingEnabled ? partnerDecorSnap.items : [];
     // 如果本机刚退租（l 是旧 DISSOLVED 约，但后来又新建了 DRAFTING 草案，getActiveOrPendingLease 会优先返回 DRAFTING -> activeLease=null，
     // 此时 life 应立即停止共享；pendingTransfers 仍带上旧退款指令以确保押金退回 —— 补充查询跨租约的本人待退押金）
     const extraRefunds = this.db.prepare(
@@ -1023,6 +1164,7 @@ export class SharedLeaseEngine {
       partnerName: String(partnerPeer?.petName ?? '合租搭子').trim() || '合租搭子',
       activeLease,
       partnerPublicDecor: partnerDecor,
+      partnerPublicDecorSnapshot: partnerDecorSnap,
       pendingTransfers: pending,
     };
   }
