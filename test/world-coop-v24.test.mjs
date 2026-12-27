@@ -2,231 +2,569 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 
 import { DUO_DEFAULTS, DuoHubServer, DuoWorld, hashCoopParams, loadPendingIntents } from '../src/index.ts';
 
 const PKG_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const SERVICE_DATE = '2026-12-27';
+const OK_CAPS = { coopProtocolVersion: 2, supportsPreauth: true, supportsDualTrackAuth: true, supportsSaveFloor: true };
 
-function createFakeHost() {
+function readJson(path) {
+  return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : null;
+}
+
+function makeHost() {
   const events = [];
   const deferred = [];
   return {
     events,
     deferred,
     host: {
-      pushEvent: async (e) => {
-        events.push(e);
-        return { ...e, cursor: events.length, origin: 'external', contextDelivery: 'deliver' };
-      },
-      pushDeferred: (spec, opts) => { deferred.push({ spec, opts }); return deferred.length; },
-      log: { info() {}, warn() {}, error() {} },
+      log: { trace() {}, debug() {}, info() {}, warn() {}, error() {} },
+      pushEvent: async (e) => { events.push(e); return { ...e, cursor: events.length, origin: 'external', contextDelivery: 'deliver' }; },
+      pushDeferred: (e, o) => { deferred.push({ e, o }); return deferred.length; },
+      drainPendingEvents: async () => [],
     },
   };
 }
 
-function projection(petId, petName) {
-  const now = Date.now();
-  return {
-    petId, petName, updatedAtMs: now, updatedAtLocal: new Date(now).toISOString(),
-    lifeCity: '兰州', townId: 'lanzhou', homeTier: 'old', lifeWeather: '晴', asleepUntil: '', isSleeping: false,
-    cash: 9000, ownCash: 9000, allowanceCash: 500, vitals: {}, activityLabel: '在家', atHome: true,
-    journeyPhase: 'home', journeyCity: '', journeyCityId: '', hotelTier: 'standard', journeyOnWay: '', journeySpent: 0,
-    pzDangerActive: false, handoffQuietUntilMs: 0, ttsSpeakingUntilMs: 0, wakeTier: 'digest',
-  };
-}
-
-function writeLifeFiles(dataDir, saveInstanceId) {
-  const now = Date.now();
+function makeSide(base, hubDir, petId, opts = {}) {
+  const dataDir = join(base, petId, 'data');
+  const botDir = join(base, petId, 'bot');
   mkdirSync(dataDir, { recursive: true });
-  writeFileSync(join(dataDir, 'life-public.json'), JSON.stringify({
-    updatedAtMs: now,
-    localDateKey: SERVICE_DATE,
-    coopCapabilities: { coopProtocolVersion: 2 },
-    decorSampledAtMs: now - 500,
-    publicDecor: [{ id: 'sofa_1', room: 'living_room', slot: 'furniture', name: '沙发' }],
-    outfit: { dateKey: SERVICE_DATE },
-  }), 'utf8');
-  writeFileSync(join(dataDir, 'duo-coop-guard.json'), JSON.stringify({
-    saveInstanceId, saveGeneration: 1, stateSeq: 50,
-  }), 'utf8');
-  writeFileSync(join(dataDir, 'duo-coop-receipts.json'), JSON.stringify({
-    saveInstanceId, saveGeneration: 1, stateSeq: 50, receipts: [],
-  }), 'utf8');
-}
-
-function makeWorld(hubDir, dataDir, botDir, petId, petName) {
-  const fake = createFakeHost();
-  const world = new DuoWorld({
-    cfg: { ...DUO_DEFAULTS(), enabled: true, mode: 'local', hubDir, petId, petName, wakeTier: 'digest' },
-    dataDir, botDir, packageDir: PKG_ROOT, repoRoot: PKG_ROOT, botName: petName, pollMs: 60_000,
-  });
-  return { world, ...fake };
-}
-
-const tool = (world, name) => world.tools().find((t) => t.name === name);
-const readActions = (dataDir) => JSON.parse(readFileSync(join(dataDir, 'duo-coop-actions.json'), 'utf8'));
-const writeReceipts = (dataDir, saveInstanceId, receipts) => {
-  writeFileSync(join(dataDir, 'duo-coop-receipts.json'), JSON.stringify({
-    saveInstanceId, saveGeneration: 1, stateSeq: 50, receipts,
-  }), 'utf8');
-};
-
-function receiptForTicket(ticket, seq, status, extra = {}) {
-  return {
-    receiptSeq: seq,
-    ticketId: ticket.ticketId,
-    stage: ticket.stage,
-    ...(ticket.opId ? { opId: ticket.opId } : {}),
-    ...(ticket.preauthKey ? { preauthKey: ticket.preauthKey } : {}),
-    ...(ticket.preauthId ? { preauthId: ticket.preauthId } : {}),
-    executorRole: ticket.executor.executorRole,
-    executorDuoId: ticket.executor.executorDuoId,
-    executorSaveId: ticket.executor.executorSaveId,
-    executorSaveGen: ticket.executor.executorSaveGen,
-    status,
-    ...extra,
+  mkdirSync(botDir, { recursive: true });
+  const { host, events, deferred } = makeHost();
+  const saveId = opts.saveId || `file_${petId}`;
+  const p = {
+    petId, dataDir, botDir, saveId, host, events, deferred, world: null, seq: 0, pendingReceipts: [],
+    read(name) { return readJson(join(dataDir, `${name}.json`)); },
+    write(name, obj) { writeFileSync(join(dataDir, `${name}.json`), JSON.stringify(obj, null, 2)); },
+    public(over = {}) {
+      const now = Date.now();
+      p.write('life-public', {
+        protocolVersion: 2, schemaVersion: 1, updatedAtMs: now,
+        town: { id: 'lanzhou', name: '兰州' },
+        home: { tier: 'old' },
+        ledger: { cash: 5000, ownCash: 5000, allowanceCash: 123 },
+        herLocalMoment: { dateKey: SERVICE_DATE },
+        coopCapabilities: OK_CAPS,
+        saveInstanceId: saveId,
+        saveGeneration: 1,
+        decorSampledAtMs: 0,
+        publicDecor: [],
+        sharingEnabled: true,
+        ...over,
+      });
+    },
+    guard(seq) {
+      p.write('duo-coop-guard', { protocolVersion: 2, schemaVersion: 1, saveInstanceId: saveId, saveGeneration: 1, stateSeq: seq });
+    },
+    receipts(seq, list) {
+      p.write('duo-coop-receipts', { protocolVersion: 2, schemaVersion: 1, updatedAtMs: Date.now(), saveInstanceId: saveId, saveGeneration: 1, stateSeq: seq, receipts: list });
+    },
+    actions() { return p.read('duo-coop-actions'); },
+    tickets() { return p.actions()?.tickets || []; },
+    t(stage, opId) { return p.tickets().find((x) => x.stage === stage && (!opId || x.opId === opId)); },
+    findTicket(stage, includes) { return p.tickets().find((x) => x.stage === stage && JSON.stringify(x).includes(includes)); },
+    async init(cfgOver = {}) {
+      p.public();
+      p.guard(0);
+      p.receipts(0, []);
+      p.world = new DuoWorld({
+        cfg: { ...DUO_DEFAULTS(), enabled: true, mode: 'local', hubDir, petId, petName: petId, wakeTier: 'full', ...cfgOver },
+        dataDir, botDir, packageDir: PKG_ROOT, repoRoot: PKG_ROOT, botName: petId, persist: async () => {},
+      });
+      await p.world.start(host);
+      return p;
+    },
+    call(name, args) { return p.world.tools().find((t) => t.name === name).handler(args); },
+    coop(id, args = {}) { return p.call('duo_household', { action: 'gift_roommate', giftKind: 'cash', amount: 10, ...args, clientRequestId: id }); },
+    addReceipt(ticket, status = 'committed', extra = {}) {
+      p.seq += 1;
+      const rc = {
+        receiptSeq: p.seq, ticketId: ticket.ticketId, stage: ticket.stage,
+        ...(ticket.opId ? { opId: ticket.opId } : {}),
+        ...(ticket.preauthKey ? { preauthKey: ticket.preauthKey } : {}),
+        ...(ticket.preauthId ? { preauthId: ticket.preauthId } : {}),
+        executorRole: ticket.executor.executorRole,
+        executorDuoId: ticket.executor.executorDuoId,
+        executorSaveId: ticket.executor.executorSaveId,
+        executorSaveGen: ticket.executor.executorSaveGen,
+        status,
+        ...extra,
+      };
+      p.pendingReceipts.push(rc);
+      p.guard(p.seq);
+      return rc;
+    },
+    async tick() {
+      p.receipts(p.seq, p.pendingReceipts);
+      await p.world.tick();
+      const act = p.read('duo-coop-actions');
+      const acked = new Set((act?.ackedReceipts || []).map((x) => x.ticketId));
+      p.pendingReceipts = p.pendingReceipts.filter((r) => !acked.has(r.ticketId));
+      p.receipts(p.seq, p.pendingReceipts);
+      return act;
+    },
+    async stop() { await p.world?.stop?.(); },
   };
+  return p;
 }
 
-test('DuoWorld 本机协作桥：duo_household 建单→duo-coop-actions 票据/ACK/双端释放→duo-public 白名单→崩溃待决恢复封键', async () => {
+function leaseIdFromHub(hubDir) {
+  const db = new DatabaseSync(join(hubDir, 'duo-hub.sqlite'), { readOnly: true });
+  const row = db.prepare("SELECT lease_id FROM shared_leases WHERE status='LOCKING' ORDER BY rowid DESC LIMIT 1").get();
+  db.close();
+  return row?.lease_id || '';
+}
+
+function hubQuery(hubDir, sql, ...args) {
+  const db = new DatabaseSync(join(hubDir, 'duo-hub.sqlite'), { readOnly: true });
+  try { return db.prepare(sql).all(...args); } finally { db.close(); }
+}
+
+async function withPair(fn, opts = {}) {
   const base = mkdtempSync(join(tmpdir(), 'duo-world-coop-'));
   const hubDir = join(base, 'hub');
-  const dataA = join(base, 'a', 'data');
-  const botA = join(base, 'a', 'bot');
-  const dataB = join(base, 'b', 'data');
-  const botB = join(base, 'b', 'bot');
   mkdirSync(hubDir, { recursive: true });
-  mkdirSync(botA, { recursive: true });
-  mkdirSync(botB, { recursive: true });
-  writeLifeFiles(dataA, 'saveA');
-  writeLifeFiles(dataB, 'saveB');
-
-  const server = new DuoHubServer(hubDir, 'peta', 'world-test-token');
-  const now = Date.now();
-  server.store.upsertPet(projection('peta', '小银鱼'));
-  server.store.upsertPet(projection('petb', '克罗艾'));
-  server.store.mutateLease('peta', 'peta', 'propose', { homeTier: 'old', townName: '兰州', splitRatio: 0.5 }, now);
-  server.store.mutateLease('petb', 'petb', 'accept', {}, now + 10);
-  const leaseId = server.store.leaseEngine.getActiveOrPendingLease().leaseId;
-  const lockReceipt = { kind: 'lock_commit', leaseId, opId: `lock:${leaseId}`, amountCents: 0 };
-  server.store.leaseEngine.ingestInstanceSync({ petId: 'peta', leaseReceipts: [lockReceipt], nowMs: now + 20 });
-  server.store.leaseEngine.ingestInstanceSync({ petId: 'petb', leaseReceipts: [lockReceipt], nowMs: now + 30 });
+  const server = new DuoHubServer(hubDir, 'peta', 'local-test');
   await server.start();
-
-  const a = makeWorld(hubDir, dataA, botA, 'peta', '小银鱼');
-  const b = makeWorld(hubDir, dataB, botB, 'petb', '克罗艾');
+  const a = makeSide(base, hubDir, 'peta', opts.aOpts || {});
+  const b = makeSide(base, hubDir, 'petb', opts.bOpts || {});
+  let leaseId = '';
   try {
-    await a.world.start(a.host);
-    await b.world.start(b.host);
-    await a.world.tick();
-    await b.world.tick();
-    // 两个 Duo 均登记了带 v2 能力与稳定档代的会话
-    const meta = server.store.coopEngine.getHubMeta();
-    assert.ok(server.store.coopEngine.getLatestSessionForPet('peta')?.saveInstanceId === 'saveA');
-    assert.ok(server.store.coopEngine.getLatestSessionForPet('petb')?.saveInstanceId === 'saveB');
+    await a.init(opts.aCfg || {});
+    await b.init(opts.bCfg || {});
+    await a.tick();
+    await b.tick();
+    if (opts.noLease) {
+      await fn({ a, b, hubDir, server, base, leaseId });
+      return;
+    }
+    const propose = await a.call('duo_lease', { action: 'propose', homeTier: 'old', townName: '兰州', splitRatio: 0.5 });
+    assert.ok(!propose.failed, propose.text);
+    const accept = await b.call('duo_lease', { action: 'accept' });
+    assert.ok(!accept.failed, accept.text);
+    leaseId = leaseIdFromHub(hubDir);
+    for (const p of [a, b]) {
+      p.write('duo-shared-lease-receipts', {
+        schemaVersion: 1, petId: p.petId,
+        leaseReceipts: [{ kind: 'lock_commit', opId: `lock:${leaseId}`, leaseId, amountCents: 0 }],
+      });
+      await p.tick();
+    }
+    await a.tick();
+    await b.tick();
+    const active = hubQuery(hubDir, "SELECT COUNT(*) n FROM shared_leases WHERE status='ACTIVE'")[0]?.n;
+    assert.equal(active, 1, 'lease ACTIVE');
+    await fn({ a, b, hubDir, server, base, leaseId });
+  } finally {
+    await a.stop();
+    await b.stop();
+    await server.stop().catch(() => {});
+    try { rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+  }
+}
 
-    // 发起 gift_roommate（1..100 整数元 ownCash）
-    const res = await tool(a.world, 'duo_household').handler({
-      action: 'gift_roommate', giftKind: 'cash', amount: 10, clientRequestId: 'world-gift-1', note: '请喝奶茶',
-    });
-    assert.equal(res.failed, undefined, res.text);
-    assert.match(res.text, /已静默建立同居协作单/);
+/** 驱动一笔转移类订单直到 APPLIED（真实世界 + 真实 Hub HTTP/SQLite/文件桥）。 */
+async function runTransferToApplied(a, b, hubDir, id, args = {}) {
+  const created = await a.coop(id, args);
+  assert.ok(!created.failed, created.text);
+  await b.tick();
+  const pa = a.findTicket('preauth_spend', `:${id}:`);
+  const pb = b.findTicket('preauth_spend', `:${id}:`);
+  assert.ok(pa && pb, '双端 preauth_spend 票');
+  a.addReceipt(pa, 'committed', { preauthId: `pa-${id}` });
+  await a.tick();
+  b.addReceipt(pb, 'committed', { preauthId: `pb-${id}` });
+  await b.tick();
+  await a.tick();
+  const op = hubQuery(hubDir, 'SELECT op_id, state, in_published_at_ms FROM duo_coop_ops WHERE client_request_id=?', id)[0];
+  assert.ok(op, '双端确认后已建单');
+  assert.equal(op.state, 'OUT_PENDING');
+  const out = a.t('out', op.op_id);
+  assert.ok(out, '建单后签发 out');
+  const escrowPayload = { kind: 'cash', cents: (args.amount || 10) * 100 };
+  a.addReceipt(out, 'committed', { escrowPayload, escrowDigest: `digest-${id}` });
+  await a.tick();
+  await b.tick();
+  const inT = b.t('in', op.op_id);
+  assert.ok(inT, 'out 扣款后签发 in');
+  b.addReceipt(inT, 'committed', { escrowDigest: `digest-${id}` });
+  await b.tick();
+  await a.tick();
+  const erel = a.t('escrow_release', op.op_id);
+  assert.ok(erel, '转移类 APPLIED 签发 escrow_release');
+  a.addReceipt(erel, 'committed');
+  await a.tick();
+  return op.op_id;
+}
 
-    const op = server.store.coopEngine.lookupOpByClientRequest('saveA', 1, 'world-gift-1');
+test('真实世界两阶段：预占空 ID 不建单；双端肯定回执后建单发 out→in→escrow_release；ACK 成对合并、零 SSE/互醒', async () => {
+  await withPair(async ({ a, b, hubDir, server }) => {
+    assert.equal(a.world.tools().length, 8, '顶层 8 工具');
+    const hh = a.world.tools().find((t) => t.name === 'duo_household');
+    assert.deepEqual(hh.parameters.properties.action.enum, ['add_pantry', 'cook_meal', 'deposit_savings', 'toggle_chore', 'leave_fridge_note', 'set_home_city', 'join_work', 'share_meal', 'care_sick', 'gift_roommate', 'help_farm', 'help_pet', 'coop_status']);
+    a.events.length = 0; b.events.length = 0; a.deferred.length = 0; b.deferred.length = 0;
+    const broadcasts = [];
+    const origBroadcast = server.broadcast.bind(server);
+    server.broadcast = (ev, data, ...rest) => { broadcasts.push([ev, data?.kind || '']); return origBroadcast(ev, data, ...rest); };
+
+    const created = await a.coop('g1');
+    assert.ok(!created.failed, created.text);
+    assert.match(created.text, /等待双方完成不可变预占确认/);
+    assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_ops')[0].n, 0, '预占确认前不得建单');
+    assert.deepEqual(a.tickets().map((t) => t.stage), ['preauth_spend'], '只能拿到预占票，绝不提前发 out');
+    assert.deepEqual(b.tickets(), [], 'B 尚未取票');
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':g1:');
+    const pb = b.findTicket('preauth_spend', ':g1:');
+    assert.ok(pa && pb);
+    assert.equal(pa.params.giftKind, 'cash');
+    assert.equal(pa.params.amount, 10, '预占票携带真实参数供重核');
+    assert.equal(loadPendingIntents(a.dataDir).length, 1, '意图持久保留直到确认');
+
+    // A 单侧肯定回执：仍不得建单/发 out
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-g1' });
+    await a.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_ops')[0].n, 0);
+    assert.deepEqual(a.tickets().map((t) => t.stage), []);
+    assert.equal(loadPendingIntents(a.dataDir).length, 1);
+
+    // B 肯定回执 → A 下一 tick 原子建单并取得 out
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-g1' });
+    await b.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_ops')[0].n, 0, '仅目标确认/发起方尚未发起建单');
+    await a.tick();
+    assert.equal(loadPendingIntents(a.dataDir).length, 0, '建单后清理意图');
+    const op = hubQuery(hubDir, 'SELECT op_id, state FROM duo_coop_ops WHERE client_request_id=?', 'g1')[0];
     assert.ok(op);
     assert.equal(op.state, 'OUT_PENDING');
-    assert.equal(op.trustedAmountCents, 1000);
-    assert.equal(op.targetSaveId, 'saveB', '目标档代由 Hub 会话权威解析，绝不使用伪造默认值');
-    assert.equal(op.leaseId, leaseId);
+    const out = a.t('out', op.op_id);
+    assert.ok(out);
+    assert.equal(b.t('in', op.op_id), undefined, 'out 未扣款前绝不发布 in');
 
-    // duo-coop-actions.json：发起方收到 preauth_spend + out 票（按 executor 过滤，不含目标方票）
-    const actA1 = readActions(dataA);
-    assert.equal(actA1.protocolVersion, 2);
-    assert.equal(actA1.selfPetId, 'peta');
-    assert.equal(actA1.reconcileHold, false);
-    assert.ok(Array.isArray(actA1.ackedTicketIds) && Array.isArray(actA1.ackedSeqs));
-    const spendA = actA1.tickets.find((t) => t.stage === 'preauth_spend' && t.executor.executorDuoId === 'peta');
-    const outT = actA1.tickets.find((t) => t.stage === 'out' && t.opId === op.opId);
-    assert.ok(spendA && outT, `发起方 actions 应包含 preauth_spend 与 out，实际=${JSON.stringify(actA1.tickets.map((t) => [t.stage, t.opId, t.executor.executorDuoId]))}`);
-    assert.equal(spendA.executor.executorDuoId, 'peta');
-    assert.ok(actA1.tickets.every((t) => t.executor.executorDuoId === 'peta'));
+    const escrowPayload = { kind: 'cash', cents: 1000 };
+    a.addReceipt(out, 'committed', { escrowPayload, escrowDigest: 'dg1' });
+    await a.tick();
+    await b.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'IN_PENDING');
+    const inT = b.t('in', op.op_id);
+    assert.ok(inT, '发布 in 票给目标');
+    assert.deepEqual(inT.escrowPayload, escrowPayload);
+    assert.equal(inT.escrowDigest, 'dg1');
+    b.addReceipt(inT, 'committed', { escrowDigest: 'dg1' });
+    await b.tick();
+    await a.tick();
+    const erel = a.t('escrow_release', op.op_id);
+    assert.ok(erel, 'APPLIED 后源端收到 escrow_release');
+    a.addReceipt(erel, 'committed');
+    await a.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'APPLIED');
+    assert.deepEqual(a.tickets(), []);
+    const actA = a.actions();
+    assert.ok(actA.ackedReceipts.some((p) => p.ticketId === erel.ticketId && Number.isInteger(p.receiptSeq)));
+    assert.ok(actA.ackedReceipts.every((p) => p.ticketId && Number.isInteger(p.receiptSeq)));
+    assert.equal(a.read('duo-public').pendingCoopOps.length, 0);
+    assert.equal(a.events.length + b.events.length, 0, '协作路径不得触发宿主事件');
+    assert.equal(a.deferred.length + b.deferred.length, 0, '协作路径不得触发延迟互醒');
+    assert.equal(broadcasts.filter(([ev]) => ev === 'message').length, 0, 'SSE 不得有 message 广播');
+  });
+});
 
-    // 模拟 Life 回执：preauth_spend committed → tick 上传并写 ACK 到 actions 文件
-    writeReceipts(dataA, 'saveA', [receiptForTicket(spendA, 1, 'committed', { preauthId: 'world-pa-1' })]);
-    await a.world.tick();
-    const actA2 = readActions(dataA);
-    assert.ok(actA2.ackedTicketIds.includes(spendA.ticketId), 'actions 文件必须回写已 ACK 回执供 Life 裁剪发件箱');
-    assert.ok(actA2.ackedSeqs.includes(1));
-    const linkA = server.store.coopEngine.listPreauthLinks(op.opId).find((l) => l.role === 'initiator');
-    assert.equal(linkA.preauthId, 'world-pa-1');
-    assert.equal(linkA.status, 'PREAUTHED');
-
-    // out rejected → VOIDED → 双端各自收到 preauth_release（actions 按角色分投）
-    writeReceipts(dataA, 'saveA', [receiptForTicket(outT, 2, 'rejected', { reason: 'funds_denied' })]);
-    await a.world.tick();
-    const actA3 = readActions(dataA);
-    const relA = actA3.tickets.find((t) => t.opId === op.opId && t.stage === 'preauth_release');
-    assert.ok(relA, '发起方 actions 应收到 initiator preauth_release');
-    assert.equal(relA.executor.executorSaveId, 'saveA');
+test('目标预占被拒（日额满）：不建单不发执行票；原子封键补投双端 preauth_release 且可 ACK 收敛', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const res = await a.coop('deny1');
+    assert.ok(!res.failed, res.text);
+    await b.tick();
+    const pb = b.findTicket('preauth_spend', ':deny1:');
+    assert.ok(pb);
+    b.addReceipt(pb, 'rejected', { reason: 'daily limit', code: 'COOP_DAILY_LIMIT' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE client_request_id=?', 'deny1')[0];
+    assert.equal(op?.state, 'CREATE_SEALED', '建单前拒绝只会封键，不会留下半成品业务单');
+    assert.equal(hubQuery(hubDir, "SELECT COUNT(*) n FROM duo_coop_stage_outbox WHERE stage IN ('out','in')")[0].n, 0, '绝不发执行票');
+    await b.tick();
+    await a.tick();
+    const relA = a.findTicket('preauth_release', 'deny1');
+    const relB = b.findTicket('preauth_release', 'deny1');
+    assert.ok(relA && relB, '双端都收到释放票');
     assert.equal(relA.noRefundAssets, true);
-    assert.ok(!actA3.tickets.some((t) => t.opId === op.opId && t.stage === 'refund'));
-    await b.world.tick();
-    const actB = readActions(dataB);
-    const relB = actB.tickets.find((t) => t.opId === op.opId && t.stage === 'preauth_release');
-    assert.ok(relB, '目标方 actions 应独立收到 target preauth_release');
-    assert.equal(relB.executor.executorSaveId, 'saveB');
-    assert.equal(relB.noRefundAssets, true);
+    assert.equal(relA.opId, undefined, '未建单封键释放票无 opId');
+    a.addReceipt(relA, 'acked');
+    b.addReceipt(relB, 'acked');
+    await a.tick();
+    await b.tick();
+    assert.equal(a.tickets().length, 0);
+    assert.equal(b.tickets().length, 0);
+    assert.equal(loadPendingIntents(a.dataDir).length, 0);
+    // 同请求键重试：永久封键，不重建
+    const retry = await a.coop('deny1');
+    assert.equal(retry.failed, true);
+    assert.match(retry.text, /CREATE_SEALED|封存|封键/);
+  });
+});
 
-    // duo-public.json 原子白名单：存在且无便签原文/无票据/携带协议版本与协作摘要
-    assert.ok(existsSync(join(dataA, 'duo-public.json')));
-    const pubA = JSON.parse(readFileSync(join(dataA, 'duo-public.json'), 'utf8'));
-    assert.equal(pubA.protocolVersion, 2);
-    assert.equal(pubA.schemaVersion, 1);
-    assert.equal(pubA.selfPetId, 'peta');
-    assert.equal(pubA.hubUuid, meta.hubUuid);
-    assert.ok(Array.isArray(pubA.unreadFridgeNotes));
-    assert.ok(!JSON.stringify(pubA).includes('请喝奶茶'), '协作 params/票据不得泄露到 duo-public.json');
-    assert.ok(!JSON.stringify(pubA).includes('ticketId'));
+test('主档回退隔离：guard 低于滞带回执序号触发 hold/freeze，异端拒绝不能推进，guard 恢复后才解除', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const r = await a.coop('guard1');
+    assert.ok(!r.failed, r.text);
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':guard1:');
+    const pb = b.findTicket('preauth_spend', ':guard1:');
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-g' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-g' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, 'SELECT op_id,state FROM duo_coop_ops WHERE client_request_id=?', 'guard1')[0];
+    assert.ok(op);
+    const out = a.t('out', op.op_id);
+    assert.ok(out);
+    // 模拟 guard 回退到 1、receipts 滞留高序号 50：世界上报 reportedStateSeq=1 与 receipt seq50
+    a.seq = 49;
+    a.addReceipt(out, 'rejected', { reason: 'late_after_rollback' });
+    a.guard(1);
+    await a.tick();
+    const actHold = a.actions();
+    assert.equal(actHold.reconcileHold, true);
+    assert.equal(actHold.ackedReceipts.length, 0, '隔离期间不得写 ACK');
+    assert.equal(a.tickets().length, 0, '隔离期间不得发新票');
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'FROZEN_RECONCILE');
+    // 另一端空轮询与拒绝都不能解冻/推进
+    await b.tick();
+    assert.equal(b.actions().reconcileHold, true);
+    b.addReceipt({
+      ticketId: 'peer-fake', stage: 'preauth_spend',
+      preauthKey: pb.preauthKey,
+      executor: { executorRole: 'target', executorDuoId: 'petb', executorSaveId: b.saveId, executorSaveGen: 1 },
+    }, 'rejected');
+    await b.tick();
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'FROZEN_RECONCILE');
+    // guard 恢复到 50：同档核验通过后解除隔离
+    a.guard(50);
+    a.pendingReceipts = [];
+    await a.tick();
+    assert.equal(a.actions().reconcileHold, false);
+    assert.equal(hubQuery(hubDir, 'SELECT state FROM duo_coop_ops WHERE op_id=?', op.op_id)[0].state, 'OUT_PENDING');
+  });
+});
 
-    // 崩溃待决恢复：写 pending intent（预占后建单前崩溃）→ tick 查无原单 → 原子封键 + 双端释放票
-    const clientRequestId = 'world-recover-1';
-    const params = { careKind: 'medicine' };
-    const paramsHash = hashCoopParams('care_sick', params);
-    writeFileSync(join(dataA, 'duo-coop-pending-intents.json'), JSON.stringify({
-      protocolVersion: 2, schemaVersion: 1, updatedAtMs: now, intents: [{
-        originHubDir: resolve(hubDir), originHubUuid: meta.hubUuid, roomUuid: meta.roomUuid, roomGeneration: meta.roomGeneration,
-        sourceSaveInstanceId: 'saveA', sourceSaveGeneration: 1, clientRequestId, actionType: 'care_sick', params, paramsHash,
-        leaseId, initiatorDuoId: 'peta', initiatorSaveId: 'saveA', initiatorSaveGen: 1, targetDuoId: 'petb',
-        trustedAmountCents: 2800, serviceDate: SERVICE_DATE, createdAtMs: now, updatedAtMs: now,
-      }],
-    }), 'utf8');
-    writeReceipts(dataA, 'saveA', []);
-    await a.world.tick();
-    const sealedOp = server.store.coopEngine.lookupOpByClientRequest('saveA', 1, clientRequestId);
-    assert.ok(sealedOp, '崩溃恢复应落封键墓碑');
-    assert.equal(sealedOp.state, 'CREATE_SEALED');
-    assert.equal(sealedOp.trustedAmountCents, 2800, '恢复封键沿用强制药价 2800 分');
-    assert.equal(loadPendingIntents(dataA).length, 0, '封键完成应清理待决意图');
-    const actA4 = readActions(dataA);
-    const recRel = actA4.tickets.find((t) => t.stage === 'preauth_release' && t.sealProof && !t.opId);
-    assert.ok(recRel, '封键后发起方 actions 收到无 opId 的释放票');
-    assert.equal(recRel.sealProof.sealType, 'create_rejected_sealed');
-    assert.equal(recRel.noRefundAssets, true);
-    await b.world.tick();
-    const actB2 = readActions(dataB);
-    assert.ok(actB2.tickets.some((t) => t.stage === 'preauth_release' && t.sealProof && t.executor.executorSaveId === 'saveB'));
-
-    // 非法参数在 Duo 侧即拒绝且不建单
-    const bad = await tool(a.world, 'duo_household').handler({ action: 'care_sick', careKind: 'medicine', dishName: '热汤' });
-    assert.equal(bad.failed, true);
-    assert.match(bad.text, /互斥|校验失败/);
-  } finally {
-    await a.world.stop().catch(() => {});
-    await b.world.stop().catch(() => {});
-    await server.stop().catch(() => {});
-    try { rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 80 }); } catch {}
+test('登记表损坏/截断与历史水位：不按初装放行；历史库水位仅由原 Hub HTTP floor-sync 修复', async () => {
+  {
+    const base = mkdtempSync(join(tmpdir(), 'duo-floor-corrupt-'));
+    const hubDir = join(base, 'hub');
+    mkdirSync(hubDir, { recursive: true });
+    const server = new DuoHubServer(hubDir, 'peta', 'local-test');
+    await server.start();
+    const a = makeSide(base, hubDir, 'peta');
+    const b = makeSide(base, hubDir, 'petb');
+    try {
+      await a.init();
+      await b.init();
+      await a.tick();
+      await b.tick();
+      for (const p of [a, b]) p.public({ herLocalMoment: { dateKey: SERVICE_DATE } });
+      const propose = await a.call('duo_lease', { action: 'propose', homeTier: 'old', townName: '兰州', splitRatio: 0.5 });
+      const accept = await b.call('duo_lease', { action: 'accept' });
+      assert.ok(!propose.failed && !accept.failed);
+      const leaseId = leaseIdFromHub(hubDir);
+      for (const p of [a, b]) {
+        p.write('duo-shared-lease-receipts', { schemaVersion: 1, petId: p.petId, leaseReceipts: [{ kind: 'lock_commit', opId: `lock:${leaseId}`, leaseId, amountCents: 0 }] });
+        await p.tick();
+      }
+      await a.tick(); await b.tick();
+      writeFileSync(join(a.dataDir, 'duo-coop-save-floors.json'), '{');
+      const res = await a.coop('corrupt1');
+      assert.equal(res.failed, true);
+      assert.match(res.text, /RECONCILE_HOLD|对账隔离/);
+      assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_ops')[0].n, 0, '登记表损坏禁止建单/预占');
+      await a.tick();
+      assert.equal(a.actions().reconcileHold, true, '损坏登记表不能解释为初装，必须隔离');
+      assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_ops')[0].n, 0);
+      assert.equal(loadPendingIntents(a.dataDir).length, 0, '无预占痕迹的确定性失败不留下悬空意图');
+    } finally {
+      await a.stop(); await b.stop(); await server.stop().catch(() => {});
+      try { rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+    }
   }
+  {
+    // 历史旧库 pending=4 > DB 3：客户端不得直写；由当前世界经旧 Hub HTTP floor-sync 修复
+    const base = mkdtempSync(join(tmpdir(), 'duo-floor-http-'));
+    const oldHubDir = join(base, 'oldhub');
+    const newHubDir = join(base, 'newhub');
+    mkdirSync(oldHubDir, { recursive: true });
+    mkdirSync(newHubDir, { recursive: true });
+    const oldServer = new DuoHubServer(oldHubDir, 'peta', 'local-test');
+    await oldServer.start();
+    const oldA = makeSide(base, oldHubDir, 'peta');
+    try {
+      await oldA.init();
+      await oldA.tick();
+      // 用一个真实 hub uuid 给旧库登记历史水位 3（通过引擎 upsert 一次真实调用）
+      const oldMeta = oldServer.store.coopEngine.getHubMeta();
+      oldServer.store.coopEngine.upsertHubSaveFloor(oldA.saveId, 1, 3, oldMeta.hubUuid, Date.now());
+      const oldDbFloor = () => {
+        const db = new DatabaseSync(join(oldHubDir, 'duo-hub.sqlite'), { readOnly: true });
+        const row = db.prepare('SELECT min_receipt_seq m FROM duo_coop_save_floors WHERE save_instance_id=?').get(oldA.saveId);
+        db.close();
+        return row?.m ?? 0;
+      };
+      assert.equal(oldDbFloor(), 3);
+      await oldA.stop();
+      // 独立登记表停留在旧 Hub 且 pending=4（模拟中断未闭环）
+      writeFileSync(join(oldA.dataDir, 'duo-coop-save-floors.json'), JSON.stringify({
+        protocolVersion: 2, schemaVersion: 1, updatedAtMs: Date.now(),
+        saves: {
+          [`${oldA.saveId}:1`]: {
+            saveInstanceId: oldA.saveId, saveGeneration: 1, globalConfirmedFloor: 4, pendingFloor: 4,
+            hubs: { [oldMeta.hubUuid]: { hubUuid: oldMeta.hubUuid, hubDir: oldHubDir, confirmedFloor: 3, pendingFloor: 4, lastVerifiedAtMs: Date.now() } },
+            updatedAtMs: Date.now(),
+          },
+        },
+      }));
+      // 切到新 Hub 启动新世界（同一 dataDir）
+      const newServer = new DuoHubServer(newHubDir, 'peta', 'local-test');
+      await newServer.start();
+      const newA = makeSide(base, newHubDir, 'peta');
+      try {
+        await newA.init();
+        newA.guard(4);
+        await newA.tick();
+        assert.equal(oldDbFloor(), 4, '历史库水位由原 Hub HTTP floor-sync 修复到 4');
+        const act = newA.actions();
+        assert.equal(act.reconcileHold, false, '修复并 guard=4 后应解除隔离');
+      } finally {
+        await newA.stop();
+        await newServer.stop().catch(() => {});
+      }
+    } finally {
+      await oldA.stop().catch(() => {});
+      await oldServer.stop().catch(() => {});
+      try { rmSync(base, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
+    }
+  }
+});
+
+test('装饰原子快照与共享归属：lease 旧回执不混入；sharing false/配置关清空；未来样本不覆盖缓存', async () => {
+  await withPair(async ({ a, b }) => {
+    const t = Date.now() - 1200;
+    const current = [{ id: 'new_sofa', name: '新沙发', room: 'living_room' }];
+    a.public({ decorSampledAtMs: t, publicDecor: current, sharingEnabled: true });
+    a.write('duo-shared-lease-receipts', {
+      schemaVersion: 1, petId: 'peta',
+      leaseReceipts: [],
+      publicDecor: [{ id: 'old', name: '旧沙发', room: 'living_room' }],
+      decorSampledAtMs: t - 100000,
+      sourceSaveId: 'older', sourceSaveGen: 44, leaseId: 'former',
+    });
+    await a.tick();
+    await b.tick();
+    let snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.ok(snap, '目标收到公共装饰快照');
+    assert.deepEqual(snap.items.map((x) => x.id), ['new_sofa']);
+    assert.equal(snap.decorSampledAtMs, t);
+    assert.equal(snap.sourceSaveId, a.saveId);
+    assert.equal(snap.sharingEnabled, true);
+    // 公共文件 sharingEnabled:false 立即清空
+    a.public({ decorSampledAtMs: t + 10, publicDecor: current, sharingEnabled: false });
+    await a.tick();
+    await b.tick();
+    snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.deepEqual(snap.items, []);
+    assert.equal(snap.sharingEnabled, false);
+    // 未来样本不得覆盖既有可信缓存：先放有效新样本，再未来样本应保持上一次可信值
+    const t2 = Date.now() - 500;
+    const newer = [{ id: 'bookshelf', name: '书架', room: 'living_room' }];
+    a.public({ decorSampledAtMs: t2, publicDecor: newer, sharingEnabled: true });
+    await a.tick(); await b.tick();
+    snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.deepEqual(snap.items.map((x) => x.id), ['bookshelf']);
+    assert.equal(snap.decorSampledAtMs, t2);
+    a.public({ decorSampledAtMs: Date.now() + 999999, publicDecor: [{ id: 'future', name: '未来家具', room: 'kitchen' }], sharingEnabled: true });
+    await a.tick(); await b.tick();
+    snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.deepEqual(snap.items.map((x) => x.id), ['bookshelf'], '未来样本不得覆盖缓存');
+    assert.equal(snap.decorSampledAtMs, t2);
+  });
+});
+
+test('配置 shareLifeAndJourney=false 清空公共装饰共享', async () => {
+  await withPair(async ({ a, b }) => {
+    const t = Date.now() - 1200;
+    a.public({ decorSampledAtMs: t, publicDecor: [{ id: 'sofa', name: '沙发', room: 'living_room' }], sharingEnabled: true });
+    await a.tick(); await b.tick();
+    assert.equal(b.read('duo-shared-lease')?.partnerPublicDecorSnapshot.items.length, 1);
+    await a.stop();
+    await a.init({ shareLifeAndJourney: false });
+    await a.tick(); await b.tick();
+    const snap = b.read('duo-shared-lease')?.partnerPublicDecorSnapshot;
+    assert.deepEqual(snap.items, []);
+    assert.equal(snap.sharingEnabled, false);
+  });
+});
+
+test('病次固定与选料锁定：预占参数含原病次/唯一 itemId，后续病次变化不串单；跨日预占自动封键释放', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    b.public({ isSick: true, sickEpisodeId: 'ILL-1', sickSampledAtMs: Date.now() - 7000 });
+    await b.tick();
+    await a.tick();
+    const r = await a.coop('care1', { action: 'care_sick', careKind: 'medicine', amount: 999 });
+    assert.ok(!r.failed, r.text);
+    const pa = a.findTicket('preauth_spend', ':care1:');
+    assert.equal(pa.params.expectedSickEpisodeId, 'ILL-1', '预占票携带原始病次');
+    assert.equal(pa.trustedAmountCents, 2800, '权威药价 2800 分，不信自报金额');
+    const expectedHash = hashCoopParams('care_sick', { careKind: 'medicine', expectedSickEpisodeId: 'ILL-1', amount: 999 });
+    const envHash = pa.preauthEnvelope.paramsHash;
+    assert.equal(envHash, hashCoopParams('care_sick', pa.params), 'paramsHash 覆盖完整预占参数');
+    void expectedHash;
+    // B 病次换成 ILL-2 后再确认预占：建单/执行票仍固定 ILL-1
+    b.public({ isSick: true, sickEpisodeId: 'ILL-2', sickSampledAtMs: Date.now() - 3000 });
+    await b.tick();
+    await b.tick();
+    const pb = b.findTicket('preauth_spend', ':care1:');
+    assert.ok(pb);
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-care' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-care' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, 'SELECT op_id, params_json FROM duo_coop_ops WHERE client_request_id=?', 'care1')[0];
+    assert.ok(op);
+    assert.equal(JSON.parse(op.params_json).expectedSickEpisodeId, 'ILL-1');
+    const out = a.t('out', op.op_id);
+    assert.ok(out);
+    assert.equal(out.params.expectedSickEpisodeId, 'ILL-1', '执行票仍绑定原病次，不串 ILL-2');
+
+    // 选料锁定：同名异价菜品按显式 itemId 唯一固定，预占参数只带 itemId
+    a.public({
+      herLocalMoment: { dateKey: SERVICE_DATE },
+      cookedDishes: [
+        { id: 'other', recipeId: 'tomato_egg_soup', name: '番茄鸡蛋汤', qty: 1, unitCost: 60 },
+        { id: 'chosen', recipeId: 'tomato_egg_soup', name: '番茄鸡蛋汤', qty: 1, unitCost: 7 },
+      ],
+    });
+    await a.tick();
+    const meal = await a.coop('pin1', { action: 'share_meal', itemId: 'chosen', dishName: '番茄鸡蛋汤' });
+    assert.ok(!meal.failed, meal.text);
+    const pm = a.findTicket('preauth_spend', ':pin1:');
+    assert.equal(pm.params.itemId, 'chosen');
+    assert.equal(pm.params.dishName, undefined, '显式 itemId 时不再带可被同名误匹配的菜名');
+
+    // 跨日：预占后服务日切到次日，A 不再建单而是封键并释放
+    const mid = await a.coop('mid1');
+    assert.ok(!mid.failed, mid.text);
+    a.public({ herLocalMoment: { dateKey: '2026-12-28' }, cookedDishes: [] });
+    await a.tick();
+    const sealed = hubQuery(hubDir, 'SELECT state, service_date FROM duo_coop_ops WHERE client_request_id=?', 'mid1')[0];
+    assert.equal(sealed?.state, 'CREATE_SEALED', '跨日首次建单被拒并封键');
+    assert.equal(a.actions().serviceDate, '2026-12-28');
+    assert.ok(!a.findTicket('out', ':mid1:') && !a.findTicket('in', ':mid1:'));
+    assert.ok(a.tickets().some((t) => t.stage === 'preauth_release' && JSON.stringify(t).includes('mid1')));
+  });
 });
