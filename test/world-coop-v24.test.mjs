@@ -678,3 +678,180 @@ test('第三轮真实入口：家具快照来源/租约不一致时不发布旧�
     assert.equal(snap.leaseId, '', '旧物绝不关联当前租约');
   });
 });
+
+test('第四轮真实入口：查单不明后同键重试保留原发起时点/意图，Hub 票据与建单沿用以首次记录时间', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const client = a.world.localClient;
+    const origPrepare = client.coopPreparePreauth.bind(client);
+    const origLookup = client.coopLookup.bind(client);
+    let drop = true;
+    client.coopPreparePreauth = async (...args) => {
+      if (drop) throw new Error('simulated unsent prepare');
+      return origPrepare(...args);
+    };
+    client.coopLookup = async (...args) => {
+      if (drop) throw new Error('simulated lookup interruption');
+      return origLookup(...args);
+    };
+    const first = await a.coop('ur1');
+    assert.equal(first.failed, true);
+    assert.match(first.text, /状态待核|暂停/);
+    const t0 = loadPendingIntents(a.dataDir)[0];
+    assert.ok(t0?.createdAtMs > 0);
+    assert.equal(t0.attempts, 1);
+    assert.equal(t0.uncertain, true);
+    assert.equal(hubQuery(hubDir, 'SELECT COUNT(*) n FROM duo_coop_preauth_links')[0].n, 0, '首发未到 Hub');
+    await new Promise((r) => setTimeout(r, 25));
+    drop = false;
+    const retry = await a.coop('ur1');
+    assert.ok(!retry.failed, retry.text);
+    const t1 = loadPendingIntents(a.dataDir)[0];
+    assert.equal(t1.createdAtMs, t0.createdAtMs, '同键重试不改首次发起时点');
+    assert.ok(t1.updatedAtMs > t0.updatedAtMs, '更新时间为本次投递时点');
+    assert.equal(t1.attempts, 2);
+    assert.ok(t1.lastAttemptAtMs > t0.createdAtMs);
+    assert.deepEqual(t1.params, t0.params);
+    assert.equal(t1.paramsHash, t0.paramsHash);
+    assert.equal(t1.trustedAmountCents, t0.trustedAmountCents);
+    assert.equal(t1.serviceDate, t0.serviceDate);
+    assert.equal(t1.leaseId, t0.leaseId);
+    assert.equal(t1.actionType, t0.actionType);
+    assert.equal(t1.uncertain, false);
+    const hubLink = hubQuery(hubDir, "SELECT created_at_ms FROM duo_coop_preauth_links WHERE client_request_id='ur1'")[0];
+    assert.equal(hubLink.created_at_ms, t0.createdAtMs, '预占映射落首次发起时点');
+    const outboxRows = hubQuery(hubDir, "SELECT created_at_ms, payload_json FROM duo_coop_stage_outbox WHERE stage='preauth_spend'");
+    assert.equal(outboxRows.length, 2);
+    for (const r of outboxRows) {
+      assert.equal(r.created_at_ms, t0.createdAtMs, 'Hub 票据行时间为首次发起时点');
+      assert.equal(JSON.parse(r.payload_json).createdAtMs, t0.createdAtMs, '票据载荷 createdAtMs 为首次发起时点');
+    }
+    const pa = a.findTicket('preauth_spend', ':ur1:');
+    await b.tick();
+    const pb = b.findTicket('preauth_spend', ':ur1:');
+    assert.ok(pa && pb);
+    assert.equal(pa.createdAtMs, t0.createdAtMs);
+    assert.equal(pb.createdAtMs, t0.createdAtMs);
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-ur1' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-ur1' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, "SELECT op_id, state, created_at_ms, updated_at_ms FROM duo_coop_ops WHERE client_request_id='ur1'")[0];
+    assert.ok(op);
+    assert.equal(op.state, 'OUT_PENDING');
+    assert.equal(op.created_at_ms, t0.createdAtMs, '建单创建时间沿用首次发起时点');
+    assert.ok(op.updated_at_ms > t0.createdAtMs);
+    const out = a.t('out', op.op_id);
+    assert.ok(out, '建单后签发 out');
+    assert.equal(out.createdAtMs, t0.createdAtMs);
+    assert.equal(loadPendingIntents(a.dataDir).length, 0);
+  });
+});
+
+test('第四轮真实入口：已有预占票未回执时同键重复调用不改原意图时间/字段与票据，仅增投递元数据', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const first = await a.coop('dw1');
+    assert.ok(!first.failed, first.text);
+    const t0 = loadPendingIntents(a.dataDir)[0];
+    assert.equal(t0.attempts, 1);
+    const before = hubQuery(hubDir, "SELECT created_at_ms, payload_json FROM duo_coop_stage_outbox WHERE stage='preauth_spend' ORDER BY rowid");
+    assert.equal(before.length, 2);
+    await new Promise((r) => setTimeout(r, 25));
+    const second = await a.coop('dw1');
+    assert.ok(!second.failed, second.text);
+    assert.match(second.text, /已登记|等待双方/);
+    const t1 = loadPendingIntents(a.dataDir)[0];
+    assert.equal(t1.createdAtMs, t0.createdAtMs, '已有票未回执重复调用不改原时间');
+    assert.deepEqual(t1.params, t0.params);
+    assert.equal(t1.serviceDate, t0.serviceDate);
+    assert.equal(t1.leaseId, t0.leaseId);
+    assert.equal(t1.targetDuoId, t0.targetDuoId);
+    assert.equal(t1.attempts, 2);
+    assert.ok(t1.lastAttemptAtMs > t0.createdAtMs);
+    const after = hubQuery(hubDir, "SELECT created_at_ms, payload_json FROM duo_coop_stage_outbox WHERE stage='preauth_spend' ORDER BY rowid");
+    assert.deepEqual(after, before, '已有预占票内容/时间不变');
+    const hubLink = hubQuery(hubDir, "SELECT created_at_ms FROM duo_coop_preauth_links WHERE client_request_id='dw1' ORDER BY role");
+    assert.equal(hubLink.length, 2);
+    for (const r of hubLink) assert.equal(r.created_at_ms, t0.createdAtMs);
+    // 异参重试仍冲突且不写投递元数据/不改原意图
+    const conflict = await a.coop('dw1', { amount: 11 });
+    assert.equal(conflict.failed, true);
+    assert.match(conflict.text, /冲突|不同/);
+    const t2 = loadPendingIntents(a.dataDir)[0];
+    assert.equal(t2.createdAtMs, t0.createdAtMs);
+    assert.equal(t2.attempts, 2);
+    assert.deepEqual(t2.params, t0.params);
+    await b.tick();
+    const pa = a.findTicket('preauth_spend', ':dw1:');
+    const pb = b.findTicket('preauth_spend', ':dw1:');
+    assert.equal(pa.createdAtMs, t0.createdAtMs);
+    assert.equal(pb.createdAtMs, t0.createdAtMs);
+    a.addReceipt(pa, 'committed', { preauthId: 'pa-dw1' });
+    await a.tick();
+    b.addReceipt(pb, 'committed', { preauthId: 'pb-dw1' });
+    await b.tick();
+    await a.tick();
+    const op = hubQuery(hubDir, "SELECT op_id, state, created_at_ms FROM duo_coop_ops WHERE client_request_id='dw1'")[0];
+    assert.ok(op);
+    assert.equal(op.state, 'OUT_PENDING');
+    assert.equal(op.created_at_ms, t0.createdAtMs);
+  });
+});
+
+test('第四轮真实入口：查单不明期间换新租约后同键重试不得转成新租约授权，按原意图封键释额', async () => {
+  await withPair(async ({ a, b, hubDir }) => {
+    const client = a.world.localClient;
+    const origPrepare = client.coopPreparePreauth.bind(client);
+    const origLookup = client.coopLookup.bind(client);
+    let drop = true;
+    client.coopPreparePreauth = async (...args) => {
+      if (drop) throw new Error('simulated unsent prepare');
+      return origPrepare(...args);
+    };
+    client.coopLookup = async (...args) => {
+      if (drop) throw new Error('simulated lookup interruption');
+      return origLookup(...args);
+    };
+    const first = await a.coop('lease1');
+    assert.equal(first.failed, true);
+    const t0 = loadPendingIntents(a.dataDir)[0];
+    assert.ok(t0?.createdAtMs > 0);
+    const oldLeaseId = t0.leaseId;
+    assert.ok(oldLeaseId);
+    // 旧租约退租后重新建立新租约（换租）
+    await b.call('duo_lease', { action: 'dissolve' });
+    await a.tick();
+    await b.tick();
+    const propose = await a.call('duo_lease', { action: 'propose', homeTier: 'old', townName: '兰州', splitRatio: 0.5 });
+    assert.ok(!propose.failed, propose.text);
+    const accept = await b.call('duo_lease', { action: 'accept' });
+    assert.ok(!accept.failed, accept.text);
+    const newLeaseId = leaseIdFromHub(hubDir);
+    assert.ok(newLeaseId && newLeaseId !== oldLeaseId, '已换新租约');
+    for (const side of [a, b]) {
+      side.write('duo-shared-lease-receipts', {
+        schemaVersion: 1, petId: side.petId,
+        leaseReceipts: [{ kind: 'lock_commit', opId: `lock:${newLeaseId}`, leaseId: newLeaseId, amountCents: 0 }],
+      });
+      await side.tick();
+    }
+    await a.tick();
+    await b.tick();
+    assert.equal(hubQuery(hubDir, "SELECT COUNT(*) n FROM shared_leases WHERE status='ACTIVE' AND lease_id=?", newLeaseId)[0].n, 1);
+    await new Promise((r) => setTimeout(r, 25));
+    drop = false;
+    const retry = await a.coop('lease1');
+    assert.equal(retry.failed, true);
+    assert.match(retry.text, /封存|CREATE_SEALED|冲突|释放/);
+    const op = hubQuery(hubDir, "SELECT state, lease_id, created_at_ms FROM duo_coop_ops WHERE client_request_id='lease1'")[0];
+    assert.equal(op?.state, 'CREATE_SEALED', '换租后旧请求按原意图封键，绝不按新租约建单');
+    assert.equal(op.created_at_ms, t0.createdAtMs, '封键单创建时间仍为首次发起时点');
+    assert.equal(hubQuery(hubDir, "SELECT COUNT(*) n FROM duo_coop_ops WHERE state IN ('OUT_PENDING','IN_PENDING','APPLIED')")[0].n, 0);
+    assert.ok(!a.findTicket('out', ':lease1:') && !a.findTicket('in', ':lease1:'));
+    await a.tick();
+    await b.tick();
+    assert.equal(loadPendingIntents(a.dataDir).length, 0, '封键后不残留待决意图');
+    assert.ok(a.tickets().some((t) => t.stage === 'preauth_release'), '旧预占进入释放');
+    assert.ok(b.tickets().some((t) => t.stage === 'preauth_release'));
+  });
+});

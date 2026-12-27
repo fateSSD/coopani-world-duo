@@ -136,6 +136,13 @@ export function hashCoopParams(actionType: string, params: Record<string, unknow
     .slice(0, 32);
 }
 
+/** 首次发起时点仅用于原发起事实与票据 createdAtMs；绝不用于租约/鲜度/截止等当前时间校验。 */
+function normalizeOriginCreatedAtMs(raw: unknown, nowMs: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return nowMs;
+  return Math.min(Math.max(1, Math.floor(n)), nowMs);
+}
+
 export function buildPreauthKey(parts: {
   originHubUuid: string;
   sourceSaveInstanceId: string;
@@ -343,6 +350,9 @@ export interface CoopPendingIntent {
   /** 状态未知待核：暂停自动推进，等待用户以同键重试或核对 */
   uncertain?: boolean;
   lastError?: string;
+  /** 仅可写投递元数据：同键重试次数 / 最近一次尝试投递时点（不改变 createdAtMs 与原意图） */
+  attempts?: number;
+  lastAttemptAtMs?: number;
   preauthId?: string;
   targetPreauthId?: string;
   /** v2.4：建单前/崩溃恢复所需完整不可变信封元数据 */
@@ -485,6 +495,8 @@ export interface CoopCreateRequest {
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   reportedStateSeq?: number;
   externalDailyUsage?: CoopDailyUsageEntry[];
+  /** 可信首次发起时点（仅 Duo World 从首次持久意图写入；Hub 仅用于原发起事实与票据 createdAtMs，不作租约/鲜度/截止校验） */
+  originCreatedAtMs?: number;
   nowMs?: number;
 }
 
@@ -501,6 +513,8 @@ export interface CoopPreparePreauthRequest {
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   reportedStateSeq?: number;
   externalDailyUsage?: CoopDailyUsageEntry[];
+  /** 可信首次发起时点（仅 Duo World 写入；Hub 不得回写/覆盖已有记录） */
+  originCreatedAtMs?: number;
   nowMs?: number;
 }
 
@@ -543,6 +557,8 @@ export interface CoopSealCreateRequest {
   reason?: string;
   legacyFloorCheck?: LegacyHubFloorCheckInput;
   reportedStateSeq?: number;
+  /** 可信首次发起时点（仅 Duo World 从首次持久意图写入；仅落封键单 created_at_ms，不参与任何时效校验） */
+  originCreatedAtMs?: number;
   nowMs?: number;
 }
 
@@ -1295,8 +1311,32 @@ export function upsertPendingIntent(dataDir: string, intent: CoopPendingIntent):
       x.sourceSaveGeneration === intent.sourceSaveGeneration &&
       x.clientRequestId === intent.clientRequestId,
   );
-  if (idx >= 0) list[idx] = { ...list[idx], ...intent };
-  else list.push(intent);
+  if (idx >= 0) {
+    const prev = list[idx]!;
+    const merged: Record<string, unknown> = { ...prev, ...intent };
+    // 首次持久记录起不可改写原发起事实：只允许补齐空字段，绝不覆盖已落库值
+    const locked: Array<keyof CoopPendingIntent> = [
+      'createdAtMs', 'originHubUuid', 'originHubDir', 'roomUuid', 'roomGeneration',
+      'sourceSaveInstanceId', 'sourceSaveGeneration', 'clientRequestId',
+      'actionType', 'params', 'paramsHash', 'trustedAmountCents', 'serviceDate',
+      'leaseId', 'initiatorDuoId', 'initiatorSaveId', 'initiatorSaveGen',
+      'targetDuoId', 'targetSaveId', 'targetSaveGen', 'preauthId', 'targetPreauthId',
+    ];
+    for (const k of locked) {
+      const pv = (prev as unknown as Record<string, unknown>)[k];
+      const hasPrev = pv !== undefined && pv !== null && pv !== '';
+      if (hasPrev) merged[k as string] = pv;
+      else if ((intent as unknown as Record<string, unknown>)[k] === undefined) delete merged[k as string];
+    }
+    for (const k of Object.keys(merged)) {
+      if (merged[k] === undefined) delete merged[k];
+    }
+    list[idx] = merged as unknown as CoopPendingIntent;
+  } else {
+    const clean: Record<string, unknown> = { ...intent };
+    for (const k of Object.keys(clean)) if (clean[k] === undefined) delete clean[k];
+    list.push(clean as unknown as CoopPendingIntent);
+  }
   savePendingIntents(dataDir, list.slice(-200));
 }
 
@@ -2794,7 +2834,7 @@ export class DuoCoopEngine {
         preauthId: String(row.preauth_id || ''),
         preauthEnvelope: env,
         deadlineMs: op.inDeadlineMs,
-        createdAtMs: nowMs,
+        createdAtMs: op.createdAtMs || nowMs,
       };
       this.enqueueStageTicketInTx(ticket);
       return ticket;
@@ -2833,7 +2873,7 @@ export class DuoCoopEngine {
       preauthId: String(row.preauth_id || ''),
       preauthEnvelope: env,
       deadlineMs: op.outDeadlineMs,
-      createdAtMs: nowMs,
+      createdAtMs: op.createdAtMs || nowMs,
     };
     this.enqueueStageTicketInTx(ticket);
     return ticket;
@@ -3039,6 +3079,7 @@ export class DuoCoopEngine {
    */
   preparePreauth(session: CoopHubSession, req: CoopPreparePreauthRequest): CoopPreparePreauthResult {
     const nowMs = req.nowMs ?? Date.now();
+    const originCreatedAtMs = normalizeOriginCreatedAtMs(req.originCreatedAtMs, nowMs);
     const clientRequestId = String(req.clientRequestId || '').trim();
     if (!clientRequestId || clientRequestId.length > 80) {
       throw new CoopError('COOP_INVALID_REQUEST_ID', 'clientRequestId 必填且不超过 80 字。', 400);
@@ -3219,7 +3260,7 @@ export class DuoCoopEngine {
               envelope: env,
               params,
               preauthId: slots[role].preauthId,
-              createdAtMs: nowMs,
+              createdAtMs: originCreatedAtMs,
             }));
           }
           continue;
@@ -3246,7 +3287,7 @@ export class DuoCoopEngine {
             role === 'initiator' ? initiatorSave.saveId : targetSave.saveId,
             role === 'initiator' ? initiatorSave.saveGen : targetSave.saveGen,
             JSON.stringify(env),
-            nowMs,
+            originCreatedAtMs,
             nowMs,
           );
         tickets.push(this.ensurePreauthSpendTicketInTx({
@@ -3254,7 +3295,7 @@ export class DuoCoopEngine {
           preauthKey: slots[role].preauthKey,
           envelope: env,
           params,
-          createdAtMs: nowMs,
+          createdAtMs: originCreatedAtMs,
         }));
       }
       return {
@@ -3275,6 +3316,7 @@ export class DuoCoopEngine {
     tickets: CoopStageTicket[];
   } {
     const nowMs = req.nowMs ?? Date.now();
+    const originCreatedAtMs = normalizeOriginCreatedAtMs(req.originCreatedAtMs, nowMs);
     const clientRequestId = String(req.clientRequestId || '').trim();
     if (!clientRequestId || clientRequestId.length > 80) {
       throw new CoopError('COOP_INVALID_REQUEST_ID', 'clientRequestId 必填且不超过 80 字。', 400);
@@ -3587,7 +3629,7 @@ export class DuoCoopEngine {
           inPublishedAtMs,
           outDeadlineMs,
           inDeadlineMs,
-          nowMs,
+          originCreatedAtMs,
           nowMs,
         );
 
@@ -3654,7 +3696,7 @@ export class DuoCoopEngine {
             execGen,
             JSON.stringify(env),
             nextStatus,
-            nowMs,
+            originCreatedAtMs,
             nowMs,
           );
         // 把已有 preauth_spend 票绑定到本单，冻结隔离时可按 opId 一并拦截
@@ -3662,7 +3704,7 @@ export class DuoCoopEngine {
           .prepare("UPDATE duo_coop_stage_outbox SET op_id = ? WHERE stage = 'preauth_spend' AND preauth_key = ? AND op_id IS NULL")
           .run(opId, preauthKey);
         if (nextStatus !== 'PREAUTHED') {
-          // 预占票 createdAtMs 早于 out/in 票，保证文件桥投递顺序为先预占后执行
+          // 补发预占票同样沿用首次发起时点
           this.ensurePreauthSpendTicketInTx({
             role,
             preauthKey,
@@ -3670,7 +3712,7 @@ export class DuoCoopEngine {
             params,
             preauthId: preauthId || undefined,
             opId,
-            createdAtMs: Math.max(0, nowMs - 1),
+            createdAtMs: originCreatedAtMs,
           });
         }
         boundLinks[role] = { preauthKey, preauthId, envelope: env, status: nextStatus };
@@ -3835,7 +3877,7 @@ export class DuoCoopEngine {
           req.trustedAmountCents,
           req.reason || 'create_rejected_sealed',
           JSON.stringify(sealProof),
-          nowMs,
+          normalizeOriginCreatedAtMs(req.originCreatedAtMs, nowMs),
           nowMs,
         );
 

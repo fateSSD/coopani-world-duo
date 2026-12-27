@@ -2681,6 +2681,7 @@ export class DuoWorld implements World {
         nowMs,
       }),
       reportedStateSeq: localMeta.stateSeq,
+      originCreatedAtMs: intent.createdAtMs,
       nowMs,
     };
   }
@@ -2752,6 +2753,28 @@ export class DuoWorld implements World {
         targetPreauthId: tLink.preauthId || intent.targetPreauthId || '',
         updatedAtMs: nowMs,
       };
+      const driftPair = (a: unknown, b: unknown) => a !== undefined && a !== null && a !== '' && b !== undefined && b !== null && b !== '' && a !== b;
+      const immutableDrift = driftPair(intent.leaseId, enriched.leaseId)
+        || driftPair(intent.targetSaveId, enriched.targetSaveId)
+        || driftPair(intent.targetSaveGen, enriched.targetSaveGen)
+        || driftPair(intent.initiatorDuoId, enriched.initiatorDuoId)
+        || driftPair(intent.initiatorSaveId, enriched.initiatorSaveId)
+        || driftPair(intent.initiatorSaveGen, enriched.initiatorSaveGen)
+        || driftPair(intent.trustedAmountCents, enriched.trustedAmountCents)
+        || driftPair(intent.serviceDate, enriched.serviceDate)
+        || driftPair(intent.preauthId, enriched.preauthId)
+        || driftPair(intent.targetPreauthId, enriched.targetPreauthId);
+      if (immutableDrift) {
+        // 首次持久记录的原租约/档代/金额/服务日/预占身份不得被重试或新预占改写：按 Hub 当前原信封封键释额
+        try {
+          const sealed = await client.coopSealCreate(
+            sessionToken,
+            this.buildSealFromLinks(enriched, iLink, tLink, localMeta, nowMs, 'immutable_origin_drift_before_create'),
+          );
+          if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
+        } catch { /* keep intent for retry */ }
+        continue;
+      }
       if (
         intent.targetSaveId !== enriched.targetSaveId
         || intent.targetSaveGen !== enriched.targetSaveGen
@@ -2872,6 +2895,7 @@ export class DuoWorld implements World {
           legacyFloorCheck,
           reportedStateSeq: localMeta.stateSeq,
           externalDailyUsage: loadDailyUsage(this.opts.dataDir),
+          originCreatedAtMs: intent.createdAtMs,
           nowMs,
         });
         if (res?.op) {
@@ -3082,6 +3106,7 @@ export class DuoWorld implements World {
         initiatorPreauthId,
         targetPreauthId,
         reason: 'pending_intent_recovery_seal',
+        originCreatedAtMs: intent.createdAtMs,
         nowMs,
       });
 
@@ -3133,6 +3158,7 @@ export class DuoWorld implements World {
             initiatorSaveGen: intent.initiatorSaveGen ?? intent.sourceSaveGeneration,
             targetDuoId: intent.targetDuoId,
             ...(intent.trustedAmountCents !== undefined ? { trustedAmountCents: intent.trustedAmountCents } : {}),
+            originCreatedAtMs: intent.createdAtMs,
             nowMs,
           });
           if (prepared?.existingOp) {
@@ -3894,6 +3920,16 @@ export class DuoWorld implements World {
           clientRequestId,
         }
       : null;
+    // 先查原意图：同键重试只更新投递元数据（attempts/lastAttemptAtMs），绝不改写首次发起时点与不可变字段
+    const priorIntent = intentKey
+      ? loadPendingIntents(this.opts.dataDir).find((x) =>
+          x.originHubUuid === intentKey.originHubUuid
+          && x.sourceSaveInstanceId === intentKey.sourceSaveInstanceId
+          && x.sourceSaveGeneration === intentKey.sourceSaveGeneration
+          && x.clientRequestId === intentKey.clientRequestId) ?? null
+      : null;
+    const originCreatedAtMs = priorIntent?.createdAtMs ?? nowMs;
+    const attemptNo = priorIntent ? (Number(priorIntent.attempts) || 1) + 1 : 1;
     const baseIntent = hubMeta && intentKey
       ? {
           originHubDir: currentHubDir,
@@ -3913,24 +3949,20 @@ export class DuoWorld implements World {
           targetDuoId,
           trustedAmountCents,
           serviceDate: lifeMeta.serviceDate,
-          createdAtMs: nowMs,
+          createdAtMs: originCreatedAtMs,
           updatedAtMs: nowMs,
+          attempts: attemptNo,
+          lastAttemptAtMs: nowMs,
         }
       : null;
     // 建单前持久化待决来源意图（严禁使用构造期重算的 instanceId），同时标记在途请求防正常 tick 误封键
     const inflightKey = intentKey ? this.intentInflightKey(intentKey) : '';
-    const priorIntent = intentKey
-      ? loadPendingIntents(this.opts.dataDir).find((x) =>
-          x.originHubUuid === intentKey.originHubUuid
-          && x.sourceSaveInstanceId === intentKey.sourceSaveInstanceId
-          && x.sourceSaveGeneration === intentKey.sourceSaveGeneration
-          && x.clientRequestId === intentKey.clientRequestId) ?? null
-      : null;
     if (priorIntent && (
       priorIntent.paramsHash !== paramsHash
       || priorIntent.actionType !== coopAction
       || priorIntent.targetDuoId !== targetDuoId
       || priorIntent.serviceDate !== lifeMeta.serviceDate
+      || (priorIntent.trustedAmountCents !== undefined && trustedAmountCents !== undefined && priorIntent.trustedAmountCents !== trustedAmountCents)
     )) {
       // 同请求键异参/异参与方：保持原意图与原预占，直接向用户返回冲突
       return {
@@ -3942,6 +3974,8 @@ export class DuoWorld implements World {
       if (priorIntent) {
         upsertPendingIntent(this.opts.dataDir, {
           ...priorIntent,
+          attempts: attemptNo,
+          lastAttemptAtMs: nowMs,
           uncertain: false,
           lastError: undefined,
           updatedAtMs: nowMs,
@@ -3975,6 +4009,8 @@ export class DuoWorld implements World {
         legacyFloorCheck,
         reportedStateSeq: lifeMeta.stateSeq,
         externalDailyUsage,
+        // 原发起时点仅用于首建事实/票据时间，不参与 Hub 的租约/鲜度/截止校验（那些仍用 nowMs）
+        originCreatedAtMs,
         nowMs,
       });
       if (prepared.existingOp) {
@@ -4011,6 +4047,9 @@ export class DuoWorld implements World {
           preauthId: prepared.initiator.preauthId || '',
           targetPreauthId: prepared.target.preauthId || '',
           ...(priorIntent?.createAttemptedAtMs ? { createAttemptedAtMs: priorIntent.createAttemptedAtMs } : {}),
+          createdAtMs: originCreatedAtMs,
+          attempts: attemptNo,
+          lastAttemptAtMs: nowMs,
           uncertain: false,
           lastError: undefined,
           updatedAtMs: nowMs,

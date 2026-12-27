@@ -20,6 +20,8 @@ import {
   loadSaveFloorsFile,
   probeAndMergeLegacySaveFloors,
   stageSaveFloorPending,
+  upsertPendingIntent,
+  loadPendingIntents,
   withSqliteBusyRetry,
   writeDuoCoopActionsFile,
   writeDuoPublicFile,
@@ -1013,5 +1015,126 @@ test('第三轮回归：对端同步上报的外部日额占用入库并对另�
     }
   } finally {
     env.close();
+  }
+});
+
+test('第四轮回归：意图首记锁定不可改写字段；originCreatedAtMs 仅用于首建票据/映射/单时间且非法值夹紧', () => {
+  const env = makeEnv();
+  const dir = mkdtempSync(join(tmpdir(), 'duo-intent-lock-'));
+  try {
+    const hash = hashCoopParams('gift_roommate', { giftKind: 'cash', amount: 10 });
+    const base = {
+      originHubUuid: 'hub-1', originHubDir: dir, roomUuid: 'room-1', roomGeneration: 3,
+      sourceSaveInstanceId: 'saveA', sourceSaveGeneration: 1, clientRequestId: 'req-lock',
+      actionType: 'gift_roommate', params: { giftKind: 'cash', amount: 10 },
+      paramsHash: hash, leaseId: 'lease-orig', initiatorDuoId: 'pa', initiatorSaveId: 'saveA', initiatorSaveGen: 1,
+      targetDuoId: 'pb', trustedAmountCents: 1000, serviceDate: SERVICE_DATE,
+      createdAtMs: 1_700_000_000_000, updatedAtMs: 1_700_000_000_000,
+      attempts: 1, lastAttemptAtMs: 1_700_000_000_000,
+    };
+    upsertPendingIntent(dir, base);
+    upsertPendingIntent(dir, {
+      ...base,
+      actionType: 'share_meal', params: { giftKind: 'cash', amount: 99 }, paramsHash: 'forged', trustedAmountCents: 9900,
+      leaseId: 'lease-new', initiatorDuoId: 'px', targetDuoId: 'px', targetSaveId: 'saveX', targetSaveGen: 9,
+      serviceDate: '2026-12-28', createdAtMs: 1_800_000_000_000, updatedAtMs: 1_800_000_000_000,
+      attempts: 2, lastAttemptAtMs: 1_800_000_000_000, lastError: 'retry',
+    });
+    let list = loadPendingIntents(dir);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].createdAtMs, 1_700_000_000_000, '首次发起时点锁定');
+    assert.deepEqual(list[0].params, { giftKind: 'cash', amount: 10 });
+    assert.equal(list[0].paramsHash, hash);
+    assert.equal(list[0].trustedAmountCents, 1000);
+    assert.equal(list[0].leaseId, 'lease-orig');
+    assert.equal(list[0].initiatorDuoId, 'pa');
+    assert.equal(list[0].targetDuoId, 'pb');
+    assert.equal(list[0].serviceDate, SERVICE_DATE);
+    assert.equal(list[0].actionType, 'gift_roommate');
+    assert.equal(list[0].attempts, 2, '投递元数据可更新');
+    assert.equal(list[0].lastAttemptAtMs, 1_800_000_000_000);
+    // 空字段允许补齐（targetSaveId 原先未落库），已落库字段不允许改写
+    assert.equal(list[0].targetSaveId, 'saveX', '空字段首次补齐允许');
+    upsertPendingIntent(dir, { ...base, targetSaveId: 'saveB', targetSaveGen: 1, preauthId: 'pa-1', createdAtMs: 1_900_000_000_000 });
+    list = loadPendingIntents(dir);
+    assert.equal(list[0].targetSaveId, 'saveX', '已补齐字段同样锁定');
+    assert.equal(list[0].targetSaveGen, 9);
+    assert.equal(list[0].preauthId, 'pa-1', '空 preauthId 允许补齐');
+    assert.equal(list[0].createdAtMs, 1_700_000_000_000);
+    upsertPendingIntent(dir, { ...base, targetSaveId: 'saveY', preauthId: 'pa-2', leaseId: 'lease-x' });
+    list = loadPendingIntents(dir);
+    assert.equal(list[0].preauthId, 'pa-1', '已补齐 preauthId 不允许改写');
+    assert.equal(list[0].leaseId, 'lease-orig');
+
+    const origin = env.now + 100;
+    const lateNow = origin + 6000;
+    const req = prepReq(lateNow, { clientRequestId: 'req-origin', originCreatedAtMs: origin });
+    const prep = env.engine.preparePreauth(env.sessionA, req);
+    const tA = findSpend(prep, prep, 'initiator');
+    const tB = findSpend(prep, prep, 'target');
+    assert.ok(tA && tB);
+    assert.equal(tA.createdAtMs, origin);
+    assert.equal(tB.createdAtMs, origin);
+    for (const key of [prep.initiator.preauthKey, prep.target.preauthKey]) {
+      const row = env.store.db.prepare('SELECT created_at_ms FROM duo_coop_preauth_links WHERE preauth_key=?').get(key);
+      assert.equal(row.created_at_ms, origin, '预占映射落首次发起时点');
+    }
+    const outboxBefore = env.store.db.prepare("SELECT created_at_ms, payload_json FROM duo_coop_stage_outbox WHERE stage='preauth_spend' ORDER BY rowid").all();
+    assert.equal(outboxBefore.length, 2);
+    for (const r of outboxBefore) {
+      assert.equal(r.created_at_ms, origin);
+      assert.equal(JSON.parse(r.payload_json).createdAtMs, origin);
+    }
+    // 同键重试（已有票未确认）：票据内容/时间不变
+    const retryNow = origin + 9000;
+    const prepRetry = env.engine.preparePreauth(env.sessionA, prepReq(retryNow, { clientRequestId: 'req-origin', originCreatedAtMs: retryNow }));
+    const outboxRetry = env.store.db.prepare("SELECT created_at_ms, payload_json FROM duo_coop_stage_outbox WHERE stage='preauth_spend' ORDER BY rowid").all();
+    assert.deepEqual(outboxRetry, outboxBefore, '同键重试不改已有预占票');
+    assert.equal(prepRetry.tickets.find((t) => t.stage === 'preauth_spend').createdAtMs, origin);
+
+    // 非法/未来 originCreatedAtMs 夹紧到 nowMs，绝不写入未来时间
+    const clampNow = origin + 20000;
+    const prepClamp = env.engine.preparePreauth(env.sessionA, prepReq(clampNow, { clientRequestId: 'req-clamp', originCreatedAtMs: origin + 999_999_999 }));
+    const clampTicket = prepClamp.tickets.find((t) => t.stage === 'preauth_spend');
+    assert.equal(clampTicket.createdAtMs, clampNow);
+    const prepZero = env.engine.preparePreauth(env.sessionA, prepReq(clampNow + 500, { clientRequestId: 'req-zero', originCreatedAtMs: -5 }));
+    assert.equal(prepZero.tickets.find((t) => t.stage === 'preauth_spend').createdAtMs, clampNow + 500);
+
+    // 双端确认后按原发起时点建单
+    const syncA = sync(env, env.sessionA, 'saveA', 1, [], { nowMs: origin + 10_000 });
+    const syncB = sync(env, env.sessionB, 'saveB', 1, [], { nowMs: origin + 10_001 });
+    const spendA = findSpend(syncA, prep, 'initiator');
+    const spendB = findSpend(syncB, prep, 'target');
+    assert.ok(spendA && spendB);
+    sync(env, env.sessionA, 'saveA', 1, [receiptFor(spendA, env.sessionA, 'saveA', 1, 1, 'committed', { preauthId: 'pa-origin' })], { nowMs: origin + 10_002 });
+    sync(env, env.sessionB, 'saveB', 1, [receiptFor(spendB, env.sessionB, 'saveB', 1, 1, 'committed', { preauthId: 'pb-origin' })], { nowMs: origin + 10_003 });
+    const createNow = origin + 20_000;
+    const prepReady = env.engine.preparePreauth(env.sessionA, prepReq(createNow, { clientRequestId: 'req-origin', originCreatedAtMs: origin }));
+    const res = env.engine.createOp(env.sessionA, createReq(createNow, prepReady, {
+      clientRequestId: 'req-origin', params: req.params, actionType: req.actionType,
+      trustedAmountCents: req.trustedAmountCents, originCreatedAtMs: origin,
+    }));
+    assert.equal(res.created, true);
+    const opRow = env.store.db.prepare("SELECT created_at_ms, updated_at_ms FROM duo_coop_ops WHERE client_request_id='req-origin'").get();
+    assert.equal(opRow.created_at_ms, origin, '建单创建时间沿用首次发起时点');
+    assert.equal(opRow.updated_at_ms, createNow, '更新时间仍用当前时间');
+    assert.equal(res.op.createdAtMs, origin);
+    const outT = res.tickets.find((t) => t.stage === 'out');
+    assert.ok(outT);
+    assert.equal(outT.createdAtMs, origin);
+    const outRow = env.store.db.prepare('SELECT created_at_ms FROM duo_coop_stage_outbox WHERE ticket_id=?').get(outT.ticketId);
+    assert.equal(outRow.created_at_ms, origin);
+    const outPayload = JSON.parse(env.store.db.prepare('SELECT payload_json FROM duo_coop_stage_outbox WHERE ticket_id=?').get(outT.ticketId).payload_json);
+    assert.equal(outPayload.createdAtMs, origin);
+    // 建单重放不改原单时间
+    const replay = env.engine.createOp(env.sessionA, createReq(createNow + 9999, prepReady, {
+      clientRequestId: 'req-origin', params: req.params, actionType: req.actionType,
+      trustedAmountCents: req.trustedAmountCents, originCreatedAtMs: createNow + 9999, nowMs: createNow + 9999,
+    }));
+    assert.equal(replay.created, false);
+    assert.equal(env.store.db.prepare("SELECT created_at_ms FROM duo_coop_ops WHERE client_request_id='req-origin'").get().created_at_ms, origin);
+  } finally {
+    try { env.close(); } catch {}
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   }
 });
