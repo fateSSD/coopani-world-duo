@@ -326,24 +326,14 @@ export class DuoWorld implements World {
     digests: readonly DuoDigest[],
     bareSig: Map<string, Set<string>> | null = this.readLegacyBareInboxSignatures(),
   ): boolean {
-    const meta = this.runtimeMeta;
-    const legacyKeys = new Set(this.legacyBareDigestKeys());
-    if (bareSig !== null) {
-      const candidates = digests.filter((d) => legacyKeys.has(d.digestKey));
-      if (candidates.length === 0) return false;
-      return candidates.some((d) => {
-        const sigs = bareSig.get(d.digestKey);
-        if (!sigs) return false;
-        const rec = buildDuoDigestInboxRecord(d);
-        return sigs.has(`${String(rec.summary ?? '')}\u0000${d.createdAtMs}`);
-      });
-    }
-    // 旧收件箱不可用时保守判断：空房间或没有任何已被旧水位覆盖的纪要一律不认领旧裸键
-    if (legacyKeys.size === 0 || digests.length === 0) return false;
-    return digests.some((d) =>
-      d.id <= meta.lastSyncedDigestId
-      && (d.updatedAtMs || d.createdAtMs || 0) <= meta.lastSyncedDigestUpdatedAtMs,
-    );
+    // 只有旧收件箱真实存在且能通过签名证实时才认领旧裸键主房；缺失签名证据一律保守隔离
+    if (bareSig === null || digests.length === 0) return false;
+    return digests.some((d) => {
+      const sigs = bareSig.get(d.digestKey);
+      if (!sigs) return false;
+      const rec = buildDuoDigestInboxRecord(d);
+      return sigs.has(`${String(rec.summary ?? '')}\u0000${d.createdAtMs}`);
+    });
   }
 
   private async probeLegacyOwnerInDescendingPages(client: IDuoHubClient): Promise<boolean> {
@@ -360,7 +350,7 @@ export class DuoWorld implements World {
       if (this.roomMatchesLegacyBareKeys(page.items, bareSig)) return true;
       scanned += page.items.length;
       const nextBefore = page.nextBeforeId
-        ?? (page.items.length === 50 ? Math.min(...page.items.map((d) => d.id)) - 1 : null);
+        ?? (page.items.length === 50 ? Math.min(...page.items.map((d) => d.id)) : null);
       if (nextBefore === null || !Number.isFinite(nextBefore) || nextBefore <= 0 || nextBefore === beforeId) return false;
       beforeId = nextBefore;
     }

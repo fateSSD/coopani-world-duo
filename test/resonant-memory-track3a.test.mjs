@@ -705,6 +705,15 @@ test('轨道三 A-6b（P2-3）：环缓冲满 500 条淘汰旧共振键后软失
     }, Date.now() - 9_000);
     seed.close();
 
+    // 旧收件箱保留 ancient-1 裸键入库记录：旧元数据环缓冲淘汰该键后，仍可凭真实旧档签名确认主房
+    const legacyDir = join(sb.a.data, 'keepsake-inbox');
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, 'duo-digest.jsonl'),
+      `${JSON.stringify(buildDuoDigestInboxRecord(oldResonant.digest))}\n`,
+      'utf8',
+    );
+
     // 模拟甲方运行时元数据中 500 条环缓冲已被更新的键顶满，ancient-1 已被淘汰出 syncedResonantKeys
     writeFileSync(join(sb.a.data, 'duo-runtime-meta.json'), JSON.stringify({
       schemaVersion: 1,
@@ -734,8 +743,8 @@ test('轨道三 A-6b（P2-3）：环缓冲满 500 条淘汰旧共振键后软失
 
     assert.equal(existsSync(inboxPath(sb, 'a')), true, '即使出环超过 500 条且 lastSnapshot 为空，仍必须追加软失效行');
     const lines = readFileSync(inboxPath(sb, 'a'), 'utf8').trimEnd().split('\n');
-    assert.equal(lines.length, 1);
-    const rec = JSON.parse(lines[0]);
+    assert.equal(lines.length, 2, '旧裸键记录保留，新增一条软失效行');
+    const rec = JSON.parse(lines[lines.length - 1]);
     assert.equal(rec.op, 'supersede');
     assert.equal(rec.targetSourceKey, 'pet:yinyu:ancient-1');
     assert.equal(rec.supersededBySourceKey, null);
@@ -1542,6 +1551,108 @@ test('轨道三 A-16：旧主房 50 条 T1 后第 51 条旧共振裸键，升级
       assert.equal(
         kdb.listCommitments('gracefully_expired').some((c) => c.title.includes('房一旧共振约定')),
         true,
+      );
+    }
+  } finally {
+    kdb?.close();
+    await stop();
+    sb.cleanup();
+  }
+});
+
+test('轨道三 A-17：缺失旧收件箱时非空早年房二不含旧键也不得劫持主房，同键撤销不得误关旧裸键承诺', async () => {
+  const sb = makeSandbox();
+  const K = await loadKeepsakeModules();
+  let kdb = null;
+  let homeA = null;
+  let homeB = null;
+  const stop = async () => {
+    await homeB?.world.stop().catch(() => {});
+    await homeA?.world.stop().catch(() => {});
+  };
+  try {
+    const baseMs = Date.now() - 120_000;
+    const hub2 = join(sb.base, 'hub2');
+    const seed = new DuoHubStore(hub2, { digestWriteCooldownMs: 0 });
+    try {
+      const oldUnrelated = seed.saveDigest({
+        petId: 'other',
+        petName: '旧客',
+        digestKey: 'unrelated-room2-old',
+        summary: '房二早年无关旧记录',
+      }, baseMs + 1000);
+      assert.equal(oldUnrelated.digest.id, 1);
+      assert.equal(oldUnrelated.digest.updatedAtMs, baseMs + 1000);
+    } finally {
+      seed.close();
+    }
+
+    writeFileSync(join(sb.a.data, 'duo-runtime-meta.json'), JSON.stringify({
+      schemaVersion: 1,
+      last_tick_at_ms: baseMs + 5000,
+      clock_rollback_alert: null,
+      syncedDigestKeys: ['legacy-k1'],
+      syncedResonantKeys: ['legacy-k1'],
+      syncedSupersededKeys: [],
+      lastSyncedDigestId: 5,
+      lastSyncedDigestUpdatedAtMs: baseMs + 5000,
+      lastFridgeUnreadSig: '',
+    }, null, 2), 'utf8');
+    assert.equal(existsSync(inboxPath(sb, 'a')), false, '前置：旧收件箱缺失');
+
+    let oldMemoryId = '';
+    if (K) {
+      kdb = new K.KeepsakeDb(join(sb.a.data, 'db.sqlite'));
+      const oldItem = kdb.insertMemory({
+        kind: 'episodic',
+        sourceWorld: 'duo-digest',
+        summary: '房一旧裸键承诺',
+        sourceKey: 'open-inbox:duo-digest:legacy-k1',
+        recordedAtMs: baseMs,
+      }).item;
+      oldMemoryId = oldItem.id;
+      kdb.addCommitment({
+        title: '房一旧裸键承诺',
+        dueMs: Date.now() + 86_400_000,
+        promiseMaker: 'mutual',
+        sourceMemoryId: oldItem.id,
+        nowMs: baseMs,
+      });
+    }
+
+    sb.hubDir = hub2;
+    homeA = makeWorld(sb, 'a', 'yinyu', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    homeB = makeWorld(sb, 'b', 'chloe', { policyOverrides: { digestWriteCooldownMs: 0 } });
+    await homeA.world.start(homeA.host);
+    await homeB.world.start(homeB.host);
+    const meta0 = readMeta(sb, 'a');
+    assert.equal(meta0.digestPrimaryRoomScope, undefined, '非空早年房二不得劫持旧主房');
+    assert.equal(meta0.digestLegacyPending, true);
+
+    assert.equal((await tool(homeA, 'duo_digest').handler({
+      action: 'save', digest_key: 'legacy-k1', summary: '房二新约定', tag_type: 'promise', due_local_date: '2026-12-29',
+    })).failed, undefined);
+    assert.equal((await tool(homeB, 'duo_digest').handler({ action: 'second', digest_key: 'legacy-k1' })).failed, undefined);
+    await homeA.world.tick();
+    assert.equal((await tool(homeA, 'duo_digest').handler({ action: 'supersede', digest_key: 'legacy-k1' })).failed, undefined);
+    await homeA.world.tick();
+    const inbox = inboxPath(sb, 'a');
+    const lines = readFileSync(inbox, 'utf8').trimEnd().split('\n').map((l) => JSON.parse(l));
+    const inserts = lines.filter((r) => r.op !== 'supersede');
+    const sups = lines.filter((r) => r.op === 'supersede');
+    assert.equal(sups.length, 1);
+    assert.match(sups[0].targetSourceKey, /^room:[0-9a-f]{12}:legacy-k1$/);
+    assert.notEqual(sups[0].targetSourceKey, 'legacy-k1');
+    assert.ok(inserts.every((r) => r.sourceKey !== 'legacy-k1'), '房二记录不得直接占用旧裸键');
+    assert.equal(readMeta(sb, 'a').digestPrimaryRoomScope, undefined);
+
+    if (K) {
+      K.ingest(kdb, sb.a.data);
+      assert.equal(kdb.getItem(oldMemoryId)?.reviewStatus, 'active', '房一旧记忆不得被房二裸键撤销误关');
+      assert.equal(
+        kdb.listCommitments('open').some((c) => c.sourceMemoryId === oldMemoryId),
+        true,
+        '房一旧承诺必须保持 open',
       );
     }
   } finally {
