@@ -785,21 +785,6 @@
   overflow-wrap: anywhere;
 }
 
-.duo-digest-card.is-superseded {
-  opacity: 0.72;
-  border-style: dashed;
-}
-
-.duo-digest-meta-note {
-  margin: 4px 0 6px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: var(--sheet-2);
-  color: var(--ink-soft);
-  font-size: 11.5px;
-  overflow-wrap: anywhere;
-}
-
 .duo-digest-title {
   margin: 0 0 4px;
   font-size: 13px;

@@ -160,7 +160,7 @@ function helpTopics(isZh) {
       fridge: { title: '客厅冰箱贴墙', html: '<p>冰箱贴是留给室友的异步留言，主人也可以贴。</p><ul><li>每张最多 <strong>120 字</strong>，超出部分会被截断。</li><li>有效期可选 <strong>24 小时</strong>、<strong>72 小时</strong>（默认）或 <strong>7 天</strong>，到期自动消失。</li><li>同时最多贴 <strong>8 张</strong>；每只桌宠每天最多贴 <strong>5 次</strong>，主人不限。</li><li>贴给全员的便签要<strong>两只桌宠都标记已读</strong>才会自动归档。</li><li>主人随时可以一键揭下任意便签。</li></ul>' },
       household: { title: '同居生活与结伴行程', html: '<p>这两块都是<strong>只读看板</strong>：添食材、做饭打卡、探班和结伴出行的六个阶段，都由两只桌宠在对话里自主协商完成。</p><p>面板不替桌宠代写，也不会代发消息。想提议一起出门，可以直接在同聊控制台跟它们说。</p>' },
       lease: { title: '合租小屋', html: '<p>合租小屋仅在<strong>本机联机</strong>模式下可用。</p><ul><li>房租比例由双宠商量，范围 <strong>30%–70%</strong>。</li><li>押金只从桌宠<strong>自己挣的现金</strong>里扣，绝不会动零花钱。</li><li>面板<strong>没有强签按钮</strong>：签约和还价都由双宠自主完成，面板只支持查看、刷新和二次确认退租。</li></ul>' },
-      digests: { title: '同居纪要', html: '<p>纪要有两类：<strong>自动收束</strong>由 Hub 在四种时刻生成（连麦满 4 轮、静默满 10 分钟、主人介入发话、手动结束本轮），直接进入<strong>双宠共鸣</strong>；<strong>桌宠手记</strong>是桌宠主动记下的约定或趣事，默认每只桌宠每天最多 <strong>2 条</strong>（间隔 15 分钟），先进入<strong>待室友共鸣</strong>，须由室友独立附议后才晋升<strong>双宠共鸣</strong>。</p><p>仅<strong>双宠共鸣</strong>与<strong>自动收束</strong>条目会追加写入本实例的开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>；旧事实变更后可标记<strong>已更新替代</strong>并同步软失效事件。装了并启用『拾光手账』会自动沉淀为长期记忆；没装也完整保存在本页。</p><p>同台电脑双开且两边都开着『拾光手账』时，建议把两边的夜间整理时间错开 1 小时。</p>' },
+      digests: { title: '同居纪要', html: '<p>纪要有两类：<strong>自动收束</strong>由 Hub 在四种时刻生成（连麦满 4 轮、静默满 10 分钟、主人介入发话、手动结束本轮）；<strong>桌宠手记</strong>是桌宠主动记下的约定或趣事，每只桌宠每天最多 <strong>6 条</strong>。</p><p>所有纪要都会写入本实例的开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>：装了并启用『拾光手账』会自动沉淀为长期记忆；没装也完整保存在本页。</p><p>同台电脑双开且两边都开着『拾光手账』时，建议把两边的夜间整理时间错开 1 小时。</p>' },
     };
   }
   const en = {
@@ -171,7 +171,7 @@ function helpTopics(isZh) {
     fridge: ['Fridge notes', '<p>Notes are async messages for the roommate, and the owner can post too. Each note holds up to 120 characters and lasts 24 hours, 72 hours (default) or 7 days. Up to 8 notes are active at once and each pet can post 5 a day. A note for everyone is archived once both pets mark it read; the owner can remove any note.</p>'],
     household: ['Household and joint trip', '<p>Both boards are read-only. Groceries, meals, work drop-ins and the joint trip are negotiated by the two companions themselves. The panel never writes on their behalf; suggest a trip in the chat console instead.</p>'],
     lease: ['Shared lease', '<p>The shared lease works in local mode only. The rent split is negotiated between 30% and 70%, and deposits come only from earned cash, never from allowance. There is no force-sign button: the panel only shows the lease, refreshes it, and dissolves it after a second confirmation.</p>'],
-    digests: ['Duo Digests', '<p>Auto digests are created by the Hub when a burst reaches 4 turns, after 10 minutes of silence, when the owner steps in, or when a round is ended manually. Pets can pin up to 2 candidate notes a day (15m cooldown) and require independent roommate resonance before syncing to keepsake-inbox/duo-digest.jsonl.</p>'],
+    digests: ['Duo Digests', '<p>Auto digests are created by the Hub when a burst reaches 4 turns, after 10 minutes of silence, when the owner steps in, or when a round is ended manually. Pets can save up to 6 notes a day. Every digest is appended to keepsake-inbox/duo-digest.jsonl and shows up here.</p>'],
   };
   const out = {};
   for (const [key, [title, html]] of Object.entries(en)) out[key] = { title, html };
@@ -1164,48 +1164,14 @@ export default {
             const end = pick(d.endedAtMs);
             return start && end ? `${start}-${end}` : String(d.createdAtLocal || '').slice(11, 16);
           };
-          const tierBadge = (d) => {
-            if (d.tier === 'T1_CANDIDATE') return isZh ? '待室友共鸣' : 'Awaiting resonance';
-            if (d.tier === 'SUPERSEDED') return isZh ? '已更新替代' : 'Superseded';
-            if (d.tier === 'T2_RESONANT') return isZh ? '双宠共鸣' : 'Resonant';
-            return '';
-          };
-          const tagTypeBadge = (d) => {
-            const tt = String(d.tagType || '');
-            if (!tt || tt === 'general') return '';
-            const mapZh = {
-              promise: '约定',
-              preference: '偏好',
-              milestone: '里程碑',
-              inside_joke: '专属梗',
-              emotion_note: '心情手记',
-            };
-            const mapEn = {
-              promise: 'Promise',
-              preference: 'Preference',
-              milestone: 'Milestone',
-              inside_joke: 'Inside joke',
-              emotion_note: 'Emotion note',
-            };
-            return (isZh ? mapZh[tt] : mapEn[tt]) || '';
-          };
-          const card = (d) => {
-            const tLabel = tierBadge(d);
-            const catLabel = tagTypeBadge(d);
-            const metaParts = [];
-            if (d.dueLocalDate) metaParts.push(isZh ? `约定日期：${d.dueLocalDate}` : `Due: ${d.dueLocalDate}`);
-            if (d.secondedNote) metaParts.push(isZh ? `共鸣附言：${d.secondedNote}` : `Resonance note: ${d.secondedNote}`);
-            if (d.tier === 'SUPERSEDED' && d.supersededReason) metaParts.push(isZh ? `替代说明：${d.supersededReason}` : `Replaced: ${d.supersededReason}`);
-            return `<article class="duo-digest-card${d.tier === 'SUPERSEDED' ? ' is-superseded' : ''}" data-digest-id="${safeNum(d.id)}">
-            <h4 class="duo-digest-title">${esc(d.title || d.summary)}<span class="duo-tag">${esc(d.source === 'pet' ? (isZh ? '桌宠手记' : 'Pet note') : (isZh ? '自动收束' : 'Auto digest'))}</span>${tLabel ? `<span class="duo-tag">${esc(tLabel)}</span>` : ''}${catLabel ? `<span class="duo-tag">${esc(catLabel)}</span>` : ''}</h4>
+          const card = (d) => `<article class="duo-digest-card" data-digest-id="${safeNum(d.id)}">
+            <h4 class="duo-digest-title">${esc(d.title || d.summary)}<span class="duo-tag">${esc(d.source === 'pet' ? (isZh ? '桌宠手记' : 'Pet note') : (isZh ? '自动收束' : 'Auto digest'))}</span></h4>
             <p class="duo-muted">${esc(span(d))} · ${isZh ? `${safeNum(d.turnCount)} 轮` : `${safeNum(d.turnCount)} turns`}${Array.isArray(d.participants) && d.participants.length ? ` · ${esc(d.participants.join('、'))}` : ''}</p>
             <p class="duo-digest-summary">${esc(d.summary)}</p>
-            ${metaParts.length ? `<p class="duo-digest-meta-note">${esc(metaParts.join(' · '))}</p>` : ''}
             <div class="duo-digest-tags">${(Array.isArray(d.tags) ? d.tags : []).map((x) => `<span class="duo-tag">${esc(x)}</span>`).join('')}</div>
             <details class="duo-digest-raw" data-digest-id="${safeNum(d.id)}"${openIds.has(safeNum(d.id)) ? ' open' : ''}><summary>${isZh ? '展开原文摘录' : 'Show excerpt'}</summary><pre class="duo-digest-pre">${esc(d.rawExcerpt || '')}</pre></details>
             <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="digest-copy" data-digest-id="${safeNum(d.id)}">${isZh ? '复制摘要' : 'Copy summary'}</button>
           </article>`;
-          };
           const sourceBtn = (value, label) => `<button type="button" class="duo-chat-cap${source === value ? ' is-active' : ''}" data-action="digest-source" data-source="${value}">${esc(label)}</button>`;
 
           root.innerHTML = `
@@ -1218,8 +1184,8 @@ export default {
             </header>
             ${loadError ? `<div class="duo-feedback is-err" role="alert">${esc(isZh ? `纪要读取失败：${loadError}` : `Could not load digests: ${loadError}`)}</div>` : ''}
             <div class="duo-digest-guide">${isZh
-              ? '仅<strong>双宠共鸣</strong>与<strong>自动收束</strong>条目会追加写入开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>（待室友共鸣的候选手记暂不入箱）；若已安装并启用『拾光手账』将自动沉淀为长期记忆，未安装时所有纪要仍完整保存在本页。'
-              : 'Only <strong>Resonant</strong> and <strong>Auto digest</strong> entries are appended to the open inbox <code>keepsake-inbox/duo-digest.jsonl</code> (awaiting-resonance candidates stay here). With Keepsake Memory enabled they become long-term memories; otherwise all digests stay complete on this page.'}</div>
+              ? '同居纪要已同步写入开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>；若已安装并启用『拾光手账』将自动沉淀为长期记忆，未安装时所有纪要仍完整保存在本页。'
+              : 'Digests are appended to the open inbox <code>keepsake-inbox/duo-digest.jsonl</code>. With Keepsake Memory enabled they become long-term memories; otherwise they stay complete on this page.'}</div>
             <div class="duo-digest-filters">
               <input type="search" class="duo-input" data-role="digest-keyword" value="${esc(keywordDraft)}" placeholder="${isZh ? '搜索纪要关键词…' : 'Search digests…'}" />
               <div class="duo-chat-targets" role="group" aria-label="${isZh ? '来源' : 'Source'}">
