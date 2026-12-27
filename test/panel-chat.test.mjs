@@ -1070,3 +1070,139 @@ test('面板 0.4.1：识别旧 World 透传的同响应 hubMeta 与连接换代�
   assert.ok(h2.inner.innerHTML.includes('A消息1'));
   assert.ok(!h2.inner.innerHTML.includes('B消息301'), '同目录连接号不一致的旧列表不得写入');
 });
+
+test('面板 0.4.1：同房同代仅进程重连保留草稿、目标与时限，真换房/换代及无完整标记旧端仍隔离', async () => {
+  const pets = [
+    { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+    { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+  ];
+  const feedA = [{ id: 1, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'A消息1', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const feedB = [{ id: 301, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'B消息301', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const mk = (room, pid) => stateOf({}, {
+    hubPid: pid,
+    hubMeta: { hubUuid: `hub${room}`, roomUuid: room, roomGeneration: 1 },
+    pets,
+  });
+  let cur = mk('A', 111);
+  let curFeed = feedA;
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(cur);
+      if (method === 'humanFeed') return { items: structuredClone(curFeed) };
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  const inner = h.inner;
+  assert.ok(inner.innerHTML.includes('A消息1'));
+  clickButton(inner, 'chat-target', { 'data-target': 'petb' });
+  await flush();
+  typeInto(inner, '同房聊天草稿', 'chat-input');
+  typeInto(inner, '同房冰箱贴草稿', 'fridge-input');
+  typeInto(inner, 'petb', 'fridge-target');
+  typeInto(inner, '24', 'fridge-ttl');
+  // 只重启本机 Hub：PID 变化，Hub UUID/房 UUID/代次/成员完全相同
+  cur = mk('A', 222);
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('同房聊天草稿'), '仅 PID 变化不得清空聊天草稿');
+  assert.ok(inner.innerHTML.includes('同房冰箱贴草稿'), '仅 PID 变化不得清空冰箱贴草稿');
+  const capB = inner.innerHTML.match(/<button[^>]*data-action="chat-target"[^>]*data-target="petb"[^>]*>/);
+  assert.ok(capB && capB[0].includes('is-active'), '仅 PID 变化不得丢失有效聊天目标');
+  assert.ok(/<option value="petb" selected>/.test(inner.innerHTML), '仅 PID 变化不得丢失有效冰箱贴目标');
+  assert.ok(/<option value="24" selected>/.test(inner.innerHTML), '仅 PID 变化不得把 24 小时时限重置为 72');
+  // 真正换房仍隔离：B 房空白，返回 A 房恢复自己的草稿与目标
+  cur = mk('B', 222);
+  curFeed = feedB;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('B消息301'));
+  assert.ok(!inner.innerHTML.includes('同房聊天草稿') && !inner.innerHTML.includes('同房冰箱贴草稿'), '真正换房不得把 A 房草稿带入 B 房');
+  assert.ok(/<option value="all" selected>/.test(inner.innerHTML) && /<option value="72" selected>/.test(inner.innerHTML), '真正换房目标归全员、时限归 72');
+  cur = mk('A', 222);
+  curFeed = feedA;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(inner.innerHTML.includes('同房聊天草稿') && inner.innerHTML.includes('同房冰箱贴草稿'), '返回 A 房应恢复自己的草稿');
+  // 同 UUID 换代仍隔离
+  cur = stateOf({}, { hubPid: 222, hubMeta: { hubUuid: 'hubA', roomUuid: 'A', roomGeneration: 2 }, pets });
+  h.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(!inner.innerHTML.includes('同房聊天草稿') && !inner.innerHTML.includes('同房冰箱贴草稿'), '同房换代不得沿用旧代草稿');
+
+  // 缺少完整房间标记的旧 Hub：PID 变化按连接身份隔离，不保留草稿
+  const old = (pid) => stateOf({}, { hubPid: pid, pets });
+  let oldCur = old(111);
+  const hOld = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(oldCur);
+      if (method === 'humanFeed') return { items: structuredClone(feedA) };
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(hOld.ctx);
+  await flush();
+  await flush();
+  typeInto(hOld.inner, '旧端草稿', 'chat-input');
+  hOld.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(hOld.inner.innerHTML.includes('旧端草稿'));
+  oldCur = old(222);
+  hOld.intervals[0]();
+  await flush();
+  await flush();
+  assert.ok(!hOld.inner.innerHTML.includes('旧端草稿'), '无完整房间标记的旧端换进程仍应按连接身份隔离');
+});
+
+test('面板 0.4.1：connection 类型只带 roomKey 无 connectionKey 时，房间键不同也必须丢弃重取', async () => {
+  const pets = [
+    { petId: 'peta', petName: '甲', updatedAtMs: Date.now(), wakeTier: 'full' },
+    { petId: 'petb', petName: '乙', updatedAtMs: Date.now(), wakeTier: 'full' },
+  ];
+  const feedA = [{ id: 1, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'A消息1', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const feedB = [{ id: 301, originKind: 'pet', originPetId: 'petb', originPetName: '乙', text: 'B消息301', tsLocal: '2026-12-27T20:00:00+08:00' }];
+  const stateCloud = stateOf({
+    mode: 'cloud',
+    cloudHubUrl: 'http://127.0.0.1:10',
+    cloudRoom: { roomId: 'roomA', inviteCode: 'A'.repeat(8), memberCount: 2 },
+  }, {
+    hubPid: 111,
+    hubMeta: { hubUuid: 'hubA', roomUuid: 'roomA', roomGeneration: 1 },
+    pets,
+  });
+  const keyA = 'cloud:roomA:http://127.0.0.1:10:hubA:roomA:1';
+  const keyB = 'cloud:roomB:http://127.0.0.1:10:hubB:roomB:1';
+  let armed = false;
+  let feedCount = 0;
+  const h = makeCtx({
+    onInvoke: (method) => {
+      if (method === 'snapshot') return structuredClone(stateCloud);
+      if (method === 'humanFeed') {
+        feedCount += 1;
+        if (!armed) return { items: structuredClone(feedA), roomKey: keyA, roomKeyKind: 'connection' };
+        if (feedCount === 2) return { items: structuredClone(feedB), roomKey: keyB, roomKeyKind: 'connection' };
+        return { items: structuredClone(feedA), roomKey: keyA, roomKeyKind: 'connection' };
+      }
+      return undefined;
+    },
+  });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  await flush();
+  assert.ok(h.inner.innerHTML.includes('A消息1'));
+  armed = true;
+  h.intervals[0]();
+  await flush();
+  await flush();
+  await flush();
+  assert.ok(h.inner.innerHTML.includes('A消息1'), '房间键不同的 connection 列表应丢弃并重取到 A');
+  assert.ok(!h.inner.innerHTML.includes('B消息301'), '仅带 roomKey 的 connection 过时列表不得写入画面');
+  assert.ok(feedCount >= 3, '应因房间键不一致重取而非直接采用 B 列表');
+});

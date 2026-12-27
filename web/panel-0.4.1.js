@@ -342,6 +342,7 @@ export default {
         let readTailId = 0;
         let countedTailId = 0;
         let currentRoomKey = '';
+        let currentConnectionKey = '';
         let refreshSeq = 0;
         let feedRoomIdentitySupported = false;
         let cooldownWasActive = false;
@@ -397,24 +398,52 @@ export default {
 
         function identityKeyOf(s) {
           if (!s) return '';
+          // 在途响应一致性：同时绑定完整房间键与连接代次（PID 等），旧进程迟返必须作废
           return `${roomKeyOf(s)}|${connectionKeyOf(s)}`;
+        }
+
+        function completeStableRoomKeyOf(s) {
+          if (!s) return '';
+          const hm = (s.snapshot && s.snapshot.hubMeta) || s.hubMeta || null;
+          const isCloud = s.mode === 'cloud';
+          const room = s.cloudRoom || null;
+          const hmComplete = Boolean(hm && hm.hubUuid && hm.roomUuid && hm.roomGeneration !== undefined && hm.roomGeneration !== null && hm.roomGeneration !== '');
+          if (hmComplete) {
+            const ctxPart = `${hm.hubUuid}:${hm.roomUuid}:${hm.roomGeneration}`;
+            if (isCloud) {
+              return `stable:cloud:${room?.roomId || room?.inviteCode || ''}:${s.cloudHubUrl || ''}:${ctxPart}:${room?.memberCount ?? ''}:${s.myPetId || ''}`;
+            }
+            return `stable:local:${s.hubDir || ''}:${ctxPart}`;
+          }
+          if (isCloud && room && (room.roomId || room.inviteCode)) {
+            return `stable:cloud:${room.roomId || room.inviteCode}:${s.cloudHubUrl || ''}:::${room.memberCount ?? ''}:${s.myPetId || ''}`;
+          }
+          return '';
+        }
+
+        function stateRoomKeyOf(s) {
+          if (!s) return '';
+          // 稿件/位置/未读按稳定的同房同代身份保留；仅 PID 变化不换房；无完整房间标记的旧端退化为连接身份隔离
+          const complete = completeStableRoomKeyOf(s);
+          return complete || `weak:${connectionKeyOf(s)}`;
         }
 
         function feedIdentityOf(res) {
           if (!res || typeof res !== 'object') {
-            return { kind: '', metaKey: '', roomKey: '', connKey: '', present: false, unstable: false };
+            return { kind: '', metaKey: '', roomKey: '', connKey: '', present: false, unstable: false, comparableRoomKey: false, hasConnKey: false };
           }
           const kind = typeof res.roomKeyKind === 'string' ? res.roomKeyKind : '';
           const roomKey = typeof res.roomKey === 'string' ? res.roomKey : '';
           const metaKey = hubMetaKeyOf(res);
           const connKey = typeof res.connectionKey === 'string' ? res.connectionKey : '';
           if (kind === 'unstable') {
-            return { kind, metaKey, roomKey, connKey, present: false, unstable: true };
+            return { kind, metaKey, roomKey, connKey, present: false, unstable: true, comparableRoomKey: false, hasConnKey: false };
           }
-          const strongRoomKey = Boolean(roomKey && kind !== 'connection' && kind !== 'directory-only');
-          const weakConnKey = Boolean(connKey && kind === 'connection');
-          const present = Boolean(metaKey || strongRoomKey || weakConnKey);
-          return { kind, metaKey, roomKey, connKey, present, unstable: false, strongRoomKey, weakConnKey };
+          // 只要列表带有明确房间键（包括 connection 类型但无独立 connectionKey 的云端旧响应），键不同就必须丢弃重取
+          const comparableRoomKey = Boolean(roomKey && kind !== 'directory-only');
+          const hasConnKey = Boolean(connKey);
+          const present = Boolean(metaKey || comparableRoomKey || hasConnKey);
+          return { kind, metaKey, roomKey, connKey, present, unstable: false, comparableRoomKey, hasConnKey };
         }
 
         function validRoomTarget(target, snapData) {
@@ -1474,11 +1503,8 @@ export default {
                 if (fId.unstable) continue;
                 if (fId.metaKey && nextMeta && fId.metaKey !== nextMeta) continue;
                 if (fId.metaKey && !nextMeta) continue;
-                if (fId.strongRoomKey && fId.roomKey !== nextRoom) continue;
-                if (fId.weakConnKey) {
-                  if (fId.roomKey && fId.roomKey !== nextRoom) continue;
-                  if (fId.connKey !== nextConn) continue;
-                }
+                if (fId.comparableRoomKey && fId.roomKey !== nextRoom) continue;
+                if (fId.hasConnKey && fId.connKey !== nextConn) continue;
                 if (midSnap && midIdentity && midIdentity !== nextIdentity) continue;
               }
               let confirm = null;
@@ -1496,15 +1522,17 @@ export default {
               if (finalIdentity !== nextIdentity) continue;
               if (feedOk) {
                 if (fId.metaKey && finalMeta !== fId.metaKey) continue;
-                if (fId.strongRoomKey && fId.roomKey !== finalRoom) continue;
-                if (fId.weakConnKey && fId.connKey !== finalConn) continue;
+                if (fId.comparableRoomKey && fId.roomKey !== finalRoom) continue;
+                if (fId.hasConnKey && fId.connKey !== finalConn) continue;
               }
-              // 全部一致后才提交状态；换房/换代/连接变化时按身份键隔离并恢复该房自己的草稿与目标
-              const roomChanged = Boolean(prevRoom && finalIdentity !== prevRoom);
+              // 全部一致后才提交状态；换房/换代按稳定房间身份隔离并恢复该房草稿；仅连接代次(PID)变化不清同房草稿
+              const finalStateRoom = stateRoomKeyOf(finalSnap);
+              const roomChanged = Boolean(prevRoom && finalStateRoom !== prevRoom);
+              const connChanged = Boolean(currentConnectionKey && finalConn !== currentConnectionKey);
               if (roomChanged) {
                 saveRoomDraft(prevRoom);
                 resetFeedState();
-                loadRoomDraft(finalIdentity, finalSnap, true);
+                loadRoomDraft(finalStateRoom, finalSnap, true);
                 feedError = '';
               } else {
                 normalizeRoomTargets(finalSnap);
@@ -1516,7 +1544,8 @@ export default {
                 if (roomChanged) resetFeedState();
                 feedError = feedErrText;
               }
-              currentRoomKey = finalIdentity;
+              currentRoomKey = finalStateRoom;
+              currentConnectionKey = finalConn;
               const latestDigestId = safeNum(finalSnap?.snapshot?.latestDigestId);
               if (seenDigestId === null) seenDigestId = latestDigestId;
               else if (latestDigestId > seenDigestId) {
@@ -1530,7 +1559,7 @@ export default {
                 return;
               }
               // 快照与对应上下文的对话列表成对提交后再触发渲染
-              if (force || roomChanged || jsonKey !== lastKey || errorMsg !== '') {
+              if (force || roomChanged || connChanged || jsonKey !== lastKey || errorMsg !== '') {
                 state = finalSnap;
                 if (!urlDirty) urlDraft = finalSnap?.cloudHubUrl || '';
                 lastKey = jsonKey;
