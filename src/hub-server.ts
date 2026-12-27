@@ -14,6 +14,22 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { join } from 'node:path';
 import { DuoHubStore } from './hub-store.ts';
 import {
+  CoopError,
+  type CoopCreateRequest,
+  type CoopHubMeta,
+  type CoopHubSession,
+  type CoopLifeCapabilities,
+  type CoopOpRecord,
+  type CoopOpSummaryItem,
+  type CoopPreparePreauthRequest,
+  type CoopPreparePreauthResult,
+  type CoopSealCreateRequest,
+  type CoopSealProof,
+  type CoopStageTicket,
+  type CoopSyncRequest,
+  type CoopSyncResult,
+} from './coop-ops.ts';
+import {
   writeFileAtomic,
   type DigestListFilter,
   type DigestListResult,
@@ -274,12 +290,113 @@ export class DuoHubServer {
           return;
         }
 
+        if (req.method === 'GET' && u.pathname === '/api/coop/status') {
+          const tok = String(req.headers['x-duo-session'] || '').trim();
+          const sess = this.store.coopEngine.resolveSession(tok);
+          if (!sess) {
+            sendJson(res, 401, { error: 'COOP_SESSION_REQUIRED 缺少或无效的 X-Duo-Session 令牌。' });
+            return;
+          }
+          sendJson(res, 200, {
+            ok: true,
+            hubMeta: this.store.coopEngine.getHubMeta(),
+            ops: this.store.coopEngine.listOpsSummary(30),
+          });
+          return;
+        }
+
+        if (req.method === 'GET' && u.pathname === '/api/coop/lookup') {
+          const tok = String(req.headers['x-duo-session'] || '').trim();
+          const sess = this.store.coopEngine.resolveSession(tok);
+          if (!sess) {
+            sendJson(res, 401, { error: 'COOP_SESSION_REQUIRED 缺少或无效的 X-Duo-Session 令牌。' });
+            return;
+          }
+          const saveId = (u.searchParams.get('sourceSaveInstanceId') || '').trim();
+          const saveGen = Number(u.searchParams.get('sourceSaveGeneration') || 0);
+          const reqId = (u.searchParams.get('clientRequestId') || '').trim();
+          const op = saveId && reqId
+            ? this.store.coopEngine.lookupOpByClientRequest(saveId, saveGen, reqId)
+            : null;
+          sendJson(res, 200, { ok: true, op });
+          return;
+        }
+
         if (req.method !== 'POST') {
           sendJson(res, 404, { error: 'Not found' });
           return;
         }
 
         const body = await readJsonBody(req);
+
+        // ===== Duo ↔ Life v2.4 协作路由（全走 X-Duo-Session 验权，严禁触发任何 SSE message / 间接互醒） =====
+        if (u.pathname === '/api/coop/session/register') {
+          const registered = this.store.coopEngine.registerSession({
+            petId: String(body.petId || ''),
+            runtimeInstanceId: String(body.runtimeInstanceId || ''),
+            dataDirHash: String(body.dataDirHash || ''),
+            duoProtocolVersion: body.duoProtocolVersion !== undefined ? Number(body.duoProtocolVersion) : 2,
+            lifeCapabilities: (body.lifeCapabilities && typeof body.lifeCapabilities === 'object'
+              ? (body.lifeCapabilities as CoopLifeCapabilities)
+              : {}),
+            saveInstanceId: typeof body.saveInstanceId === 'string' ? body.saveInstanceId : '',
+            saveGeneration: body.saveGeneration !== undefined ? Number(body.saveGeneration) : 0,
+            ...(body.nowMs !== undefined ? { nowMs: Number(body.nowMs) } : {}),
+          });
+          sendJson(res, 200, { ok: true, ...registered });
+          return;
+        }
+
+        if (u.pathname.startsWith('/api/coop/')) {
+          const tok = String(req.headers['x-duo-session'] || '').trim();
+          const sess = this.store.coopEngine.resolveSession(tok);
+          if (!sess) {
+            sendJson(res, 401, { error: 'COOP_SESSION_REQUIRED 缺少或无效的 X-Duo-Session 令牌。' });
+            return;
+          }
+          if (u.pathname === '/api/coop/preauth') {
+            const out = this.store.coopEngine.preparePreauth(sess, body as unknown as CoopPreparePreauthRequest);
+            sendJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (u.pathname === '/api/coop/create') {
+            const out = this.store.coopEngine.createOp(sess, body as unknown as CoopCreateRequest);
+            sendJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (u.pathname === '/api/coop/seal-create') {
+            const out = this.store.coopEngine.sealCreateKey(sess, body as unknown as CoopSealCreateRequest);
+            sendJson(res, 200, { ok: true, ...out });
+            return;
+          }
+          if (u.pathname === '/api/coop/cancel-out') {
+            const op = this.store.coopEngine.requestCancelOut(
+              sess,
+              String(body.opId || ''),
+              body.nowMs !== undefined ? Number(body.nowMs) : undefined,
+            );
+            sendJson(res, 200, { ok: true, op });
+            return;
+          }
+          if (u.pathname === '/api/coop/sync') {
+            const out = this.store.coopEngine.syncReceipts(sess, body as unknown as CoopSyncRequest);
+            sendJson(res, 200, out);
+            return;
+          }
+          if (u.pathname === '/api/coop/floor-sync') {
+            const floor = this.store.coopEngine.upsertHubSaveFloor(
+              String(body.saveInstanceId || sess.saveInstanceId || ''),
+              body.saveGeneration !== undefined ? Number(body.saveGeneration) : sess.saveGeneration,
+              Number(body.minReceiptSeq) || 0,
+              typeof body.originHubUuid === 'string' ? body.originHubUuid : undefined,
+              body.nowMs !== undefined ? Number(body.nowMs) : undefined,
+            );
+            sendJson(res, 200, { ok: true, effectiveFloor: floor, hubMeta: this.store.coopEngine.getHubMeta() });
+            return;
+          }
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
 
         if (u.pathname === '/api/digests') {
           const saved = this.store.saveDigest(body as unknown as DigestSaveRequest);
@@ -515,6 +632,10 @@ export class DuoHubServer {
           }
           return;
         }
+        if (err instanceof CoopError) {
+          sendJson(res, err.status, { error: err.message, code: err.code });
+          return;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         sendJson(res, httpStatusForError(msg), { error: msg });
       }
@@ -603,12 +724,13 @@ export class DuoHubClient implements IDuoHubClient {
     return `http://127.0.0.1:${this.lock.port}`;
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
     const res = await fetch(`${this.url}${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.lock.token}`,
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(extraHeaders ?? {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(4000),
@@ -734,6 +856,71 @@ export class DuoHubClient implements IDuoHubClient {
 
   syncLease(payload: Record<string, unknown>): Promise<{ ok: boolean; sharedLease: import('./shared-lease.ts').SharedLeaseSnapshot; ticket: import('./shared-lease.ts').DuoSharedLeaseTicket | null; note?: string }> {
     return this.request('POST', '/api/lease/sync', payload);
+  }
+
+  registerCoopSession(payload: {
+    petId: string;
+    runtimeInstanceId: string;
+    dataDirHash: string;
+    duoProtocolVersion?: number;
+    lifeCapabilities?: CoopLifeCapabilities;
+    saveInstanceId?: string;
+    saveGeneration?: number;
+    nowMs?: number;
+  }): Promise<{ ok: true } & CoopHubSession & { hubMeta: CoopHubMeta }> {
+    return this.request('POST', '/api/coop/session/register', payload);
+  }
+
+  coopStatus(sessionToken: string): Promise<{ ok: true; hubMeta: CoopHubMeta; ops: CoopOpSummaryItem[] }> {
+    return this.request('GET', '/api/coop/status', undefined, { 'x-duo-session': sessionToken });
+  }
+
+  coopLookup(
+    sessionToken: string,
+    params: { sourceSaveInstanceId: string; sourceSaveGeneration: number; clientRequestId: string },
+  ): Promise<{ ok: true; op: CoopOpRecord | null }> {
+    const q = new URLSearchParams({
+      sourceSaveInstanceId: params.sourceSaveInstanceId,
+      sourceSaveGeneration: String(params.sourceSaveGeneration),
+      clientRequestId: params.clientRequestId,
+    });
+    return this.request('GET', `/api/coop/lookup?${q.toString()}`, undefined, { 'x-duo-session': sessionToken });
+  }
+
+  coopPreparePreauth(
+    sessionToken: string,
+    req: CoopPreparePreauthRequest,
+  ): Promise<{ ok: true } & CoopPreparePreauthResult> {
+    return this.request('POST', '/api/coop/preauth', req, { 'x-duo-session': sessionToken });
+  }
+
+  coopCreate(
+    sessionToken: string,
+    req: CoopCreateRequest,
+  ): Promise<{ ok: true; op: CoopOpRecord; created: boolean; tickets: CoopStageTicket[] }> {
+    return this.request('POST', '/api/coop/create', req, { 'x-duo-session': sessionToken });
+  }
+
+  coopSealCreate(
+    sessionToken: string,
+    req: CoopSealCreateRequest,
+  ): Promise<{ ok: true; sealed: boolean; alreadyCreated: boolean; op?: CoopOpRecord; sealProof?: CoopSealProof; releaseTickets: CoopStageTicket[] }> {
+    return this.request('POST', '/api/coop/seal-create', req, { 'x-duo-session': sessionToken });
+  }
+
+  coopCancelOut(sessionToken: string, opId: string, nowMs?: number): Promise<{ ok: true; op: CoopOpRecord }> {
+    return this.request('POST', '/api/coop/cancel-out', { opId, ...(nowMs !== undefined ? { nowMs } : {}) }, { 'x-duo-session': sessionToken });
+  }
+
+  coopSync(sessionToken: string, req: CoopSyncRequest): Promise<CoopSyncResult> {
+    return this.request('POST', '/api/coop/sync', req, { 'x-duo-session': sessionToken });
+  }
+
+  coopFloorSync(
+    sessionToken: string,
+    req: { saveInstanceId: string; saveGeneration: number; minReceiptSeq: number; originHubUuid?: string; nowMs?: number },
+  ): Promise<{ ok: true; effectiveFloor: number; hubMeta: CoopHubMeta }> {
+    return this.request('POST', '/api/coop/floor-sync', req, { 'x-duo-session': sessionToken });
   }
 }
 

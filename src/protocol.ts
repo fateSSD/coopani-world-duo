@@ -49,6 +49,13 @@ export interface PetProjection {
   townId?: string;
   homeTier?: string;
   publicDecor?: Array<{ id: string; room: string; slot?: string; name?: string }>;
+  /** 仅本机使用的原子装饰快照元数据（云端上传前由白名单严格剥离）。 */
+  decorSampledAtMs?: number;
+  decorSharingEnabled?: boolean;
+  /** 仅本机使用的生病投影（云端上传前由白名单严格剥离）。 */
+  sickEpisodeId?: string;
+  sickSampledAtMs?: number;
+  isSick?: boolean;
   lifeWeather: string;
   asleepUntil: string;
   isSleeping: boolean;
@@ -510,6 +517,10 @@ export interface HubSnapshot {
   household: HouseholdState;
   trip: TripState | null;
   sharedLease?: import('./shared-lease.ts').SharedLeaseSnapshot | null;
+  /** v2.4 本机同居协作摘要（供面板「同居协作动态」与 `duo-public.json` 展示，云端为 null/undefined）。 */
+  coopOps?: import('./coop-ops.ts').CoopOpSummaryItem[];
+  /** v2.4 本机 Hub 房间标识与代次。 */
+  hubMeta?: import('./coop-ops.ts').CoopHubMeta | null;
   governance: GovernanceState;
   recentMessages: DuoMessage[];
   /** 轻量整数：最新纪要 id，供客户端增量拉取（不把纪要正文塞进快照）。 */

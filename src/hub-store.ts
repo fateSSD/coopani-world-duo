@@ -60,6 +60,7 @@ import {
   type TripRouteStop,
 } from './protocol.ts';
 import { normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ticket.ts';
+import { DuoCoopEngine, withSqliteBusyRetry } from './coop-ops.ts';
 import { SharedLeaseEngine, SHARED_LEASE_ONLINE_WINDOW_MS, type SharedLeaseSnapshot } from './shared-lease.ts';
 
 export type { HubPolicyOptions };
@@ -111,6 +112,7 @@ export class DuoHubStore {
   readonly diariesDir: string;
   private readonly db: DatabaseSync;
   readonly leaseEngine: SharedLeaseEngine;
+  readonly coopEngine: DuoCoopEngine;
   private policy: Required<HubPolicyOptions>;
   private closed = false;
   /** 已检测到本机时钟回拨的实例（仅存 Hub 内存，不落共享库）。 */
@@ -277,6 +279,7 @@ export class DuoHubStore {
       this.db.exec("DELETE FROM pets WHERE pet_id IS NULL OR trim(pet_id) = '';");
 
       this.leaseEngine = new SharedLeaseEngine(this.db, (pid) => this.getPet(pid));
+      this.coopEngine = new DuoCoopEngine(this.db);
       this.ensureDefaults();
     } catch (err) {
       try {
@@ -289,19 +292,21 @@ export class DuoHubStore {
   }
 
   private withImmediateTx<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      const out = fn();
-      this.db.exec('COMMIT;');
-      return out;
-    } catch (err) {
+    return withSqliteBusyRetry(() => {
+      this.db.exec('BEGIN IMMEDIATE;');
       try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // ignore
+        const out = fn();
+        this.db.exec('COMMIT;');
+        return out;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore
+        }
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   private clampPolicy(policy: HubPolicyOptions): Required<HubPolicyOptions> {
@@ -2391,6 +2396,11 @@ export class DuoHubStore {
         transferReceipts: body.transferReceipts,
         rentShortfallRequests: body.rentShortfallRequests,
         publicDecor: body.publicDecor,
+        ...(body.decorSampledAtMs !== undefined ? { decorSampledAtMs: Number(body.decorSampledAtMs) } : {}),
+        ...(typeof body.sourceSaveId === 'string' ? { sourceSaveId: body.sourceSaveId } : {}),
+        ...(body.sourceSaveGen !== undefined ? { sourceSaveGen: Number(body.sourceSaveGen) } : {}),
+        ...(typeof body.leaseId === 'string' ? { leaseId: body.leaseId } : {}),
+        ...(typeof body.sharingEnabled === 'boolean' ? { sharingEnabled: body.sharingEnabled } : {}),
         heartbeatAtMs: Number(body.heartbeatAtMs) || nowMs,
         nowMs,
       });
@@ -2482,6 +2492,8 @@ export class DuoHubStore {
       household,
       trip: this.getTrip(),
       sharedLease: this.getLeaseSnapshot(now),
+      coopOps: this.coopEngine.listOpsSummary(20),
+      hubMeta: this.coopEngine.getHubMeta(),
       governance: this.getGovernance(now),
       recentMessages: rows.map((r) => this.rowToMessage(r)),
       latestDigestId: (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM duo_digests').get() as { m: number }).m,
