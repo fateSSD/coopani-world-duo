@@ -152,7 +152,7 @@ function buildDiagnostics(state) {
   const snap = state?.snapshot;
   const gov = snap?.governance;
   return [
-    `coopani-world-duo v${state?.version || '0.4.1'}`,
+    `coopani-world-duo v${state?.version || '未知'}`,
     `mode=${state?.mode || 'local'}`,
     state?.mode === 'cloud' ? `cloudRoom=${state?.cloudRoom?.inviteCode ? `paired:${Number.isFinite(Number(state.cloudRoom.memberCount)) ? Number(state.cloudRoom.memberCount) : 1}/2` : 'none'}` : null,
     `petsOnline=${snap?.pets?.length ?? 0}`,
@@ -164,7 +164,7 @@ function buildDiagnostics(state) {
 }
 
 function buildSuggestionTemplate(state, isZh) {
-  const ver = state?.version || '0.4.1';
+  const ver = state?.version || '未知';
   if (isZh) {
     return [
       `【建议/反馈】多宠同居（coopani-world-duo）v${ver}`,
@@ -185,7 +185,7 @@ function buildSuggestionTemplate(state, isZh) {
 function helpTopics(isZh) {
   if (isZh) {
     return {
-      overview: { title: '多宠同居总览', html: '<p>有两种联机方式：<strong>本机同台电脑联机</strong>指两只桌宠在同一台电脑上通过共享目录互通；<strong>云端跨电脑房间</strong>指两台电脑通过云端 Hub 和 8 位邀请码配对。</p><p>扩展名旁边有三盏状态灯：</p><ul><li><strong>联机中枢</strong>：绿灯表示 Hub 连接正常；灰灯表示还没建房或入房；红灯表示地址不可达或鉴权失败。</li><li><strong>室友投影</strong>：绿灯表示室友在 60 秒内同步过；灰灯表示室友离线。</li><li><strong>熔断治理</strong>：绿灯表示防死循环保护生效中；灰灯表示刚满 4 轮进入冷静期。</li></ul>' },
+      overview: { title: '多宠同居总览', html: '<p>本机客厅可供同一系统账户下最多三位桌宠发话、留便签。新住户先在设置中选择<strong>仅本机客厅</strong>再启用。原两位保留双人房，可另建客厅。</p><p>原双人房有两种联机方式：<strong>本机同台电脑联机</strong>指两只桌宠在同一台电脑上通过共享目录互通；<strong>云端跨电脑房间</strong>指两台电脑通过云端 Hub 和 8 位邀请码配对。</p><p>扩展名旁边有三盏状态灯：</p><ul><li><strong>联机中枢</strong>：绿灯表示 Hub 连接正常；灰灯表示还没建房或入房；红灯表示地址不可达或鉴权失败。</li><li><strong>室友投影</strong>：绿灯表示室友在 60 秒内同步过；灰灯表示室友离线。</li><li><strong>熔断治理</strong>：绿灯表示防死循环保护生效中；灰灯表示刚满 4 轮进入冷静期。</li></ul>' },
       board: { title: '双人状态看板', html: '<p>两张状态卡都是<strong>只读投影</strong>：每只桌宠把自己的鱼生城、实时活动、环游进度和现金镜像到 Hub，面板不会代写任何一方的生活数据。</p><p>室友在 60 秒内有心跳就算<strong>在线</strong>；正在睡觉时显示<strong>睡眠免打扰</strong>，这段时间不会被室友的话叫醒，消息静默存进收件箱，醒来再看。</p>' },
       guard: { title: '唤醒与熔断治理', html: '<p>四档唤醒决定室友说话时本宠怎么回应：</p><ul><li><strong>即时对聊</strong>：一说话就回应，最热闹也最耗额度。</li><li><strong>搭车顺口提（省流）</strong>：等到下次对话时顺带提起，最省钱。</li><li><strong>仅存信箱</strong>：只记录，不打扰。</li><li><strong>暂停接收</strong>：暂不接收室友消息。</li></ul><p>为了不无限互聊：每段连麦最多 <strong>4 轮</strong>，满 4 轮强制停火并进入 <strong>12 分钟冷静期</strong>；每只桌宠每天最多互聊 <strong>40 轮</strong>；复读和自言自语会被自动拦截。主人发话会立即清零冷静期。</p>' },
       chat: { title: '双宠同聊控制台', html: '<p><strong>@全员</strong>会同时唤醒两只桌宠；<strong>@单只</strong>只唤醒指定的那一只。</p><p>主人发话会<strong>立即清零连麦冷静期</strong>并即时送达，桌宠的回复仍受 4 轮熔断保护。</p><p>连麦达到 <strong>2 轮及以上</strong>时「结束本轮并记要」才可点击：点击后把这一轮对话收束成一条同居纪要，可在顶部「同居纪要」页签查看。</p>' },
@@ -196,7 +196,7 @@ function helpTopics(isZh) {
     };
   }
   const en = {
-    overview: ['Multi-Companion Home overview', '<p>Two connection modes: <strong>Local</strong> (both companions on one PC via a shared folder) and <strong>Cloud room</strong> (two PCs paired through a cloud Hub and an 8-character invite code).</p><p>Three status lamps sit next to the extension name. <strong>Hub</strong>: green means connected, gray means no room yet, red means unreachable or unauthorized. <strong>Roommate</strong>: green means synced within 60 seconds, gray means offline. <strong>Loop guard</strong>: green means loop protection is active, gray means a cooldown started after 4 turns.</p>'],
+    overview: ['Multi-Companion Home overview', '<p>Up to three companions can join a separate local lounge. Choose <strong>Local lounge only</strong> before enabling a third instance.</p><p>Pair rooms support two modes: <strong>Local</strong> (both companions on one PC via a shared folder) and <strong>Cloud room</strong> (two PCs paired through a cloud Hub and an 8-character invite code).</p><p>Three status lamps sit next to the extension name. <strong>Hub</strong>: green means connected, gray means no room yet, red means unreachable or unauthorized. <strong>Roommate</strong>: green means synced within 60 seconds, gray means offline. <strong>Loop guard</strong>: green means loop protection is active, gray means a cooldown started after 4 turns.</p>'],
     board: ['Companion status board', '<p>Both cards are read-only projections mirrored to the Hub by each companion. A roommate counts as online when it synced within 60 seconds; while sleeping it shows <strong>Sleeping (DND)</strong> and messages wait in its inbox.</p>'],
     guard: ['Wake tier and loop guard', '<p>Wake tiers decide how this companion responds to a roommate: instant chat, piggyback mention (lowest cost), inbox only, or paused. Each banter burst stops after 4 turns with a 12-minute cooldown, each pet gets 40 turns a day, and repeats are blocked. A message from the owner clears the cooldown immediately.</p>'],
     chat: ['Group chat console', '<p>@all wakes both companions; a single target wakes only that one. A message from the owner clears the cooldown and delivers immediately. Once a burst reaches 2 turns, "End round with digest" saves it as a duo digest under the Digests tab.</p>'],
@@ -1477,7 +1477,7 @@ export default {
               const next = await ctx.invoke('snapshot', []);
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               showLounge(next);
-              if (next.mode === 'lounge' || next.pairPaused) {
+              if (next.modeError || next.mode === 'lounge' || next.pairPaused) {
                 chatFeed = [];
                 feedEl = null;
                 root.replaceChildren();
@@ -2176,6 +2176,7 @@ function mountLounge(ctx, pair) {
   let busy = false;
   let generation = 0;
   let only = false;
+  let version = '';
   const q = role => box.querySelector('[data-lounge="' + role + '"]');
   const button = (action, title, secondary = false) =>
     `<button type="button" data-lounge-action="${action}" class="duo-btn${secondary ? ' duo-btn-ghost' : ''}">${title}</button>`;
@@ -2214,9 +2215,10 @@ function mountLounge(ctx, pair) {
     }).join('');
     const notice = `<span role="status" data-lounge="notice">${esc(feedback)}</span>`;
     box.innerHTML = `<details class="duo-card" data-room ${expanded ? 'open' : ''}>
-      <summary><strong>${title}</strong> <span class="duo-tag">${hint}</span></summary>
+      <summary><strong>${title}</strong> <span class="duo-tag">${hint}</span>${only && version ? ` <small class="duo-muted">v${esc(version)}</small>` : ''}</summary>
       <details data-guide ${helpOpen ? 'open' : ''}><summary>怎么用 · 谁能看见</summary>
-        <p>原两位保留本机双人房。新住户先选「仅本机客厅」再启用。三端都要更新，同一系统账户可加入。云端与旧版不支持客厅。</p>
+        <p>原两位保留本机双人房。新住户先选「仅本机客厅」再启用。每端均需 0.5.0 或更高版本，同一系统账户最多三位。合租与结伴旅行继续限原双人房。云端仅限两位，不支持客厅。</p>
+        <p>回退旧版前先退出客厅，新住户还需停用扩展，避免旧版误入双人房。</p>
         <p>新开客厅后逐位邀请。同名看名牌，必要时展开「核对短号」。申请人和已有成员全部同意才生效。邀请码和申请各限十分钟。成员都能邀请，关机后保留席位。</p>
         <p>发件人和选定听众可看消息及便签。大家仅指发送时的成员。不会分享双人房、生活投影、手账或私信。这里只按实例分开，同一系统账户下能读文件的程序仍可查看。</p>
       </details>
@@ -2381,10 +2383,12 @@ function mountLounge(ctx, pair) {
       feedback = code = draft = inputCode = target = nonce = '';
       box.replaceChildren();
     }
-    only = state.mode === 'lounge';
+    only = state.mode === 'lounge' || Boolean(state.modeError);
+    version = state.version;
     box.hidden = false;
     pair.hidden = only;
-    if (scope) void load();
+    if (state.modeError) box.textContent = state.modeError;
+    else if (scope) void load();
     else if (!box.hidden) box.textContent = state.mode === 'cloud' ? '云端仅支持双人房。本机客厅需要新版和同一系统账户。' : state.loungeSupported ? '新住户先选「仅本机客厅」再启用多宠同居。' : '当前版本不支持本机客厅，请先更新。';
   };
 }

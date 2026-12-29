@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import pkg from '../package.json' with { type: 'json' };
 import { promisify } from 'node:util';
 import { DuoWorld, DUO_DEFAULTS } from '../src/index.ts';
 
@@ -19,7 +20,7 @@ function screen(dark,width,paired,normal) {
     :root[data-color-mode="dark"] { color-scheme:dark; --ink:#ecf0f3; --ink-soft:#bdcbd1; --paper:#101921; --sheet:#192833; --sheet-2:#203441; --line:#49606e; --accent:#83dcc8; --on-accent:#101921; }
     main { width:${width}px; max-width:100%; }
     body { margin:0; background:var(--paper); }
-    ${readFileSync(new URL('../web/panel-dev.css', import.meta.url),'utf8')}
+    ${readFileSync(new URL('../' + pkg.cortico.webUiStyle, import.meta.url),'utf8')}
   </style><body><main></main>
   <script type="module">
   import panel from './panel.js';
@@ -59,6 +60,8 @@ function screen(dark,width,paired,normal) {
     await tick();
     require(!!root.querySelector('[data-role=chat-input]')===${paired},'pair-visible-only-when-enabled');
     root.querySelector('[data-room]').open=true;
+    require(root.querySelector('[data-guide]').textContent.includes('回退旧版前先退出客厅'),'rollback-advice');
+    require(root.querySelector('[data-guide]').textContent.includes('新住户还需停用扩展'),'old-client-advice');
     await click('create');
     require(field('target').disabled && field('target').selectedOptions[0].textContent.includes('邀请'),'alone');
     for (let i=0;i<2;i++) {
@@ -105,11 +108,12 @@ function screen(dark,width,paired,normal) {
       const ids=['abcdef01-0000','abcdef01-1000','abcdef01-2000'].map(x=>x+'-4000-8000-000000000000');
       const members=[{id:'self',name:'橘子'},...ids.slice(0,2).map(id=>({id,name:'同名'}))];
       let poll;
+      let state={loungeSupported:true,enabled:true,mode:'lounge'};
       const mock={state:'joined',me:'self',key:'fixture',members,unread:0,
         messages:[{sender:'self',target:ids[2],audience:'同名 · abcdef01',at:Date.now(),body:'仅历史'}]};
       panel.panels.main.mount({root:probe,language:'zh',signal:new AbortController().signal,
         interval(fn,ms){if(ms===4000)poll=fn},
-        invoke:async method=>method==='snapshot'?{loungeSupported:true,enabled:true,mode:'lounge'}:structuredClone(mock)});
+        invoke:async method=>method==='snapshot'?state:structuredClone(mock)});
       await tick();
       const choices=()=>Object.fromEntries([...probe.querySelectorAll('[data-lounge=target] option')].slice(2).map(o=>[o.value,o.textContent]));
       const first=choices();
@@ -118,6 +122,9 @@ function screen(dark,width,paired,normal) {
       require(probe.querySelector('.duo-lounge-address').textContent.includes('已退出'),'retired-short-id');
       members.reverse();poll();await tick();
       require(choices()[ids[0]]===first[ids[0]] && choices()[ids[1]]===first[ids[1]],'stable-after-reorder');
+      state={mode:null,enabled:false,modeError:'联机模式无效，请在设置中重新选择。'};
+      poll();await tick();
+      require(probe.textContent.includes('联机模式无效')&&!probe.querySelector('[data-room],[data-role=chat-input]'),'invalid-mode-pauses-both');
     } else {
       enter('draft','等你回来再说');
       await invoke('depart',[target]);
@@ -162,7 +169,7 @@ for (const [width,dark,paired=false,normal=false] of [[900,false],[360,false],[3
     const server=createServer(async(req,res)=>{
       const json = data => {res.setHeader('content-type','application/json');res.end(JSON.stringify(data));};
       if(req.url===path) {res.setHeader('content-type','text/html; charset=utf-8');res.end(screen(dark,width,paired,normal));return;}
-      if(req.url===path+'panel.js') {res.setHeader('content-type','text/javascript');res.end(readFileSync(new URL('../web/panel-dev.js',import.meta.url)));return;}
+      if(req.url===path+'panel.js') {res.setHeader('content-type','text/javascript');res.end(readFileSync(new URL('../' + pkg.cortico.webUiClient,import.meta.url)));return;}
       if(req.url!==path+'rpc'||req.method!=='POST'){res.writeHead(404);res.end();return;}
       try {
         let body='';for await(const part of req)body+=part;

@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { DUO_DEFAULTS, DuoHubStore, DuoWorld, connectOrSpawnHub } from '../src/index.ts';
+import { DUO_DEFAULTS, DuoHubStore, DuoWorld, connectOrSpawnHub, normalizeDuoMode } from '../src/index.ts';
 import { syncAgreedTripTicket } from '../src/bridge-ticket.ts';
 import { LocalLounge } from '../src/lounge.ts';
 
@@ -263,6 +263,28 @@ test('旧房拒绝第三人，已污染旧库暂停快照、危险操作和旅�
     assert.equal(store.listPets().length, 3);
     for (const pet of [a,b]) assert.ok(!existsSync(join(pet.dataDir, 'duo-agreed-trip.json')));
   } finally { store.close(); }
+});
+
+test('误填模式暂停连接，保留缺少模式字段的旧双人设置，面板不能把空值当作切换到本机', async t => {
+  const { open, hubDir, loungeDir } = sandbox(t);
+  const a = await open('a', 'lougne');
+  assert.ok(!existsSync(hubDir));
+  const paused = await a.invoke('snapshot');
+  assert.equal(paused.snapshot, null);
+  assert.match(paused.modeError, /联机模式.*仅本机客厅/);
+  assert.match(a.world.envPromptVars().HUB_DIR, /联机模式/);
+  await assert.rejects(a.run('create'), /联机模式/);
+  for (const tool of a.world.tools()) assert.ok((await tool.handler({})).failed);
+  assert.ok(!existsSync(loungeDir));
+  assert.ok(!existsSync(hubDir));
+  assert.equal(normalizeDuoMode(undefined), 'local');
+  delete a.cfg.mode;
+  await a.world.tick();
+  assert.equal((await a.invoke('snapshot')).mode, 'local');
+  for (const bad of ['', 'lougne', null, false, undefined]) {
+    await assert.rejects(a.invoke('setMode', bad), /联机模式/);
+    assert.equal(a.cfg.mode, undefined);
+  }
 });
 
 test('客厅入口只在本机。原双人房工具不得把缺参数或错地址降级为广播', async t => {

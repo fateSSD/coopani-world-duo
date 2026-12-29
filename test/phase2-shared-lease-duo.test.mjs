@@ -185,9 +185,7 @@ test('DL-15 / DL-17：面板合租小屋只读卡与二次确认退租（无强�
   assert.ok(panelCode.includes("'dissolveSharedLease'"), '确认后退租调用 dissolveSharedLease RPC');
   assert.ok(!panelCode.includes("'proposeLease'") && !panelCode.includes("'acceptLease'"), '面板严禁出现强签/代签 RPC');
 
-  // 当前 package.json 已升至 0.2.3 时活跃面板文件名必须同步
-  // Development builds must not overwrite a published panel.
-  const panel = pkg.version === '0.4.2' ? 'dev' : pkg.version;
+  const panel = pkg.version;
   assert.equal(pkg.cortico.webUiClient, 'web/panel-' + panel + '.js');
   assert.equal(pkg.cortico.webUiStyle, 'web/panel-' + panel + '.css');
   assert.ok(existsSync(new URL('../' + pkg.cortico.webUiClient, import.meta.url)));

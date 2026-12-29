@@ -29,8 +29,10 @@ export function duoConfigOptions(kind: string, language?: string): Array<{ value
 
 export const DEFAULT_CLOUD_HUB_URL = 'https://hub.cooppetsjourney.top';
 
-export function normalizeDuoMode(v: unknown): DuoMode {
-  return v === 'cloud' || v === 'lounge' ? v : 'local';
+export function normalizeDuoMode(v: unknown): DuoMode | null {
+  // Only a missing legacy field defaults to the pair. Never register a typo.
+  if (v === undefined) return 'local';
+  return v === 'local' || v === 'cloud' || v === 'lounge' ? v : null;
 }
 
 export function normCloudHubUrl(raw: unknown): string {
@@ -120,8 +122,8 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
             'x-options': `${DUO_WORLD_ID}.mode`,
             title: isZh ? '联机模式' : 'Connection Mode',
             description: isZh
-              ? '新住户请先选「仅本机客厅」再启用。原两位保留本机双人房（默认），可另开客厅。云端仅双人。旧版不支持客厅。'
-              : 'Select lounge BEFORE enabling a new instance. Keep local for an existing pair. Cloud is for two only.',
+              ? '新住户先选「仅本机客厅」再启用。原两位保留本机双人房（默认），可另开三人客厅。云端仅双人。回退旧版前请先退出客厅，新住户还需停用扩展。'
+              : 'Select lounge only before enabling a new instance. Keep local for an existing pair. Cloud is for two only. Leave the lounge before downgrading and disable the extension on the third instance.',
             'x-hot': true,
           },
           [`worlds.${DUO_WORLD_ID}.cloudHubUrl`]: {

@@ -8,8 +8,10 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PKG_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
-const PANEL_JS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.2.js'), 'utf8');
-const PANEL_CSS = readFileSync(join(PKG_ROOT, 'web', 'panel-0.4.2.css'), 'utf8');
+// Keep the previous pair-only snapshots to exercise the current panel with an older world.
+const pkg = JSON.parse(readFileSync(join(PKG_ROOT, 'package.json'), 'utf8'));
+const PANEL_JS = readFileSync(join(PKG_ROOT, pkg.cortico.webUiClient), 'utf8');
+const PANEL_CSS = readFileSync(join(PKG_ROOT, pkg.cortico.webUiStyle), 'utf8');
 
 function findChrome() {
   const candidates = [
@@ -679,7 +681,7 @@ test('真无头 Chrome：四档视口 × 浅深色零横向溢出 + 协作动态
 });
 
 test('面板假 DOM：stableSnap 纳入消息文本/作者/sharedLease/coopOps 阶段与单龄并排除纯心跳时间戳', async () => {
-  const panel = (await import('../web/panel-0.4.2.js')).default;
+  const panel = (await import('../' + pkg.cortico.webUiClient)).default;
   // 复用 panel-chat.test.mjs 同等最小 DOM 壳
   function makeEl(tag = 'div') {
     const el = {

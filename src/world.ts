@@ -105,12 +105,13 @@ const PKG_FILE = fileURLToPath(new URL('../package.json', import.meta.url));
 
 const PKG_VERSION: string = (() => {
   try {
-    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '0.2.1';
+    return (JSON.parse(readFileSync(PKG_FILE, 'utf8')) as { version?: string }).version ?? '未知';
   } catch {
-    return '0.2.1';
+    return '未知';
   }
 })();
 
+const MODE_ERROR = '联机模式无效，已暂停连接。请在设置中重新选择，新住户选「仅本机客厅」。';
 const HOME_SCENE_RE = /家里|卧室|客厅|厨房|浴室|书房|阳台|自家|小书桌|餐桌|沙发/;
 
 export function formatPeerLiveStatus(pet: PetProjection, nowMs: number = Date.now()): string {
@@ -708,8 +709,13 @@ export class DuoWorld implements World {
     }
   }
 
-  private resolveMode(): DuoMode {
+  private resolveMode(): DuoMode | null {
     return normalizeDuoMode(this.cfg.mode);
+  }
+
+  private inPairMode(): boolean {
+    const mode = this.resolveMode();
+    return mode === 'local' || mode === 'cloud';
   }
 
   private resolveCloudHubUrl(): string {
@@ -953,7 +959,7 @@ export class DuoWorld implements World {
     opts: { roomId?: string; pets?: Array<{ petId: string; petName: string }> } = {},
   ): void {
     try {
-      if (this.resolveMode() === 'lounge') return;
+      if (!this.inPairMode()) return;
       const t = trip === undefined ? (this.lastSnapshot?.trip ?? null) : trip;
       const pets = opts.pets ?? (this.lastSnapshot?.pets ?? []).map((p) => ({ petId: p.petId, petName: p.petName }));
       const logger = (this.log ?? this.host?.log) as { warn?: (m: string) => void } | undefined;
@@ -1343,7 +1349,7 @@ export class DuoWorld implements World {
 
   private async handleIncomingMessage(msg: DuoMessage, fromSse = false): Promise<void> {
     if (!this.host || this.stopped) return;
-    if (this.resolveMode() === 'lounge') return;
+    if (!this.inPairMode()) return;
     if (fromSse && Date.now() < this.archiveBackoffUntilMs) return;
     const myId = this.resolvePetId();
     if (msg.originPetId === myId) return;
@@ -1541,7 +1547,7 @@ export class DuoWorld implements World {
   }
 
   onHandoffEnded(): void {
-    if (this.stopped || !this.host || this.resolveMode() === 'lounge') return;
+    if (this.stopped || !this.host || !this.inPairMode()) return;
     this.handoffQuietUntilMs = Date.now() + 30_000;
     if (this.client) {
       void this.client.syncPet(this.readLocalProjection()).catch(() => {});
@@ -1650,8 +1656,9 @@ export class DuoWorld implements World {
     if (this.stopped || !this.cfg.enabled || !this.host || gen !== this.runGen) return;
     const nowMs = Date.now();
     this.lastTickAt = nowMs;
-    if (this.resolveMode() !== 'cloud') this.noticeLounge(gen);
-    if (this.resolveMode() === 'lounge') {
+    const mode = this.resolveMode();
+    if (mode === 'local' || mode === 'lounge') this.noticeLounge(gen);
+    if (!mode || mode === 'lounge') {
       if (this.client || this.ownedServer) await this.disconnectHub();
       this.lastSnapshot = null;
       return;
@@ -1813,7 +1820,8 @@ export class DuoWorld implements World {
     if (this.stopped || gen !== this.runGen) return;
 
     this.scheduleNextTick(gen);
-    host.log.info(`多宠同居已启动 v${PKG_VERSION}（mode=${this.resolveMode()}）`);
+    if (!this.resolveMode()) host.log.warn(MODE_ERROR);
+    else host.log.info(`多宠同居已启动 v${PKG_VERSION}（mode=${this.resolveMode()}）`);
   }
 
   async stop(): Promise<void> {
@@ -1870,7 +1878,15 @@ export class DuoWorld implements World {
   }
 
   envPromptVars(): Record<string, string> {
-    const isCloud = this.resolveMode() === 'cloud';
+    const mode = this.resolveMode();
+    if (!mode || mode === 'lounge') {
+      return {
+        PET_NAME: this.resolvePetName(),
+        PET_ID: this.resolvePetId(),
+        HUB_DIR: mode ? '仅本机客厅（不接入双人房）' : MODE_ERROR,
+      };
+    }
+    const isCloud = mode === 'cloud';
     const url = isCloud ? this.resolveCloudHubUrl() : '';
     const petId = isCloud
       ? (this.cloudAuth?.petId || (url ? readCloudHubAuth(this.opts.dataDir, url)?.petId : '') || this.resolvePetId())
@@ -1883,7 +1899,7 @@ export class DuoWorld implements World {
     return {
       PET_NAME: this.resolvePetName(),
       PET_ID: petId,
-      HUB_DIR: this.resolveMode() === 'lounge' ? '仅本机客厅（不接入双人房）' : hubInfo,
+      HUB_DIR: hubInfo,
     };
   }
 
@@ -1892,7 +1908,7 @@ export class DuoWorld implements World {
   }
 
   private async ensureClientForTool(): Promise<IDuoHubClient | null> {
-    if (!this.host || this.stopped || this.resolveMode() === 'lounge') {
+    if (!this.host || this.stopped || !this.inPairMode()) {
       return null;
     }
     if (this.resolveMode() === 'cloud') {
@@ -1915,7 +1931,7 @@ export class DuoWorld implements World {
   }
 
   private isReady(): boolean {
-    return Boolean(this.cfg.enabled && this.host && !this.stopped);
+    return Boolean(this.cfg.enabled && this.host && !this.stopped && this.resolveMode());
   }
 
   private noticeLounge(gen: number): void {
@@ -2467,6 +2483,7 @@ export class DuoWorld implements World {
     return tools.map(tool => ({
       ...tool,
       handler: async (args, ...rest) => {
+        if (!this.resolveMode()) return { failed: true, text: MODE_ERROR };
         const only = this.resolveMode() === 'lounge';
         const requested = args?.scope === 'lounge';
         if (requested || (only && tool.name === 'duo_status' && !args?.scope)) {
@@ -3810,7 +3827,7 @@ export class DuoWorld implements World {
   /** 原子写出白名单脱敏的 `duo-public.json`（含真实 `expiresAtMs`，严禁便签正文或私密原件）。 */
   private writeDuoPublicSnapshot(snap: HubSnapshot): void {
     const mode = this.resolveMode();
-    if (!this.opts.dataDir || mode === 'lounge' || snap.pets.length > 2) return;
+    if (!this.opts.dataDir || !mode || mode === 'lounge' || snap.pets.length > 2) return;
     try {
       const nowMs = Date.now();
       const myId = this.resolvePetId();
@@ -4552,7 +4569,7 @@ export class DuoWorld implements World {
   }
 
   private buildLamps(isZh: boolean): WorldLamp[] {
-    if (this.resolveMode() === 'lounge') return [];
+    if (!this.inPairMode()) return [];
     const snap = this.lastSnapshot;
     const isCloud = this.resolveMode() === 'cloud';
     const myId = this.resolvePetId();
@@ -4675,10 +4692,10 @@ export class DuoWorld implements World {
           id: 'main',
           title: isZh ? '多宠同居' : 'Multi-Companion Home',
           description: isZh
-            ? '双宠实时状态、同聊控制台、客厅冰箱贴、熔断治理与结伴/合租看板。'
-            : 'Live companion status, group chat console, fridge notes, loop guard, and household/trip/lease board.',
+            ? '本机客厅最多三位，可发话或留便签。原双人房另有聊天、冰箱贴、结伴旅行和本机合租。'
+            : 'Local lounge for up to three. Pair rooms retain chat, fridge notes, trips and local leases.',
         },
-        ...(this.resolveMode() === 'lounge' ? [] : [{
+        ...(!this.inPairMode() ? [] : [{
           id: 'digests',
           title: isZh ? '同居纪要' : 'Duo Digests',
           description: isZh
@@ -4694,6 +4711,12 @@ export class DuoWorld implements World {
         const myName = this.resolvePetName();
         const mode = this.resolveMode();
         const ready = this.isReady();
+        if (!mode) {
+          if (panel === 'main' && (!method || method === 'snapshot')) {
+            return { version: PKG_VERSION, enabled: false, mode, snapshot: null, modeError: MODE_ERROR };
+          }
+          throw new Error(MODE_ERROR);
+        }
         if (method === 'lounge') {
           if (panel !== 'main' || mode === 'cloud') throw new Error('云端仅支持双人房。请在新版的本机主面板使用客厅。');
           if (!ready) throw new Error('请先启用多宠同居，新住户请先选「仅本机客厅」。');
@@ -4859,6 +4882,7 @@ export class DuoWorld implements World {
 
         if (method === 'setMode') {
           const nextMode = normalizeDuoMode(argList[0]);
+          if (!nextMode || argList[0] === undefined) throw new Error('联机模式无效，未切换。请在设置中重新选择。');
           return await this.runExclusive(async () => {
             if (this.stopped || !this.host) return { ok: false, mode: nextMode };
             if (nextMode !== this.resolveMode()) {
@@ -5092,6 +5116,7 @@ export class DuoWorld implements World {
           const client = await this.ensureClientForTool();
           if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
           const preMode = this.resolveMode();
+          if (!preMode || preMode === 'lounge') throw new Error('联机模式已变更，请刷新面板。');
           const preHubDir = this.resolveHubDir();
           const preCloudUrl = this.resolveCloudHubUrl();
           const preCloudRoom = this.cloudRoom ? { ...this.cloudRoom } : null;

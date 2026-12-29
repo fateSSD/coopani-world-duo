@@ -449,7 +449,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
       },
       tags: ['write', 'read'],
       summary: {
-        zh: '保存、查阅、附议共鸣或软失效双宠同居纪要（仅共振与自动收束条目同步至开放手账收件箱）。',
+        zh: '保存、查阅、附议共鸣或软失效双人房纪要（仅共振与自动收束条目同步至开放手账收件箱）。',
         en: 'Save, list, second, or supersede duo digests (only resonant and auto digests sync to keepsake-inbox).',
       },
     },
@@ -458,15 +458,15 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       type: 'duo.message',
       description: {
-        zh: '收到室友通过 Hub（本机或云端房间）发来的消息、开饭提醒或结伴行程通知；按 wakeTier 自动分派实时唤醒或 piggyback 搭车投递。',
-        en: 'Incoming roommate message, meal notice, or trip notification delivered by the Hub.',
+        zh: '收到双人房的消息、开饭提醒或结伴行程通知，按唤醒档位投递。本机客厅只捎带未读提示，不含正文。',
+        en: 'Pair messages, meal notices or trip updates. Local lounge reminders contain no message text.',
       },
       trigger: 'piggyback',
     },
     {
       type: 'duo.human_say',
       description: {
-        zh: '主人在双宠同居群聊控制台发话（群聊广播或单独对你）；无视 digest 搭车档实时唤醒，可直接回复。',
+        zh: '用户在双人房群聊控制台发话（群聊广播或单独对你）；无视 digest 搭车档实时唤醒，可直接回复。',
         en: 'Owner speaking in the duo chat console (group broadcast or direct); delivered immediately regardless of wake tier.',
       },
       trigger: 'debounce',

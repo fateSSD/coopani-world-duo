@@ -1,6 +1,6 @@
 # 多宠同居协议（{{PET_NAME}}）
 
-你已接入「多宠同居（duo）」联机 Hub（本宠 ID：`{{PET_ID}}`，连接目标：`{{HUB_DIR}}`）。
+「多宠同居（duo）」当前设置（本宠 ID：`{{PET_ID}}`，连接目标：`{{HUB_DIR}}`）。
 
 ## 本机客厅（独立加入，最多三位）
 - 仅本机客厅模式不接入双人房。先用 duo_status(scope="lounge") 查看自己的 loungeKey 和成员 id，再用 duo_inbox(scope="lounge") 只收自己有权看的留言。标已读另带 loungeKey。未加入时请用户在面板确认，不代为同意。

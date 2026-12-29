@@ -102,10 +102,14 @@ test('manifest, 3-way sync, config prefixes, and pronoun rules', () => {
   const envPrompt = readFileSync(join(PKG_ROOT, 'ENV_PROMPT.md'), 'utf8');
 
   assert.equal(pkg.keywords[0], 'cortico-world');
+  assert.equal(pkg.name, 'coopani-world-duo');
+  assert.equal(pkg.cortico.displayName, '多宠同居');
+  assert.equal(pkg.cortico.locales.zh.displayName, pkg.cortico.displayName);
+  assert.equal(DUO_DEF.label, pkg.cortico.displayName);
+  assert.equal(DUO_WORLD_ID, 'duo');
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
-  // Development builds must not overwrite a published panel.
-  const panel = pkg.version === '0.4.2' ? 'dev' : pkg.version;
+  const panel = pkg.version;
   assert.equal(pkg.cortico.webUiClient, 'web/panel-' + panel + '.js');
   assert.equal(pkg.cortico.webUiStyle, 'web/panel-' + panel + '.css');
   assert.ok(existsSync(join(PKG_ROOT, pkg.cortico.webUiClient)));
