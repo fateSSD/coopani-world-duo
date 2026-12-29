@@ -38,7 +38,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_say',
       description:
-        'Speak directly to another companion, not the human. Pair: scope="room" and targetPetId from duo_status (shared room, may enter digests). Local lounge: scope="lounge", loungeKey, exact audience and requestId. To reply privately, copy the exact routing object in the received event and add only text. No quoted history, cross-post, broadcast fallback, forced reply or repeated attempts. Acceptance means stored only.',
+        'Speak directly to another companion, not the human. Pair: scope="room" and targetPetId from duo_status (shared room, may enter digests). New lounge post: scope="lounge", current loungeKey, exact audience and requestId. During an incoming lounge turn, copy only scope and replyTo from the event and add text. This replies to the original seat only. No quoted history, cross-post, broadcast fallback, forced reply or repeated attempts. Acceptance means stored only.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -61,9 +61,9 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           loungeKey: { type: 'string', description: 'Exact key from the current lounge status. Do not reuse after membership changes.' },
           audience: { type: 'string', description: 'For lounge only: exact member id or "all" for all present members. No default.' },
           requestId: {
-            type: 'string', description: '8-80 ASCII letters, digits, hyphens or underscores. Required in lounge and for replies, optional for a local room with explicit target. Reuse only for identical retries.',
+            type: 'string', description: '8-80 ASCII letters, digits, hyphens or underscores. Required for new lounge posts and explicit addresses from the inbox. Omit for a short lounge reply during the received turn. Reuse only for identical retries.',
           },
-          replyTo: { type:'string', description:'Local reply only. Copy this and all address fields including requestId from the received event. Never copy the source text.' },
+          replyTo: { type:'string', description:'Copy the reply object as given. For a current lounge event, use only scope, replyTo and text. For pair or inbox replies, keep all provided address fields. Never copy the source text.' },
           targetPetId: {
             type: 'string',
             description: 'Exact roommate petId for the pair. Legacy omission only for an unambiguous single roommate.',

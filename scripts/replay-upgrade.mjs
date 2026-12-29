@@ -47,6 +47,7 @@ oldA.run(send,'',false,now);
 const newA=new NewLounge(a,room), newB=new NewLounge(b,room);
 assert.equal(newB.run().listening,false);
 assert.equal(newB.run({op:'inbox'}).messages[0].body,send.text);
+assert.equal(newA.run({op:'inbox'}).messages[0].delivery,'旧版留言，交付回执不明');
 for (const x of [newA,newB]) panel(x,'listen',{enabled:true});
 assert.equal(newB.run({op:'pick'}).messages.length,0);
 newA.run({...send,requestId:'new_post',canWake:true,text:'新增定向话'},'',false,now+21000);
@@ -63,6 +64,7 @@ for (const x of [newA,newB,oldC]) panel(x,'approve',{candidate:guest.me});
 panel(oldC,'leave');
 assert.equal(newB.run().listening,false);
 assert.equal(newA.run().listening,false);
+assert.equal(newA.run({op:'inbox'}).messages[1].delivery,'仅作留言');
 for(const x of [newA,newB]) panel(x,'listen',{enabled:true});
 assert.deepEqual(newB.run({op:'pick'},'',false,now+43000).messages,[]);
 assert.equal(newB.run({op:'inbox'}).messages.length,2);
@@ -88,6 +90,7 @@ if (priorPkg) {
   const [u,v]=[a,b].map(dir=>new NewLounge(dir,other));
   assert.ok(!v.run().listening && !u.run().listening);
   assert.deepEqual(v.run({op:'inbox'}).messages.map(m=>m.live),[2,0]);
+  assert.deepEqual(u.run({op:'inbox'}).messages.map(m=>m.delivery),['已进入会话','旧版留言，交付回执不明']);
   for (const actor of [u,v]) panel(actor,'listen',{enabled:true});
   assert.deepEqual(v.run({op:'pick'},'',false,now+45000).messages,[]);
   x.run({...address,text:'旧端重写',requestId:'reopen_old'},'',false,now+45000);
@@ -97,6 +100,9 @@ if (priorPkg) {
   panel(y,'listen',{enabled:true});
   assert.equal(v.run().listening,false);
   assert.equal(v.run({op:'inbox'}).messages[0].live,2);
+  const mixed=u.run({...address,text:'新版发往旧授权席',requestId:'mixed_seats',canWake:true},'',false,now+67000);
+  assert.equal(mixed.delivery,'仅作留言');
+  assert.deepEqual(y.run({op:'pick'},'',false,now+90000).messages,[]);
   console.log('0.5.1 old receipt survives. Old pending posts, new legacy writes and legacy opt-ins do not wake a new receiver.');
 }
 

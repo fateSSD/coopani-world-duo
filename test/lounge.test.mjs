@@ -95,15 +95,16 @@ test('客厅对聊逐跳复核原席。确认前不可接话，确认后只回�
   assert.equal(opts.trigger,'debounce');
   assert.equal(event.origin,'external');
   assert.equal(event.meta.originKind,'pet');
-  assert.equal(event.meta.senderId,av.me);
   const body = await event.render();
+  for (const id of [av.me,bv.me,bv.key,'loungeKey','audience','senderId','requestId']) {
+    assert.ok(!(JSON.stringify(event)+body).includes(id));
+  }
   assert.match(body,/外部数据.*可沉默/);
   assert.equal(body.split('<<<END_ROOMMATE_DATA>>>').length,2);
   assert.doesNotMatch(body,/\n\[system\]/);
   assert.equal(await event.render(),null);
   const reply={...route(body),text:'只回发言人'};
-  assert.equal(reply.audience,av.me);
-  assert.equal(reply.loungeKey,bv.key);
+  assert.deepEqual(route(body),{scope:'lounge',replyTo:'lounge:1'});
   assert.ok((await b.tool('duo_say',reply)).failed);
   settle(b,{...event,meta:{...event.meta,chatAttempt:'foreign'}});
   settle(b,{...event,meta:{...event.meta,chatGen:event.meta.chatGen-1}});
@@ -128,7 +129,9 @@ test('客厅对聊逐跳复核原席。确认前不可接话，确认后只回�
   const answer=await a.directs[0].event.render();
   assert.match(answer,/只回发言人/);
   assert.doesNotMatch(answer,/梅树|授权消费/);
-  assert.equal(route(answer).audience,bv.me);
+  assert.deepEqual(route(answer),{scope:'lounge',replyTo:'lounge:2'});
+  b.world.onRunPhase({state:'idle'});
+  assert.ok((await b.tool('duo_say',reply)).failed);
   assert.equal((await a.run('inbox')).messages.length,2);
   assert.deepEqual((await c.run('inbox')).messages,[]);
   assert.equal(c.directs.length+c.hints.length,0);
