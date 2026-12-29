@@ -296,6 +296,64 @@ test('缺失授权修订或帖子修订时，就算旧写入方仍标待投也�
   assert.ok(posts.every(p=>p.live===0 && !p.replyable));
 });
 
+test('发送席能逐条核对状态。未交宿主可停，交出后撤权和迟到回执均不声称撤回或重唤', async t=>{
+  const {a,b,send,advance} = await talking(t);
+  const states = async () => {
+    const ui=(await a.run('inbox')).messages;
+    const tool=(await a.tool('duo_inbox',{scope:'lounge'})).text;
+    const rows=JSON.parse(tool.slice(tool.indexOf('[')));
+    assert.deepEqual(rows.map(p=>p.session),ui.map(p=>p.delivery));
+    assert.doesNotMatch(tool,/休息|睡眠|静默|预算|额度|handoff|attempt/);
+    return ui.map(p=>p.delivery);
+  };
+  assert.match((await send(1)).text,/等待核对/);
+  assert.deepEqual(await states(),['等待核对']);
+  b.cfg.wakeTier='quiet';
+  advance();
+  await b.world.tick();
+  assert.deepEqual(await states(),['仅作留言']);
+  b.cfg.wakeTier='full';
+  await send(2);
+  advance();
+  await b.world.tick();
+  const ev=b.directs.at(-1).event;
+  assert.match(await ev.render(),/第2条/);
+  assert.deepEqual(await states(),['仅作留言','交付回执不明']);
+  await a.issue('listen',{enabled:false});
+  await a.issue('listen',{enabled:true});
+  settle(b,ev);
+  assert.equal((await b.run('inbox')).messages[1].replyable,0);
+  assert.match((await send(2)).text,/交付回执不明/);
+  assert.deepEqual(await states(),['仅作留言','交付回执不明']);
+  await send(3);
+  advance();
+  await b.world.tick();
+  const ok=b.directs.at(-1).event;
+  assert.match(await ok.render(),/第3条/);
+  settle(b,ok);
+  settle(b,ok,'discarded');
+  assert.match((await send(3)).text,/已进入会话/);
+  await b.issue('leave');
+  assert.deepEqual(await states(),['仅作留言','交付回执不明','已进入会话']);
+});
+
+test('共享交付标记在私有回执遗失后仍阻止重唤。手工面板不能签收或制造已交宿主记录',async t=>{
+  const {a,b,bv,send,advance,reopen} = await talking(t);
+  await send(1);
+  advance();
+  await b.world.tick();
+  for (const op of ['handoff','received']) await assert.rejects(b.run(op,{key:bv.key,id:1,attempt:'wrong'}));
+  const ev=b.directs[0].event;
+  assert.match(await ev.render(),/第1条/);
+  await b.world.stop();
+  rmSync(join(b.dataDir,'duo-runtime-meta.json'));
+  const x=await reopen('b');
+  await x.world.tick();
+  assert.equal(x.directs.length,0);
+  assert.equal((await a.run('inbox')).messages[0].delivery,'交付回执不明');
+  assert.equal((await x.run('inbox')).messages[0].replyable,0);
+});
+
 test('对聊限时、掉线重连、未渲染租期、丢弃、丢回执、重启。不会靠已读或回执不明重唤',async t=>{
   const {b,send,advance,reopen}=await talking(t);
   await b.world.stop();

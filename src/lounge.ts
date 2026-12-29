@@ -48,11 +48,22 @@ const authorized = `p.kind='chat' AND p.manual=0 AND p.sender<>p.target AND EXIS
   JOIN seats t ON t.room=r.id AND t.id=p.target AND t.pending=0
   WHERE r.id=p.room AND r.revision=p.revision AND s.listenRevision=r.revision AND t.listenRevision=r.revision
     AND s.listenAfter>=0 AND s.listenAfter<p.id AND t.listenAfter>=0 AND t.listenAfter<p.id)`;
+
+// Only a positive receipt confirms session entry. Older direct messages have
+// no handoff marker, so an empty queue cannot prove that they stayed in mail.
+const delivery = `CASE
+  WHEN p.handoff='delivered' OR dest.live=2 THEN '已进入会话'
+  WHEN p.handoff IS NOT NULL THEN '交付回执不明'
+  WHEN p.revision IS NULL AND p.manual=0 AND p.target<>'all' AND p.kind='chat' THEN '旧版留言，交付回执不明'
+  WHEN dest.live=1 THEN '等待核对'
+  ELSE '仅作留言' END`;
 export interface Post {
   id: number; sender: string; label: string; target: string; audience: string;
   body: string; kind: string; at: number; manual: number; unread: number;
   live: number;
   replyable?: number;
+  delivery?: string;
+  handed?: number;
 }
 export const CHAT_FRESH_MS = 10 * MINUTE;
 export const loungeReply = (key: string, p: Post) => ({
@@ -69,7 +80,7 @@ export interface LoungeView {
   deadline?: number;
   code?: string;
   sent?: number;
-  queued?: boolean;
+  delivery?: string;
   listening?: boolean;
   availableAt?: number;
   turns?: number;
@@ -113,8 +124,9 @@ export class LocalLounge {
   run(input: Input = {}, displayName = '', manual = false, now = Date.now()): LoungeView {
     const op = input.op ?? 'status';
     const opening = op === 'create' || op === 'join';
-    const reading = op === 'status' || op === 'inbox' || op === 'pick' || op === 'received';
-    if (manual && (op === 'pick' || op === 'received')) throw new Error('此操作仅用于会话投递。');
+    const internal = op === 'pick' || op === 'received' || op === 'handoff';
+    const reading = op === 'status' || op === 'inbox' || internal;
+    if (manual && internal) throw new Error('此操作仅用于会话投递。');
     if (!manual && !reading && op !== 'send') throw new Error('请在本机客厅面板确认。');
     const actor = this.actor(opening);
     const dbPath = join(this.directory, 'lounge-v1.sqlite');
@@ -147,6 +159,10 @@ export class LocalLounge {
             WHEN NEW.listenAfter IS NULL AND NEW.listenRevision IS NOT NULL BEGIN
               UPDATE seats SET listenRevision=NULL WHERE id=NEW.id;
             END;`);
+      }
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('posts') WHERE name='handoff'").get()) {
+        db.exec(`ALTER TABLE posts ADD COLUMN handoff TEXT;
+          UPDATE posts SET handoff='delivered' WHERE id IN (SELECT post FROM copies WHERE live=2);`);
       }
       const result = this.execute(db, actor, input, displayName, manual, now);
       db.exec('COMMIT');
@@ -216,12 +232,23 @@ export class LocalLounge {
             (SELECT id FROM posts WHERE room=? AND (sender=? OR target=?))`).run(room.id, me.id, me.id);
         }
         break;
-      case 'received':
+      case 'handoff': case 'received': {
         if (typeof input.id !== 'number') throw new Error(CHANGED);
-        db.prepare(`UPDATE copies SET live=? WHERE seat=? AND post=? AND live=1 AND post IN (
-          SELECT p.id FROM posts p WHERE p.id=? AND p.room=? AND p.target=? AND p.at>? AND p.at<=? AND ${authorized})`)
-          .run(input.held ? 0 : 2, me.id, input.id, input.id, room.id, me.id, now-CHAT_FRESH_MS, now);
+        const pending = db.prepare(`SELECT p.handoff FROM posts p JOIN copies c ON c.post=p.id AND c.seat=p.target
+          WHERE p.id=? AND p.room=? AND p.target=? AND c.live=1 AND p.at>? AND p.at<=? AND ${authorized}`)
+          .get(input.id, room.id, me.id, now-CHAT_FRESH_MS, now);
+        if (op === 'handoff') {
+          if (!pending || pending.handoff !== null || typeof input.attempt !== 'string' || !input.attempt ||
+              now-room.lastTurn < 20_000 || room.turns >= Math.min(4, Number(input.turnLimit ?? 4))) throw new Error(CHANGED);
+          db.prepare('UPDATE posts SET handoff=? WHERE id=?').run(input.attempt,input.id);
+        } else if (pending && input.held && pending.handoff === null) {
+          db.prepare('UPDATE copies SET live=0 WHERE seat=? AND post=?').run(me.id,input.id);
+        } else if (pending && typeof input.attempt === 'string' && pending.handoff === input.attempt) {
+          db.prepare('UPDATE posts SET handoff=? WHERE id=?').run(input.discarded ? null : 'delivered',input.id);
+          if (!input.discarded) db.prepare('UPDATE copies SET live=2 WHERE seat=? AND post=?').run(me.id,input.id);
+        }
         break;
+      }
       case 'invite':
         if (before.length >= 3 || candidate) throw new Error('已有待确认申请或客厅已满三人。');
         code = randomBytes(8).toString('hex').toUpperCase();
@@ -270,11 +297,13 @@ export class LocalLounge {
     view.listening = view.members.some(s => s.id === me.id && s.listening);
     view.turns = now - room.lastTurn >= 12 * MINUTE ? 0 : room.turns;
     view.availableAt = room.lastTurn + (room.turns >= 4 ? 12 * MINUTE : 20_000);
-    if (sent) view.queued = !!db.prepare('SELECT 1 FROM copies WHERE post=? AND live=1').get(sent);
+    if (sent) view.delivery = String(db.prepare(`SELECT ${delivery} AS state FROM posts p
+      LEFT JOIN copies dest ON dest.post=p.id AND dest.seat=p.target WHERE p.id=?`).get(sent)?.state);
     if (op === 'pick') {
       // A panel read is independent of the model receipt. Revalidate both grants,
       // the exact audience and the current roster again at deferred render time.
-      view.messages = db.prepare(`SELECT p.*,c.unread,c.live FROM copies c JOIN posts p ON c.post=p.id
+      view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,
+        p.handoff IS NOT NULL AS handed,c.unread,c.live FROM copies c JOIN posts p ON c.post=p.id
         WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=1 AND ${authorized}
         AND p.at>? AND p.at<=? ORDER BY p.id`)
         .all(room.id, me.id, now-CHAT_FRESH_MS, now) as unknown as Post[];
@@ -285,11 +314,12 @@ export class LocalLounge {
     if (op === 'inbox') {
       const limit = typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.min(50, Math.max(1, input.limit)) : 50;
       view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,c.unread,
-        (SELECT live FROM copies WHERE post=p.id AND seat=p.target) AS live,
+        dest.live AS live, ${delivery} AS delivery,
         (c.live=2 AND p.target=c.seat AND p.at>? AND p.at<=? AND ${authorized}
           AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND
             (manual=1 OR (sender=c.seat AND request='answer_'||p.id)))) AS replyable
-        FROM copies c JOIN posts p ON p.id=c.post WHERE c.seat=? AND p.room=? AND p.at>?
+        FROM copies c JOIN posts p ON p.id=c.post LEFT JOIN copies dest ON dest.post=p.id AND dest.seat=p.target
+        WHERE c.seat=? AND p.room=? AND p.at>?
         AND (?=0 OR c.unread=1) ORDER BY p.id DESC LIMIT ?`)
         .all(now-CHAT_FRESH_MS, now, me.id, room.id, since, Number(input.unreadOnly === true), limit).reverse() as unknown as Post[];
       if (input.markRead === true) {
