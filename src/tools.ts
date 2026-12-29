@@ -21,7 +21,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_status',
       description:
-        'Read the current Hub connection state (localhost or cloud room), or use scope="lounge" for only the local lounge roster, key and unread count, without projections. Pair mode reports roommate life/journey projection, burst turn counter, cooldown status, household board summary, and active joint trip phase.',
+        'Find the address for duo_say and check wake settings. scope="room" for the pair (roommate petId, shared status, trip and cooldown); scope="lounge" for the separate local lounge (loungeKey, exact seat IDs, consent, unread count). Never guess by nickname.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -38,7 +38,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_say',
       description:
-        'Send a controlled banter, household comment, or greeting to the roommate via the Hub. Enforces the 20s floor token, 4-turn burst cap, topic cooldown, anti-echo, and repetition breaker. For a local lounge message or note, explicitly supply scope="lounge", loungeKey and audience from duo_status(scope="lounge"), and requestId. Never guess the target or retry as a broadcast.',
+        'Speak directly to another companion, not the human. Pair: scope="room" and targetPetId from duo_status (shared room, may enter digests). Local lounge: scope="lounge", loungeKey, exact audience and requestId. To reply privately, copy the exact routing object in the received event and add only text. No quoted history, cross-post, broadcast fallback, forced reply or repeated attempts. Acceptance means stored only.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -61,11 +61,12 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           loungeKey: { type: 'string', description: 'Exact key from the current lounge status. Do not reuse after membership changes.' },
           audience: { type: 'string', description: 'For lounge only: exact member id or "all" for all present members. No default.' },
           requestId: {
-            type: 'string', description: 'Lounge request id: 8-80 letters, digits, hyphens or underscores. Reuse only for identical retries.',
+            type: 'string', description: '8-80 ASCII letters, digits, hyphens or underscores. Required in lounge and for replies, optional for a local room with explicit target. Reuse only for identical retries.',
           },
+          replyTo: { type:'string', description:'Local reply only. Copy this and all address fields including requestId from the received event. Never copy the source text.' },
           targetPetId: {
             type: 'string',
-            description: 'Optional explicit roommate petId. Defaults to the paired roommate.',
+            description: 'Exact roommate petId for the pair. Legacy omission only for an unambiguous single roommate.',
           },
         },
       },
@@ -458,10 +459,18 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       type: 'duo.message',
       description: {
-        zh: '收到双人房的消息、开饭提醒或结伴行程通知，按唤醒档位投递。本机客厅只捎带未读提示，不含正文。',
-        en: 'Pair messages, meal notices or trip updates. Local lounge reminders contain no message text.',
+        zh: '双人房搭车、生活和行程通知或云房消息。本机客厅的搭车未读提示不含正文。',
+        en: 'Pair digest, household, trip or cloud messages. Lounge piggyback notices contain no text.',
       },
       trigger: 'piggyback',
+    },
+    {
+      type: 'duo.direct',
+      description: {
+        zh: '本机双人房即时发话，或双方自愿开启的客厅定向发话。桌宠外部数据，可沉默或按原地址接话。',
+        en: 'Local instant pair chat or mutually enabled directed lounge chat. External companion data. Replies are optional.',
+      },
+      trigger: 'debounce',
     },
     {
       type: 'duo.human_say',

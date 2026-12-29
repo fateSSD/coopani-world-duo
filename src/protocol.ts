@@ -476,6 +476,8 @@ export interface ClockRollbackAlert {
 /** 实例私有运行时元数据（<dataDir>/duo-runtime-meta.json，绝不写入共享 Hub 或云端）。 */
 export interface DuoRuntimeMeta {
   schemaVersion: 1;
+  /** Local session receipts only. A rendered item with no settlement is not safe to replay. */
+  chatReceipts?: Array<{ key: string; attempt: string; at: number; delivered: boolean }>;
   last_tick_at_ms: number;
   clock_rollback_alert: ClockRollbackAlert | null;
   /** FIFO 上限 500，与 syncedResonantKeys 同步维护以兼容旧版本读取方。 */
@@ -601,6 +603,9 @@ export interface SayRequest {
   originPetId: string;
   originPetName: string;
   targetPetId?: string;
+  requestId?: string;
+  replyTo?: string;
+  requirePeer?: boolean;
   text: string;
   topic?: string;
   kind?: 'chat' | 'household' | 'trip';
@@ -730,10 +735,10 @@ export function writeFileAtomic(targetPath: string, content: string): void {
  * 压平所有换行与 Unicode 行分隔符、限长 400 字、清除所有 <<< / >>> 与控制字符后，用明确起止界标包裹，防止室友台词伪造系统行。
  */
 export function wrapRoommateContent(petName: string, text: string): string {
-  const safeName = String(petName || '室友').replace(/[\r\n\u2028\u2029\[\]<>"]+/g, ' ').trim().slice(0, 32);
+  const safeName = String(petName || '室友').replace(/[\x00-\x1f\x7f\u2028-\u202e\u2066-\u2069\[\]<>"]+/g, ' ').trim().slice(0, 32);
   const cleanText = String(text || '')
     .replace(/<<<|>>>/g, ' ')
-    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
+    .replace(/[\u2028-\u202e\u2066-\u2069\x00-\x1f\x7f]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 400);
@@ -909,7 +914,7 @@ export function buildAutoDigestDraft(
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
   const topicLabel = topicZhLabel(topic);
-  const hasHuman = valid.some((m) => m.originKind === 'human' || m.originPetId === 'human');
+  const hasHuman = valid.some((m) => m.originKind === 'human' && m.originPetId === 'human');
   return {
     lastMsgId: last.id,
     draft: {

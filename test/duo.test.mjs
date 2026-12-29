@@ -505,28 +505,34 @@ test('P0/P1 regressions: life activity.label, onEventsSettled read receipt, trip
     const snapA = await wA.webUi('zh').invoke('main', 'snapshot', []);
     assert.ok(snapA.snapshot.pets.some((p) => p.petName === '克罗艾' && p.activityLabel === '喝下午茶'), 'must read activity.label');
 
-    // A sends message while B is hidden: SSE or tick emits with archive-only, message stays unread
+    // Local chat uses deferred events so revocation can veto the body. Hidden
+    // Core drops these before render, without archiving or settling them.
     hB.setHidden(true);
     const sayToolA = wA.tools().find((t) => t.name === 'duo_say');
     await sayToolA.handler({ text: '隐藏测试消息' });
     await wB.tick();
-    assert.ok(hB.events.length >= 1);
+    assert.equal(hB.events.length + hB.deferred.length, 0);
+    assert.equal((await wB.localClient.inbox(wB.resolvePetId(), 'room', true)).items.length, 1);
 
     // B becomes visible, ticks, message re-pushed because hidden did not consume, onEventsSettled('discarded') preserves unread
     hB.setHidden(false);
+    wB.chatSlot.until = 0; // expire only the unrendered attempt
     await wB.tick();
-    const afterVisibleCount = hB.events.length;
-    const firstEvt = hB.events[afterVisibleCount - 1];
-    assert.ok(afterVisibleCount >= 2);
+    const afterVisibleCount = hB.deferred.length;
+    const firstEvt = hB.deferred[afterVisibleCount - 1].spec;
+    assert.equal(afterVisibleCount, 1);
+    assert.match(await firstEvt.render(), /隐藏测试消息/);
 
-    wB.onEventsSettled([{ source: DUO_WORLD_ID, type: 'duo.message', text: 'x', ts: localIso(), cursor: firstEvt.cursor, origin: 'external', meta: firstEvt.e.meta }], 'discarded');
+    wB.onEventsSettled([{ source: DUO_WORLD_ID, ...firstEvt }], 'discarded');
     await wB.tick();
-    assert.equal(hB.events.length, afterVisibleCount + 1, 'discarded event must keep message unread for retry');
+    assert.equal(hB.deferred.length, afterVisibleCount + 1, 'discarded event must keep message unread for retry');
 
-    const retryEvt = hB.events[hB.events.length - 1];
-    wB.onEventsSettled([{ source: DUO_WORLD_ID, type: 'duo.message', text: 'x', ts: localIso(), cursor: retryEvt.cursor, origin: 'external', meta: retryEvt.e.meta }], 'delivered');
+    const retryEvt = hB.deferred.at(-1).spec;
+    assert.match(await retryEvt.render(), /隐藏测试消息/);
+    wB.onEventsSettled([{ source: DUO_WORLD_ID, ...retryEvt }], 'delivered');
     await wB.tick();
-    assert.equal(hB.events.length, afterVisibleCount + 1, 'delivered settlement must mark message read');
+    assert.equal(hB.deferred.length, afterVisibleCount + 1, 'delivered settlement must mark message read');
+    assert.equal((await wB.localClient.inbox(wB.resolvePetId(), 'room', true)).items.length, 0);
 
     // Store trip guards: proposer cannot self-accept when >=2 peers, Chinese city preserved in diary filename
     // This fixture is another pair. It must not register p1/p2 on the active Hub.
@@ -878,10 +884,11 @@ test('duo 0.1.1 regressions: tx, instanceId isolation, >8s TTS mutex, tiny fract
       try {
         await wA.tools().find((t) => t.name === 'duo_say').handler({ text: '验证跨实例隔离', targetPetId: 'pet-b' });
         await wB.tick();
-        assert.equal(hB.events.length, 1);
-        const evt = hB.events[0];
+        assert.equal(hB.deferred.length, 1);
+        const evt = hB.deferred[0].spec;
+        assert.match(await evt.render(), /验证跨实例隔离/);
         wB.onEventsSettled(
-          [{ source: DUO_WORLD_ID, type: 'duo.message', text: 'x', ts: localIso(), cursor: evt.cursor, origin: 'external', meta: { ...evt.e.meta, instanceId: 'foreign-instance' } }],
+          [{ source: DUO_WORLD_ID, ...evt, meta: { ...evt.meta, instanceId: 'foreign-instance' } }],
           'delivered',
         );
         await new Promise((r) => setTimeout(r, 30));

@@ -173,8 +173,8 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
             'x-options': `${DUO_WORLD_ID}.wakeTier`,
             title: isZh ? '唤醒档位' : 'Wake Tier',
             description: isZh
-              ? 'full 全量实时唤醒（受 4 轮熔断保护）；digest 默认合批搭车；quiet 仅记入信箱不打扰；off 关闭接收。'
-              : 'Wake scheduling tier: full, digest (default piggyback), quiet, or off.',
+              ? '即时对聊可能消耗模型额度，桌宠可选择不答。双人房默认搭车，客厅另需双方在面板开启定向对聊。仅存信箱或暂停均不触发对聊。'
+              : 'Instant chat can use model credits. Replies are optional. Default pair delivery is piggyback. Lounge chat also needs both seats to opt in. Quiet and off do not wake.',
             'x-hot': true,
           },
           [`worlds.${DUO_WORLD_ID}.maxBurstTurns`]: {

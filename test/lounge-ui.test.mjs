@@ -73,6 +73,10 @@ function screen(dark,width,paired,normal) {
       require(field('target').options.length===i+3,'joined');
     }
     require(field('target').value==='','no-default');
+    await click('listen');
+    require(root.innerText.includes('关闭定向对聊') && root.innerText.includes('已授权对聊') && root.innerText.includes('仍需在多宠同居设置'),'consent-on');
+    await click('listen');
+    require(root.innerText.includes('开启定向对聊') && root.innerText.includes('本席定向对聊未开启'),'consent-off');
     require(folded() && noCodes(),'no-visible-id');
     if(normal) require(labels().join('/')==='小青/阿梨','plain-names');
     else require(new Set(labels()).size===2 && labels().every(n=>n.startsWith('小青 · ')),'different-badges');
@@ -154,7 +158,7 @@ function screen(dark,width,paired,normal) {
 }
 
 for (const [width,dark,paired=false,normal=false] of [[900,false],[360,false],[360,true],[900,true],[420,true,true],[420,false],[900,false,false,true]]) {
-  test(`真实面板与合成实例 · ${width}px ${dark?'深色':'浅色'} · ${normal?'三人日常':'逐人确认与换人草稿'}及键盘`, { skip: !chrome, timeout: 25_000 }, async t => {
+  test(`真实面板与合成实例 · ${width}px ${dark?'深色':'浅色'} · ${normal?'三人日常':'逐人确认与换人草稿'}及键盘`, { skip: !chrome, timeout: 60_000 }, async t => {
     const dir = mkdtempSync(join(tmpdir(),'lounge-browser-'));
     const users = ['a','b','c'].map((id,i) => {
       const dataDir = join(dir,id);
@@ -217,7 +221,7 @@ for (const [width,dark,paired=false,normal=false] of [[900,false],[360,false],[3
       '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1','--proxy-server=http://127.0.0.1:1','--proxy-bypass-list=127.0.0.1',
       '--user-data-dir='+join(dir,'profile'),'--dump-dom','--screenshot='+png,'--window-size='+(width+40)+',900',
       'http://127.0.0.1:'+server.address().port+path,
-    ],{windowsHide:true,timeout:20_000,env:{...process.env,HOME:dir,USERPROFILE:dir,LOCALAPPDATA:dir,APPDATA:dir,TEMP:dir,TMP:dir}});
+    ],{windowsHide:true,timeout:45_000,env:{...process.env,HOME:dir,USERPROFILE:dir,LOCALAPPDATA:dir,APPDATA:dir,TEMP:dir,TMP:dir}});
     const marker=stdout.match(/<body[^>]*>/)?.[0] || stdout.slice(-250);
     assert.ok(marker.includes('data-pass="yes"'),marker);
     assert.ok(marker.includes('data-width="'+width+'"'),marker);

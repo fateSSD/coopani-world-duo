@@ -61,6 +61,7 @@ import {
 
 export interface HubLockFile {
   pairGuard?: boolean;
+  chatReplies?: boolean;
   pid: number;
   port: number;
   token: string;
@@ -506,6 +507,7 @@ export class DuoHubServer {
         }
 
         if (u.pathname === '/api/say') {
+          if (caller && caller !== body.originPetId) throw new Error('发件身份已变更，请刷新。');
           const result = this.store.submitMessage(body as unknown as SayRequest);
           this.scheduleSayBroadcast(result);
           this.broadcast('state', { kind: 'say', accepted: result.accepted });
@@ -701,6 +703,7 @@ export class DuoHubServer {
 
     const lock: HubLockFile = {
       pairGuard: true,
+      chatReplies: true,
       pid: process.pid,
       port: this.port,
       token: this.token,

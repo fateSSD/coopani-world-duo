@@ -227,6 +227,10 @@ export class DuoHubStore {
       if (!cols.some((c) => c.name === 'origin_kind')) {
         this.db.exec("ALTER TABLE messages ADD COLUMN origin_kind TEXT NOT NULL DEFAULT 'pet';");
       }
+      for (const name of ['request_id', 'reply_to', 'retired']) {
+        if (!cols.some(c => c.name === name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} TEXT;`);
+      }
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS sent_once ON messages(origin_pet_id,request_id) WHERE request_id IS NOT NULL');
 
       // 轨道三 A：duo_digests 幂等增量加列（既有历史记录与 auto 纪要默认 T2_RESONANT 零回归）
       const digestCols = new Set(
@@ -424,8 +428,8 @@ export class DuoHubStore {
 
   private writePet(proj: PetProjection): PetProjection {
     const petId = typeof proj?.petId === 'string' ? proj.petId.trim() : '';
-    if (!petId) {
-      throw new Error('petId 不能为空。');
+    if (!petId || petId === 'human' || petId === 'all') {
+      throw new Error('请设置唯一 petId，不能留空或使用保留标识 human / all。');
     }
     const nowMs = Number.isFinite(proj.updatedAtMs) ? Math.floor(proj.updatedAtMs) : Date.now();
     const existing = this.getPet(petId);
@@ -507,8 +511,11 @@ export class DuoHubStore {
   removePet(petId: string): boolean {
     const clean = typeof petId === 'string' ? petId.trim() : '';
     if (!clean) return false;
-    const res = this.db.prepare('DELETE FROM pets WHERE pet_id = ?').run(clean);
-    return Number(res.changes) > 0;
+    return this.withImmediateTx(() => {
+      const res = this.db.prepare('DELETE FROM pets WHERE pet_id = ?').run(clean);
+      if (res.changes) this.db.prepare("UPDATE messages SET retired='yes' WHERE origin_pet_id=? OR target_pet_id=?").run(clean, clean);
+      return Number(res.changes) > 0;
+    });
   }
 
   setPetWakeTier(petId: string, wakeTier: unknown): PetProjection | null {
@@ -1300,6 +1307,27 @@ export class DuoHubStore {
     this.assertPair(originPetId);
     if (req.targetPetId && !this.getPet(req.targetPetId)) throw new Error('指定对象已离开双人房，未发送。');
     const targetPetId = this.resolveTargetPetId(originPetId, req.targetPetId, ms);
+    if (originPetId === 'human' || originPetId === 'all') throw new Error('不能使用保留身份发言。');
+    if (req.requirePeer && (!targetPetId || !this.getPet(originPetId))) throw new Error('双人房还没有可确认的室友，未发送。');
+    const request = req.requestId;
+    if (request !== undefined) {
+      if (typeof request !== 'string' || !/^[a-zA-Z0-9_-]{8,80}$/.test(request)) throw new Error('请核对 requestId。');
+      const previous = this.db.prepare('SELECT * FROM messages WHERE origin_pet_id=? AND request_id=?').get(originPetId, request);
+      if (previous) {
+        if (previous.retired || previous.text !== cleanText || previous.target_pet_id !== targetPetId ||
+          previous.topic !== (req.topic || req.kind || 'daily').trim() || previous.kind !== (req.kind || 'chat') ||
+          previous.reply_to !== (req.replyTo ?? null)) throw new Error('请求编号已用过，未重复发送。');
+        // No message payload: the server must not broadcast a second SSE frame.
+        return { accepted: true, deliveredMode: previous.delivered_mode as DuoMessage['deliveredMode'], reason: '原请求已存入信箱，没有再次发送。' };
+      }
+    }
+    if (req.replyTo !== undefined) {
+      if (!req.targetPetId || !request || typeof req.replyTo !== 'string' || !this.db.prepare(`
+        SELECT 1 FROM messages p WHERE p.event_id=? AND p.origin_pet_id=? AND p.target_pet_id=?
+        AND p.kind='chat' AND p.origin_kind='pet' AND p.retired IS NULL AND p.visible_after_ms<=?
+        AND NOT EXISTS (SELECT 1 FROM messages WHERE reply_to=p.event_id OR (id>p.id AND origin_kind='human'))`)
+        .get(req.replyTo, targetPetId, originPetId, ms)) throw new Error('原话、房间或接话对象已变更，未发送。');
+    }
     const gov = this.getGovernance(ms);
 
     if ((targetPetId && targetPetId === originPetId) || (req.hops ?? 0) > 4) {
@@ -1458,6 +1486,7 @@ export class DuoHubStore {
       );
 
     gov.burstTurns = nextBurst;
+    if (request) this.db.prepare('UPDATE messages SET request_id=?,reply_to=? WHERE id=?').run(request, req.replyTo ?? null, info.lastInsertRowid);
     gov.burstTopic = topic;
     gov.lastMessageTsMs = ms;
     if (deliveredMode !== 'quiet' && targetPetId) {
@@ -1501,8 +1530,8 @@ export class DuoHubStore {
     const reason = reachedCapNow
       ? `第 ${nextBurst}/${gov.maxBurstTurns} 轮已落库归档（quiet），已自动停火并进入 ${this.policy.burstCooldownMin} 分钟冷却。`
       : finalTurn
-        ? `第 ${nextBurst}/${gov.maxBurstTurns} 轮已投递（已附带 finalTurn 提示对方收尾）。`
-        : `第 ${nextBurst}/${gov.maxBurstTurns} 轮已按 ${deliveredMode} 投递。`;
+        ? `第 ${nextBurst}/${gov.maxBurstTurns} 轮已存入信箱（${deliveredMode}，finalTurn）。`
+        : `第 ${nextBurst}/${gov.maxBurstTurns} 轮已存入信箱（${deliveredMode}）。`;
 
     return {
       accepted: true,
@@ -1629,7 +1658,7 @@ export class DuoHubStore {
       eventId: String(r.event_id),
       originPetId: String(r.origin_pet_id),
       originPetName: String(r.origin_pet_name),
-      originKind: r.origin_kind === 'human' || String(r.origin_pet_id) === 'human' ? 'human' : 'pet',
+      originKind: r.origin_kind === 'human' ? 'human' : 'pet',
       targetPetId: String(r.target_pet_id),
       kind: r.kind as DuoMessage['kind'],
       scope: r.scope as DuoMessage['scope'],
@@ -1670,7 +1699,7 @@ export class DuoHubStore {
       const rows = this.db
         .prepare(
           `SELECT * FROM messages
-           WHERE visible_after_ms <= ?
+           WHERE visible_after_ms <= ? AND retired IS NULL
              AND (target_pet_id = '' OR target_pet_id = ?)
              AND origin_pet_id != ?
              AND NOT EXISTS (SELECT 1 FROM json_each(messages.read_by_json) WHERE value = ?)
@@ -1686,7 +1715,7 @@ export class DuoHubStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM messages
-         WHERE visible_after_ms <= ?
+         WHERE visible_after_ms <= ? AND retired IS NULL
            AND (target_pet_id = '' OR target_pet_id = ? OR origin_pet_id = ?)
            ${scopeSql}
            ${quietSql}

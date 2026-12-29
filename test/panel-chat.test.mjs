@@ -250,7 +250,7 @@ test('面板 0.5.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
     { id: 2, originKind: 'pet', originPetId: 'petb', originPetName: '克罗艾', targetPetId: 'peta', text: '我来啦，带了小饼干', tsLocal: '2026-12-15T20:00:05+08:00' },
   ];
   const h = makeCtx({ feedItems });
-  assert.ok(PANEL_PATH.endsWith('web/panel-0.5.0.js'));
+  assert.ok(PANEL_PATH.endsWith('web/panel-' + pkgMeta.version + '.js'));
   panel.panels.main.mount(h.ctx);
   await flush();
   const inner = h.inner;

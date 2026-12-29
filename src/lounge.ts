@@ -32,15 +32,21 @@ const schema = `
   ) WITHOUT ROWID;
 `;
 
-interface Seat { id: string; name: string; pending: number; voted: string | null }
+interface Seat { id: string; name: string; pending: number; voted: string | null; listenAfter: number | null }
 interface Room { id: string; revision: number; deadline: number; lastTurn: number; turns: number }
-interface Post {
+export interface Post {
   id: number; sender: string; label: string; target: string; audience: string;
   body: string; kind: string; at: number; manual: number; unread: number;
+  live: number;
+  replyable?: number;
 }
+export const CHAT_FRESH_MS = 10 * MINUTE;
+export const loungeReply = (key: string, p: Post) => ({
+  scope: 'lounge', loungeKey: key, audience: p.sender, replyTo: 'lounge:' + p.id, requestId: 'answer_' + p.id,
+});
 export interface LoungeView {
   state: 'outside' | 'pending' | 'joined';
-  members: Array<{ id: string; name: string; pending: boolean; agreed: boolean }>;
+  members: Array<{ id: string; name: string; pending: boolean; agreed: boolean; listening: boolean }>;
   messages: Post[];
   unread: number;
   me?: string;
@@ -49,6 +55,10 @@ export interface LoungeView {
   deadline?: number;
   code?: string;
   sent?: number;
+  queued?: boolean;
+  listening?: boolean;
+  availableAt?: number;
+  turns?: number;
 }
 
 const label = (s: Seat) => `${s.name} · ${s.id.slice(0, 8)}`;
@@ -89,7 +99,8 @@ export class LocalLounge {
   run(input: Input = {}, displayName = '', manual = false, now = Date.now()): LoungeView {
     const op = input.op ?? 'status';
     const opening = op === 'create' || op === 'join';
-    const reading = op === 'status' || op === 'inbox';
+    const reading = op === 'status' || op === 'inbox' || op === 'pick' || op === 'received';
+    if (manual && (op === 'pick' || op === 'received')) throw new Error('此操作仅用于会话投递。');
     if (!manual && !reading && op !== 'send') throw new Error('请在本机客厅面板确认。');
     const actor = this.actor(opening);
     const dbPath = join(this.directory, 'lounge-v1.sqlite');
@@ -104,6 +115,10 @@ export class LocalLounge {
       // A first, mistyped invite must leave an empty usable store, even on rollback.
       if (opening) db.exec(schema);
       db.exec('BEGIN IMMEDIATE');
+      // The old database can be reopened by either version. Old posts never opt in.
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('seats') WHERE name='listenAfter'").get()) {
+        db.exec('ALTER TABLE seats ADD COLUMN listenAfter INTEGER; ALTER TABLE copies ADD COLUMN live INTEGER NOT NULL DEFAULT 0;');
+      }
       const result = this.execute(db, actor, input, displayName, manual, now);
       db.exec('COMMIT');
       return result;
@@ -139,26 +154,42 @@ export class LocalLounge {
       me = membership();
     }
     if (!me) {
-      if (input.key || (op !== 'status' && op !== 'inbox')) throw new Error(CHANGED);
+      if (input.key || (op !== 'status' && op !== 'inbox' && op !== 'pick')) throw new Error(CHANGED);
       return outside();
     }
     const room = db.prepare('SELECT * FROM rooms WHERE id=?').get(me.room) as unknown as Room;
-    const roster = () => db.prepare('SELECT id,name,pending,voted FROM seats WHERE room=? ORDER BY rowid').all(room.id) as unknown as Seat[];
+    const roster = () => db.prepare('SELECT id,name,pending,voted,listenAfter FROM seats WHERE room=? ORDER BY rowid').all(room.id) as unknown as Seat[];
     const before = roster();
     const candidate = before.find(s => s.pending);
-    const needsKey = !['create', 'join', 'status', 'inbox'].includes(String(op)) || input.markRead === true;
+    const needsKey = !['create', 'join', 'status', 'inbox', 'pick'].includes(String(op)) || input.markRead === true;
     if ((needsKey || input.key !== undefined) && input.key !== keyOf(room, me)) throw new Error(CHANGED);
-    if (me.pending && !['join', 'status', 'inbox', 'approve', 'reject'].includes(String(op))) throw new Error('等所有人确认后才可以收发。');
+    if (me.pending && !['join', 'status', 'inbox', 'pick', 'approve', 'reject'].includes(String(op))) throw new Error('等所有人确认后才可以收发。');
 
     const clearInvite = () => db.prepare('UPDATE rooms SET code=NULL, deadline=NULL WHERE id=?').run(room.id);
+    const cancel = () => db.prepare('UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=?)').run(room.id);
     const advance = () => {
+      cancel();
+      db.prepare('UPDATE seats SET listenAfter=NULL WHERE room=?').run(room.id);
       db.prepare('UPDATE rooms SET revision=revision+1, code=NULL, deadline=NULL WHERE id=?').run(room.id);
       room.revision++;
     };
     let code: string | undefined;
     let sent: number | undefined;
     switch (op) {
-      case 'create': case 'join': case 'status': case 'inbox': break;
+      case 'create': case 'join': case 'status': case 'inbox': case 'pick': break;
+      case 'listen':
+        if (typeof input.enabled !== 'boolean') throw new Error('请选择开启或关闭定向对聊。');
+        if (input.enabled !== (me.listenAfter !== null)) {
+          db.prepare(`UPDATE seats SET listenAfter=CASE WHEN ? THEN (SELECT coalesce(max(id),0) FROM posts) END WHERE id=?`)
+            .run(Number(input.enabled), me.id);
+          if (!input.enabled) db.prepare(`UPDATE copies SET live=0 WHERE live=1 AND post IN
+            (SELECT id FROM posts WHERE room=? AND (sender=? OR target=?))`).run(room.id, me.id, me.id);
+        }
+        break;
+      case 'received':
+        if (typeof input.id !== 'number') throw new Error(CHANGED);
+        db.prepare('UPDATE copies SET live=? WHERE seat=? AND post=? AND live=1').run(input.held ? 0 : 2, me.id, input.id);
+        break;
       case 'invite':
         if (before.length >= 3 || candidate) throw new Error('已有待确认申请或客厅已满三人。');
         code = randomBytes(8).toString('hex').toUpperCase();
@@ -197,22 +228,42 @@ export class LocalLounge {
     const view: LoungeView = {
       state: waiting ? 'pending' : 'joined',
       key: keyOf(room, me), me: me.id,
-      members: members.map(s => ({ id: s.id, name: s.name, pending: !!s.pending, agreed: !!applicant && s.voted === applicant.id })),
+      members: members.map(s => ({ id: s.id, name: s.name, pending: !!s.pending, agreed: !!applicant && s.voted === applicant.id, listening: s.listenAfter !== null })),
       ...(applicant ? { candidate: applicant.id, deadline: room.deadline } : {}),
       ...(code ? { code, deadline: room.deadline } : {}),
       ...(sent ? { sent } : {}),
       messages: [], unread: 0,
     };
     if (waiting) return view;
+    view.listening = view.members.some(s => s.id === me.id && s.listening);
+    view.turns = now - room.lastTurn >= 12 * MINUTE ? 0 : room.turns;
+    view.availableAt = room.lastTurn + (room.turns >= 4 ? 12 * MINUTE : 20_000);
+    if (sent) view.queued = !!db.prepare('SELECT 1 FROM copies WHERE post=? AND live=1').get(sent);
+    if (op === 'pick') {
+      db.prepare('UPDATE copies SET live=0 WHERE seat=? AND live=1 AND post IN (SELECT id FROM posts WHERE room=? AND at<=?)')
+        .run(me.id, room.id, now-CHAT_FRESH_MS);
+      // A panel read is independent of the model receipt. Revalidate both grants,
+      // the exact audience and the current roster again at deferred render time.
+      view.messages = db.prepare(`SELECT p.*,c.unread,c.live FROM copies c JOIN posts p ON c.post=p.id
+        JOIN seats s ON s.id=p.sender AND s.room=p.room AND s.pending=0 AND s.listenAfter<p.id
+        WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=1 AND p.id>?
+        AND p.kind='chat' AND p.manual=0 AND p.at>? AND p.at<=? ORDER BY p.id`)
+        .all(room.id, me.id, me.listenAfter, now-CHAT_FRESH_MS, now) as unknown as Post[];
+    }
 
     // Neither status nor a pending application needs a conversation transcript.
     const since = now - 7 * DAY;
     if (op === 'inbox') {
       const limit = typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.min(50, Math.max(1, input.limit)) : 50;
-      view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,c.unread
+      view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,c.unread,
+        (SELECT live FROM copies WHERE post=p.id AND seat=p.target) AS live,
+        (c.live=2 AND p.target=c.seat AND p.at>? AND p.at<=? AND p.id>?
+          AND EXISTS (SELECT 1 FROM seats WHERE id=p.sender AND room=p.room AND listenAfter<p.id)
+          AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND
+            (manual=1 OR (sender=c.seat AND request='answer_'||p.id)))) AS replyable
         FROM copies c JOIN posts p ON p.id=c.post WHERE c.seat=? AND p.room=? AND p.at>?
         AND (?=0 OR c.unread=1) ORDER BY p.id DESC LIMIT ?`)
-        .all(me.id, room.id, since, Number(input.unreadOnly === true), limit).reverse() as unknown as Post[];
+        .all(now-CHAT_FRESH_MS, now, me.listenAfter, me.id, room.id, since, Number(input.unreadOnly === true), limit).reverse() as unknown as Post[];
       if (input.markRead === true) {
         const mark = db.prepare('UPDATE copies SET unread=0 WHERE seat=? AND post=?');
         for (const p of view.messages) {
@@ -221,7 +272,7 @@ export class LocalLounge {
       }
     }
     view.unread = Number(db.prepare(`SELECT count(*) AS n FROM copies c JOIN posts p ON p.id=c.post
-      WHERE c.seat=? AND c.unread=1 AND p.room=? AND p.at>?`).get(me.id, room.id, since)?.n);
+      WHERE c.seat=? AND c.unread=1 AND p.room=? AND p.at>? AND (?=0 OR c.live=0)`).get(me.id, room.id, since, Number(op === 'pick'))?.n);
     return view;
   }
 
@@ -234,33 +285,48 @@ export class LocalLounge {
     if (!/^[a-zA-Z0-9_-]{8,80}$/.test(request)) throw new Error('请提供独立的 requestId（8 至 80 位字母、数字、横线或下划线），重试时保持不变。');
     const listeners = members.filter(s => s.id !== me.id && (target === 'all' || s.id === target));
     if (!target || !listeners.length) throw new Error('请选择大家或仍在客厅的一位室友，未发送。');
+    const reply = typeof input.replyTo === 'string' && /^lounge:[1-9]\d*$/.test(input.replyTo) ? Number(input.replyTo.slice(7)) : 0;
+    if (input.replyTo !== undefined && (!Number.isSafeInteger(reply) || !reply || manual || target === 'all' || kind !== 'chat' || request !== 'answer_' + reply)) throw new Error(CHANGED);
+    if (!reply && request.startsWith('answer_')) throw new Error('接话编号必须带原消息 replyTo。');
     const old = db.prepare('SELECT id,body,target,manual,kind FROM posts WHERE sender=? AND request=?').get(me.id, request);
     if (old) {
       if (old.body !== body || old.target !== target || old.kind !== kind || old.manual !== Number(manual)) throw new Error('请求编号已用过，请核对已发记录。');
       return Number(old.id);
     }
     db.prepare('DELETE FROM posts WHERE at<=?').run(now - 7 * DAY);
+    if (reply && (!input.canWake || !db.prepare(`SELECT 1 FROM copies c JOIN posts p ON p.id=c.post
+        WHERE c.post=? AND c.seat=? AND c.live=2 AND p.room=? AND p.sender=? AND p.target=c.seat AND p.at>?
+        AND p.at<=? AND p.id>? AND p.id>? AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND manual=1)`)
+        .get(reply, me.id, room.id, target, now-CHAT_FRESH_MS, now, me.listenAfter, listeners[0].listenAfter))) {
+      throw new Error('这条客厅接话已失效，未发送。请核对当前席位和对聊授权。');
+    }
     if (!manual) {
       // One budget for all threads, targets, speakers and notes. Silence never
       // generates another turn. Only an actual panel submission resets the burst.
       const elapsed = now - room.lastTurn;
       if (room.lastTurn && (elapsed < 20_000 || (room.turns >= 4 && elapsed < 12 * MINUTE))) {
-        throw new Error('本机客厅正在歇一会儿，请勿自动重发。');
+        const wait = (room.turns >= 4 ? 12 * MINUTE : 20_000) - elapsed;
+        throw new Error('本机客厅正在歇一会儿，约 ' + Math.ceil(wait/1000) + ' 秒后恢复，请勿自动重发。');
       }
-      const count = db.prepare('SELECT count(*) AS n FROM posts WHERE sender=? AND manual=0 AND at>?').get(me.id, now - DAY);
-      if (Number(count?.n) >= 40) throw new Error('本实例今日客厅发言已满。');
+      const count = db.prepare('SELECT count(*) AS n,min(at) AS first FROM posts WHERE sender=? AND manual=0 AND at>?').get(me.id, now - DAY);
+      if (Number(count?.n) >= 40) throw new Error('本实例近 24 小时客厅发言已满，约 ' + Math.ceil((Number(count?.first)+DAY-now)/1000) + ' 秒后恢复。');
       if (db.prepare('SELECT p.id FROM copies c JOIN posts p ON p.id=c.post WHERE c.seat=? AND p.body=? AND p.at>?')
         .get(me.id, body, now - 12 * MINUTE)) {
         throw new Error('请勿复读刚才的话。');
       }
     }
     const turns = manual ? 0 : now - room.lastTurn >= 12 * MINUTE ? 1 : room.turns + 1;
+    room.turns = turns;
+    room.lastTurn = manual ? 0 : now;
+    if (manual || turns >= 4) db.prepare('UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=?)').run(room.id);
     db.prepare('UPDATE rooms SET lastTurn=?,turns=? WHERE id=?').run(manual ? 0 : now, turns, room.id);
     const audience = (target === 'all' ? '大家 · ' : '') + listeners.map(label).join('、');
     const post = db.prepare(`INSERT INTO posts(room,sender,label,target,audience,body,kind,manual,at,request)
       VALUES(?,?,?,?,?,?,?,?,?,?)`).run(room.id, me.id, label(me), target, audience, body, kind, Number(manual), now, request);
-    const copy = db.prepare('INSERT INTO copies(seat,post,unread) VALUES(?,?,?)');
-    for (const seat of [me, ...listeners]) copy.run(seat.id, post.lastInsertRowid, Number(seat.id !== me.id));
+    const live = !manual && input.canWake === true && target !== 'all' && kind === 'chat' && turns < Math.min(4, Number(input.turnLimit ?? 4)) &&
+      me.listenAfter !== null && listeners[0].listenAfter !== null;
+    const copy = db.prepare('INSERT INTO copies(seat,post,unread,live) VALUES(?,?,?,?)');
+    for (const seat of [me, ...listeners]) copy.run(seat.id, post.lastInsertRowid, Number(seat.id !== me.id), Number(live && seat.id === target));
     return Number(post.lastInsertRowid);
   }
 }

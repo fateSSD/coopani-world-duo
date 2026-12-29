@@ -236,6 +236,8 @@ async function startHarness() {
     '--no-default-browser-check',
     '--disable-extensions',
     '--disable-background-networking',
+    '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+    '--proxy-server=http://127.0.0.1:1', '--proxy-bypass-list=127.0.0.1',
     '--hide-scrollbars=false',
     '--remote-debugging-port=0',
     '--remote-allow-origins=*',
