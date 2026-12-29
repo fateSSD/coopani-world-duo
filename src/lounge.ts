@@ -37,8 +37,14 @@ interface Seat {
   listenAfter: number | null; listenRevision: number | null;
 }
 interface Room { id: string; revision: number; deadline: number; lastTurn: number; turns: number }
-const listening = (seat: Seat, room: Room) => !seat.pending && seat.listenRevision === room.revision &&
+const listening = (seat: Seat, room: Room) => !seat.pending && Number.isSafeInteger(room.revision) && room.revision > 0 &&
+  seat.listenRevision === room.revision &&
   seat.listenAfter !== null && seat.listenAfter >= 0 && Number.isSafeInteger(seat.listenAfter);
+
+// 0 = mail, 1 = legacy pending, 2 = confirmed. Use a distinct pending
+// value for revision-bound work. A downgraded 0.5.1 receiver can still
+// read its inbox but its live=1 query cannot bypass the new delivery gate.
+const PENDING = 3;
 
 // A room revision can be advanced by an older client. A fresh key alone
 // never authorizes a previous post, even if exactly the same seats remain.
@@ -46,7 +52,9 @@ const authorized = `p.kind='chat' AND p.manual=0 AND p.sender<>p.target AND EXIS
   SELECT 1 FROM rooms r
   JOIN seats s ON s.room=r.id AND s.id=p.sender AND s.pending=0
   JOIN seats t ON t.room=r.id AND t.id=p.target AND t.pending=0
-  WHERE r.id=p.room AND r.revision=p.revision AND s.listenRevision=r.revision AND t.listenRevision=r.revision
+  WHERE r.id=p.room AND typeof(r.revision)='integer' AND r.revision>0 AND r.revision=p.revision
+    AND s.listenRevision=r.revision AND t.listenRevision=r.revision
+    AND typeof(s.listenAfter)='integer' AND typeof(t.listenAfter)='integer'
     AND s.listenAfter>=0 AND s.listenAfter<p.id AND t.listenAfter>=0 AND t.listenAfter<p.id)`;
 
 // Only a positive receipt confirms session entry. Older direct messages have
@@ -55,7 +63,7 @@ const delivery = `CASE
   WHEN p.handoff='delivered' OR dest.live=2 THEN '已进入会话'
   WHEN p.handoff IS NOT NULL THEN '交付回执不明'
   WHEN p.revision IS NULL AND p.manual=0 AND p.target<>'all' AND p.kind='chat' THEN '旧版留言，交付回执不明'
-  WHEN dest.live=1 THEN '等待核对'
+  WHEN dest.live=${PENDING} THEN '等待核对'
   ELSE '仅作留言' END`;
 export interface Post {
   id: number; sender: string; label: string; target: string; audience: string;
@@ -153,7 +161,11 @@ export class LocalLounge {
           CREATE TRIGGER lounge_roster_change AFTER UPDATE OF revision ON rooms
             WHEN NEW.revision IS NOT OLD.revision BEGIN
               UPDATE seats SET listenAfter=NULL,listenRevision=NULL WHERE room=NEW.id;
-              UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=NEW.id);
+              UPDATE copies SET live=0 WHERE live IN (1,${PENDING}) AND post IN (SELECT id FROM posts WHERE room=NEW.id);
+            END;
+          CREATE TRIGGER lounge_interrupt AFTER UPDATE OF turns ON rooms
+            WHEN NEW.turns=0 OR NEW.turns>=4 BEGIN
+              UPDATE copies SET live=0 WHERE live IN (1,${PENDING}) AND post IN (SELECT id FROM posts WHERE room=NEW.id);
             END;
           CREATE TRIGGER lounge_old_opt_out AFTER UPDATE OF listenAfter ON seats
             WHEN NEW.listenAfter IS NULL AND NEW.listenRevision IS NOT NULL BEGIN
@@ -216,8 +228,8 @@ export class LocalLounge {
       room.revision++;
     };
     // Downgrade unversioned legacy work to mail. Never alter a confirmed receipt.
-    db.prepare(`UPDATE copies SET live=0 WHERE live=1 AND post IN
-      (SELECT p.id FROM posts p WHERE p.room=? AND (p.at<=? OR NOT (${authorized})))`)
+    db.prepare(`UPDATE copies SET live=0 WHERE live IN (1,${PENDING}) AND EXISTS
+      (SELECT 1 FROM posts p WHERE p.id=copies.post AND p.room=? AND (copies.live=1 OR p.at<=? OR NOT (${authorized})))`)
       .run(room.id, now-CHAT_FRESH_MS);
     let code: string | undefined;
     let sent: number | undefined;
@@ -228,14 +240,14 @@ export class LocalLounge {
         if (!input.enabled || !listening(me,room)) {
           db.prepare(`UPDATE seats SET listenRevision=?, listenAfter=CASE WHEN ? THEN (SELECT coalesce(max(id),0) FROM posts) END WHERE id=?`)
             .run(input.enabled ? room.revision : null, Number(input.enabled), me.id);
-          if (!input.enabled) db.prepare(`UPDATE copies SET live=0 WHERE live=1 AND post IN
+          if (!input.enabled) db.prepare(`UPDATE copies SET live=0 WHERE live IN (1,${PENDING}) AND post IN
             (SELECT id FROM posts WHERE room=? AND (sender=? OR target=?))`).run(room.id, me.id, me.id);
         }
         break;
       case 'handoff': case 'received': {
         if (typeof input.id !== 'number') throw new Error(CHANGED);
         const pending = db.prepare(`SELECT p.handoff FROM posts p JOIN copies c ON c.post=p.id AND c.seat=p.target
-          WHERE p.id=? AND p.room=? AND p.target=? AND c.live=1 AND p.at>? AND p.at<=? AND ${authorized}`)
+          WHERE p.id=? AND p.room=? AND p.target=? AND c.live=${PENDING} AND p.at>? AND p.at<=? AND ${authorized}`)
           .get(input.id, room.id, me.id, now-CHAT_FRESH_MS, now);
         if (op === 'handoff') {
           if (!pending || pending.handoff !== null || typeof input.attempt !== 'string' || !input.attempt ||
@@ -303,8 +315,8 @@ export class LocalLounge {
       // A panel read is independent of the model receipt. Revalidate both grants,
       // the exact audience and the current roster again at deferred render time.
       view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,
-        p.handoff IS NOT NULL AS handed,c.unread,c.live FROM copies c JOIN posts p ON c.post=p.id
-        WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=1 AND ${authorized}
+        p.handoff IS NOT NULL AS handed,c.unread,1 AS live FROM copies c JOIN posts p ON c.post=p.id
+        WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=${PENDING} AND ${authorized}
         AND p.at>? AND p.at<=? ORDER BY p.id`)
         .all(room.id, me.id, now-CHAT_FRESH_MS, now) as unknown as Post[];
     }
@@ -314,7 +326,7 @@ export class LocalLounge {
     if (op === 'inbox') {
       const limit = typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.min(50, Math.max(1, input.limit)) : 50;
       view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,c.unread,
-        dest.live AS live, ${delivery} AS delivery,
+        CASE WHEN dest.live=${PENDING} THEN 1 ELSE dest.live END AS live, ${delivery} AS delivery,
         (c.live=2 AND p.target=c.seat AND p.at>? AND p.at<=? AND ${authorized}
           AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND
             (manual=1 OR (sender=c.seat AND request='answer_'||p.id)))) AS replyable
@@ -376,7 +388,8 @@ export class LocalLounge {
     const turns = manual ? 0 : now - room.lastTurn >= 12 * MINUTE ? 1 : room.turns + 1;
     room.turns = turns;
     room.lastTurn = manual ? 0 : now;
-    if (manual || turns >= 4) db.prepare('UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=?)').run(room.id);
+    // All writers, including 0.5.0 panels, reset turns on manual input.
+    // The shared trigger cancels earlier pending work in this transaction.
     db.prepare('UPDATE rooms SET lastTurn=?,turns=? WHERE id=?').run(manual ? 0 : now, turns, room.id);
     const audience = (target === 'all' ? '大家 · ' : '') + listeners.map(label).join('、');
     const post = db.prepare(`INSERT INTO posts(room,revision,sender,label,target,audience,body,kind,manual,at,request)
@@ -384,7 +397,7 @@ export class LocalLounge {
     const live = !manual && input.canWake === true && target !== 'all' && kind === 'chat' && turns < Math.min(4, Number(input.turnLimit ?? 4)) &&
       listening(me,room) && listening(listeners[0],room);
     const copy = db.prepare('INSERT INTO copies(seat,post,unread,live) VALUES(?,?,?,?)');
-    for (const seat of [me, ...listeners]) copy.run(seat.id, post.lastInsertRowid, Number(seat.id !== me.id), Number(live && seat.id === target));
+    for (const seat of [me, ...listeners]) copy.run(seat.id, post.lastInsertRowid, Number(seat.id !== me.id), live && seat.id === target ? PENDING : 0);
     return Number(post.lastInsertRowid);
   }
 }

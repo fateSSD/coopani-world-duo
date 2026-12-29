@@ -103,6 +103,18 @@ if (priorPkg) {
   const mixed=u.run({...address,text:'新版发往旧授权席',requestId:'mixed_seats',canWake:true},'',false,now+67000);
   assert.equal(mixed.delivery,'仅作留言');
   assert.deepEqual(y.run({op:'pick'},'',false,now+90000).messages,[]);
+  panel(v,'listen',{enabled:true});
+  const post=u.run({...address,text:'新授权待投',requestId:'current_pending',canWake:true},'',false,now+790000);
+  assert.equal(post.delivery,'等待核对');
+  assert.equal(v.run({op:'pick'},'',false,now+811000).messages.length,1);
+  assert.deepEqual(y.run({op:'pick'},'',false,now+811000).messages,[]);
+  v.run({op:'handoff',key:v.run().key,id:post.sent,attempt:'inflight'},'',false,now+811000);
+  assert.deepEqual(y.run({op:'pick'},'',false,now+811000).messages,[]);
+  assert.equal(y.run({op:'inbox'}).messages.at(-1).body,'新授权待投');
+  new OldLounge(a,other).run({op:'send',key:u.run().key,target:v.run().me,text:'人工插话',requestId:'manual_stop'},'',true,now+811000);
+  v.run({op:'received',key:v.run().key,id:post.sent,attempt:'inflight'},'',false,now+811001);
+  assert.equal(u.run({op:'inbox'}).messages.find(p=>p.id===post.sent).delivery,'交付回执不明');
+  assert.deepEqual(v.run({op:'pick'},'',false,now+811002).messages,[]);
   console.log('0.5.1 old receipt survives. Old pending posts, new legacy writes and legacy opt-ins do not wake a new receiver.');
 }
 

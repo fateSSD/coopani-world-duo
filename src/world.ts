@@ -2784,8 +2784,8 @@ export class DuoWorld implements World {
         const reply = this.chatReply;
         if (reply && tool.name !== 'duo_status' && tool.name !== 'duo_inbox') {
           if (tool.name === 'duo_say' && reply.scope === 'lounge' && args?.scope === 'lounge' &&
-              reply.replyTo && args.replyTo === reply.replyTo && args.audience === undefined &&
-              args.loungeKey === undefined && args.requestId === undefined) {
+              reply.replyTo && args.replyTo === reply.replyTo && !('audience' in args) &&
+              !('loungeKey' in args) && !('requestId' in args)) {
             args = { ...args, audience: reply.sender, loungeKey: reply.loungeKey, requestId: 'answer_' + reply.replyTo.slice(7) };
           }
           if (tool.name !== 'duo_say' || args?.replyTo !== reply.replyTo || args?.scope !== reply.scope ||

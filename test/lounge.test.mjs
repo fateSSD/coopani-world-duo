@@ -114,7 +114,7 @@ test('客厅对聊逐跳复核原席。确认前不可接话，确认后只回�
   assert.equal((await b.run('inbox')).messages[0].live,2);
   const inbox = () => b.tool('duo_inbox',{scope:'lounge'});
   assert.match((await inbox()).text,/"reply":/);
-  for (const override of [{audience:'all'},{audience:(await c.run()).me},{kind:'note'},{replyTo:undefined},
+  for (const override of [{audience:'all'},{audience:undefined},{audience:(await c.run()).me},{kind:'note'},{replyTo:undefined},
     {requestId:'other_id'},{scope:'room'},{loungeKey:av.key}]) {
     assert.ok((await b.tool('duo_say',{...reply,...override})).failed);
   }
