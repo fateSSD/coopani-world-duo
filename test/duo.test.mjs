@@ -104,8 +104,10 @@ test('manifest, 3-way sync, config prefixes, and pronoun rules', () => {
   assert.equal(pkg.keywords[0], 'cortico-world');
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
-  assert.equal(pkg.cortico.webUiClient, `web/panel-${pkg.version}.js`);
-  assert.equal(pkg.cortico.webUiStyle, `web/panel-${pkg.version}.css`);
+  // Development builds must not overwrite a published panel.
+  const panel = pkg.version === '0.4.2' ? 'dev' : pkg.version;
+  assert.equal(pkg.cortico.webUiClient, 'web/panel-' + panel + '.js');
+  assert.equal(pkg.cortico.webUiStyle, 'web/panel-' + panel + '.css');
   assert.ok(existsSync(join(PKG_ROOT, pkg.cortico.webUiClient)));
   assert.ok(existsSync(join(PKG_ROOT, pkg.cortico.webUiStyle)));
   const panelCode = readFileSync(join(PKG_ROOT, pkg.cortico.webUiClient), 'utf8');
@@ -119,7 +121,7 @@ test('manifest, 3-way sync, config prefixes, and pronoun rules', () => {
   assert.equal(DUO_DESCRIBE.tools.length, 8);
   assert.deepEqual(DUO_DESCRIBE.tools, desc.tools);
   assert.deepEqual(DUO_DESCRIBE.events, desc.events);
-  assert.equal(desc.prompts?.[0]?.content, envPrompt);
+  assert.equal(desc.prompts[0].content, envPrompt.replaceAll("\r\n", "\n"));
 
   for (const t of desc.tools) {
     assert.ok(!/\bshe\b|\bher\b|她/.test(t.description), `third-person pronoun in ${t.name}`);
@@ -523,7 +525,8 @@ test('P0/P1 regressions: life activity.label, onEventsSettled read receipt, trip
     assert.equal(hB.events.length, afterVisibleCount + 1, 'delivered settlement must mark message read');
 
     // Store trip guards: proposer cannot self-accept when >=2 peers, Chinese city preserved in diary filename
-    store = new DuoHubStore(sb.hubDir);
+    // This fixture is another pair. It must not register p1/p2 on the active Hub.
+    store = new DuoHubStore(join(sb.base, 'trip-pair'));
     const now = Date.now();
     const baseProj = {
       updatedAtMs: now,
@@ -867,7 +870,7 @@ test('duo 0.1.1 regressions: tx, instanceId isolation, >8s TTS mutex, tiny fract
       await wB.start(hB.host);
 
       // Foreign instanceId in onEventsSettled must be ignored
-      const conn = await connectOrSpawnHub(sb2.hubDir, 'probe');
+      const conn = await connectOrSpawnHub(sb2.hubDir, 'pet-a');
       try {
         await wA.tools().find((t) => t.name === 'duo_say').handler({ text: '验证跨实例隔离', targetPetId: 'pet-b' });
         await wB.tick();

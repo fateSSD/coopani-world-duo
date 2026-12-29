@@ -5,7 +5,7 @@ import { DuoWorld } from './world.ts';
 
 export const DUO_WORLD_DEF: WorldDefinition<DuoConfigSection> = {
   id: DUO_WORLD_ID,
-  label: '双宠同居',
+  label: '多宠同居',
   defaults: () => structuredClone(DUO_DEFAULTS()),
   create: (ctx) =>
     new DuoWorld({

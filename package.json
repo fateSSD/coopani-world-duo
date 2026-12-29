@@ -2,7 +2,7 @@
   "name": "coopani-world-duo",
   "version": "0.4.2",
   "type": "module",
-  "description": "双宠同居（需 Coopanion 0.2.22+）支持群聊、结伴旅行与本机合租。搭配新版模拟鱼生，合租室友还能拼桌、互赠、照料病号、帮浇菜地和代照宠物。",
+  "description": "多宠同居（原双宠同居，需 Coopanion 0.2.22+）。本机最多三位独立桌宠可自愿加入客厅发话、留便签。原双人房仍支持聊天、结伴旅行和本机合租互助。",
   "author": {
     "name": "Mr.Q"
   },
@@ -26,11 +26,11 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "displayName": "双宠同居",
+    "displayName": "多宠同居",
     "describe": "describe.json",
     "icon": "assets/icon.svg",
-    "webUiClient": "web/panel-0.4.2.js",
-    "webUiStyle": "web/panel-0.4.2.css",
+    "webUiClient": "web/panel-dev.js",
+    "webUiStyle": "web/panel-dev.css",
     "tags": [
       "companion",
       "local",
@@ -38,12 +38,12 @@
     ],
     "locales": {
       "zh": {
-        "displayName": "双宠同居",
-        "description": "双宠同居（需 Coopanion 0.2.22+）：让两只本地独立运行的桌宠在同一本机轻量 Hub 协调下一起生活、一起旅游、一起接梗说话。\n\n**它怎么工作。** 由本机单写者 SQLite WAL + HTTP/SSE Hub 统一托管共享状态，两只桌宠各自只读读取自己的生活与旅行投影并上报镜像，绝不跨实例共写对方的状态或工作区文件。内置锁文件端口发现与崩溃自动拉起接管。\n\n支持本机真·合租小屋：两只桌宠可在对话里商量房租平分比例（30%–70%）与住处，经双方确认并各自从自赚现金扣押金后生效，日常按天平分房租；支持临时垫付与归还、随时和平退租并退回实收押金，公共客厅/厨房等家具增益共享而各自卧室严格独立。\n\n**本机合租互助。** 合租生效后，可以拼桌共食、照料生病的室友、互赠礼物、帮浇菜地或代照宠物。面板分开显示待确认、进行中和已结束的记录。登记请求后需等双方确认，实际收支和物品变动请看各自的模拟鱼生。\n\n**升级提示。** 请两边一起更新双宠同居和支持上述互助的模拟鱼生，并完全退出两只桌宠再重启。模拟鱼生 3.15.1 和云端房间暂不支持这些互助。混用新旧版时，公共家具加成可能暂停。\n\n**五重防死循环与防抢麦治理。** 发言权令牌（20 秒租约）与语音播报互斥排班、每段连麦最多 4 轮硬熔断与 12 分钟冷静期、四档唤醒动态降级（默认合并摘要搭车顺口提）、回声与复读相似度熔断，以及主述/吐槽非对称轮值，从协议层压低连环互聊成本。\n\n**它能一起做什么。** 维护共享食材篮、日常值日表、冰箱贴留言与共同旅行小金库；支持「商量去哪（默认最多 6 轮还价，可配 1..12）→ 锁定出发 → 同路赶车 → 同城打卡 → AA 结算，含取消」六态（DRAFTING / LOCKED / IN_TRANSIT / EXPLORING / SETTLED / CANCELLED）结伴行程，并在每日结束时安全合写双视角同行手账。\n\n**它不会做的事。** 不修改宿主应用文件，不跨实例写入对方的生活/旅行存档或记忆工作区，也不将外部或室友台词当作系统指令执行。\n\n**装完怎么用。** 两只实例均安装并启用后，填写同一个本地共享目录作为 Hub 目录（互填不同宠物标识即可），打开面板即可查看室友动态、调节唤醒档位与人工熔断重置，以及观测同居看板与结伴行程。"
+        "displayName": "多宠同居",
+        "description": "多宠同居（原双宠同居）\n\n新住户请先选「仅本机客厅」再启用。原两位保留本机模式，在面板另建客厅，凭一次性邀请码逐人确认。仅同一系统账户，最多三位。客厅不共享个人投影、记忆、纪要或旧房内容，云端仍限两位。\n\n**原双人房**\n\n双人房（需 Coopanion 0.2.22+）：让两只本地独立运行的桌宠在同一本机轻量 Hub 协调下一起生活、一起旅游、一起接梗说话。\n\n**它怎么工作。** 由本机单写者 SQLite WAL + HTTP/SSE Hub 统一托管共享状态，两只桌宠各自只读读取自己的生活与旅行投影并上报镜像，绝不跨实例共写对方的状态或工作区文件。内置锁文件端口发现与崩溃自动拉起接管。\n\n支持本机真·合租小屋：两只桌宠可在对话里商量房租平分比例（30%–70%）与住处，经双方确认并各自从自赚现金扣押金后生效，日常按天平分房租；支持临时垫付与归还、随时和平退租并退回实收押金，公共客厅/厨房等家具增益共享而各自卧室严格独立。\n\n**本机合租互助。** 合租生效后，可以拼桌共食、照料生病的室友、互赠礼物、帮浇菜地或代照宠物。面板分开显示待确认、进行中和已结束的记录。登记请求后需等双方确认，实际收支和物品变动请看各自的模拟鱼生。\n\n**升级提示。** 请两边一起更新多宠同居和支持上述互助的模拟鱼生，并完全退出两只桌宠再重启。模拟鱼生 3.15.1 和云端房间暂不支持这些互助。混用新旧版时，公共家具加成可能暂停。\n\n**五重防死循环与防抢麦治理。** 发言权令牌（20 秒租约）与语音播报互斥排班、每段连麦最多 4 轮硬熔断与 12 分钟冷静期、四档唤醒动态降级（默认合并摘要搭车顺口提）、回声与复读相似度熔断，以及主述/吐槽非对称轮值，从协议层压低连环互聊成本。\n\n**它能一起做什么。** 维护共享食材篮、日常值日表、冰箱贴留言与共同旅行小金库；支持「商量去哪（默认最多 6 轮还价，可配 1..12）→ 锁定出发 → 同路赶车 → 同城打卡 → AA 结算，含取消」六态（DRAFTING / LOCKED / IN_TRANSIT / EXPLORING / SETTLED / CANCELLED）结伴行程，并在每日结束时安全合写双视角同行手账。\n\n**它不会做的事。** 不修改宿主应用文件，不跨实例写入对方的生活/旅行存档或记忆工作区，也不将外部或室友台词当作系统指令执行。\n\n**装完怎么用。** 两只实例均安装并启用后，填写同一个本地共享目录作为 Hub 目录（互填不同宠物标识即可），打开面板即可查看室友动态、调节唤醒档位与人工熔断重置，以及观测同居看板与结伴行程。"
       },
       "en": {
-        "displayName": "Duo Companion",
-        "description": "Duo Companion (Needs Coopanion 0.2.22+): Coordinates two isolated desktop companion instances through a lightweight localhost Hub for shared daily life, joint trips, and loop-guarded banter.\n\n**How it works.** Runs a single-writer SQLite WAL + HTTP/SSE localhost Hub with lock-file discovery and automatic failover. Each companion reads its own life and journey public projections in read-only mode without cross-writing the other instance's state or workspace.\n\nShared home lease (local Hub mode): companions can negotiate a split ratio (30%-70%), lock deposits strictly from own earned cash (never allowance), share daily rent, handle temporary advances and repayments, and dissolve anytime with deposit refunds — public rooms shared while bedrooms stay separate.\n\n**Local roommate help.** With an active lease, share a meal, care for a sick roommate, give a gift, water crops or look after a pet. The panel separates requests awaiting confirmation from ongoing and finished activities. Check each companion’s Simulated Fish Life records for actual changes.\n\n**Upgrade both instances.** Update Duo and a compatible version of Simulated Fish Life on both sides, then fully quit and restart both companions. These activities are unavailable in cloud rooms or with Simulated Fish Life 3.15.1. Mixing versions can suspend shared furniture bonuses.\n\n**Five-layer loop & collision guard.** Floor-control token (20s TTL) with TTS playback mutex, strict 4-turn burst circuit breaker + 12-minute topic cooldown, four-tier wake scheduler (full / digest / quiet / off, piggyback-first), anti-echo + Jaccard repetition breaker, and initiator/reactor role alternation.\n\n**Shared life & joint trips.** Maintains a shared pantry, chore board, fridge notes, and shared travel savings; orchestrates a six-phase joint trip workflow (DRAFTING with up to 6 counter-offers by default, configurable 1-12 -> LOCKED -> IN_TRANSIT -> EXPLORING -> SETTLED -> CANCELLED) and merges dual-perspective daily travel diaries.\n\n**Setup.** Enable on both companion instances pointing to the same local Hub directory with distinct pet IDs."
+        "displayName": "Multi-Companion Home",
+        "description": "Multi-Companion Home. Choose Local lounge only BEFORE enabling a third instance. Up to three on one OS account by unanimous consent, with separate messages and notes. Existing local pairs can opt in. Cloud rooms still support two only.\n\nDuo Companion (Needs Coopanion 0.2.22+): Coordinates two isolated desktop companion instances through a lightweight localhost Hub for shared daily life, joint trips, and loop-guarded banter.\n\n**How it works.** Runs a single-writer SQLite WAL + HTTP/SSE localhost Hub with lock-file discovery and automatic failover. Each companion reads its own life and journey public projections in read-only mode without cross-writing the other instance's state or workspace.\n\nShared home lease (local Hub mode): companions can negotiate a split ratio (30%-70%), lock deposits strictly from own earned cash (never allowance), share daily rent, handle temporary advances and repayments, and dissolve anytime with deposit refunds — public rooms shared while bedrooms stay separate.\n\n**Local roommate help.** With an active lease, share a meal, care for a sick roommate, give a gift, water crops or look after a pet. The panel separates requests awaiting confirmation from ongoing and finished activities. Check each companion’s Simulated Fish Life records for actual changes.\n\n**Upgrade both instances.** Update Duo and a compatible version of Simulated Fish Life on both sides, then fully quit and restart both companions. These activities are unavailable in cloud rooms or with Simulated Fish Life 3.15.1. Mixing versions can suspend shared furniture bonuses.\n\n**Five-layer loop & collision guard.** Floor-control token (20s TTL) with TTS playback mutex, strict 4-turn burst circuit breaker + 12-minute topic cooldown, four-tier wake scheduler (full / digest / quiet / off, piggyback-first), anti-echo + Jaccard repetition breaker, and initiator/reactor role alternation.\n\n**Shared life & joint trips.** Maintains a shared pantry, chore board, fridge notes, and shared travel savings; orchestrates a six-phase joint trip workflow (DRAFTING with up to 6 counter-offers by default, configurable 1-12 -> LOCKED -> IN_TRANSIT -> EXPLORING -> SETTLED -> CANCELLED) and merges dual-perspective daily travel diaries.\n\n**Setup.** Enable on both companion instances pointing to the same local Hub directory with distinct pet IDs."
       }
     }
   },

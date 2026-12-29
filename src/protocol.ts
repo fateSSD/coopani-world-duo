@@ -1,7 +1,7 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export type DuoMode = 'local' | 'cloud';
+export type DuoMode = 'local' | 'cloud' | 'lounge';
 export type OriginKind = 'pet' | 'human';
 export type WakeTier = 'full' | 'digest' | 'quiet' | 'off';
 export type RoleMode = 'initiator' | 'reactor';

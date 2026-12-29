@@ -21,22 +21,24 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
     {
       name: 'duo_status',
       description:
-        'Read the current Hub connection state (localhost or cloud room), roommate life/journey projection, burst turn counter, cooldown status, household board summary, and active joint trip phase.',
+        'Read the current Hub connection state (localhost or cloud room), or use scope="lounge" for only the local lounge roster, key and unread count, without projections. Pair mode reports roommate life/journey projection, burst turn counter, cooldown status, household board summary, and active joint trip phase.',
       parameters: {
         type: 'object',
         additionalProperties: false,
-        properties: {},
+        properties: {
+          scope: { type: 'string', enum: ['room', 'lounge'], description: 'Use lounge for the separate opt-in local lounge.' },
+        },
       },
       tags: ['read', 'snapshot'],
       summary: {
-        zh: '查看双宠同居与结伴行程总览状态（含室友投影与熔断计数）。',
+        zh: '查看双人行程与投影，或用 scope=lounge 查看本机客厅成员与未读数。',
         en: 'Read duo Hub state, roommate projections, burst limits, household, and active trip.',
       },
     },
     {
       name: 'duo_say',
       description:
-        'Send a controlled banter, household comment, or greeting to the roommate via the Hub. Enforces the 20s floor token, 4-turn burst cap, topic cooldown, anti-echo, and repetition breaker.',
+        'Send a controlled banter, household comment, or greeting to the roommate via the Hub. Enforces the 20s floor token, 4-turn burst cap, topic cooldown, anti-echo, and repetition breaker. For a local lounge message or note, explicitly supply scope="lounge", loungeKey and audience from duo_status(scope="lounge"), and requestId. Never guess the target or retry as a broadcast.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -52,8 +54,14 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
           },
           kind: {
             type: 'string',
-            enum: ['chat', 'household', 'trip'],
-            description: 'Message category. Defaults to chat.',
+            enum: ['chat', 'household', 'trip', 'note'],
+            description: 'Message category. Defaults to chat. Only chat and note in lounge, 240 chars maximum.',
+          },
+          scope: { type: 'string', enum: ['room', 'lounge'], description: 'Default: pair. Lounge requires explicit scope.' },
+          loungeKey: { type: 'string', description: 'Exact key from the current lounge status. Do not reuse after membership changes.' },
+          audience: { type: 'string', description: 'For lounge only: exact member id or "all" for all present members. No default.' },
+          requestId: {
+            type: 'string', description: 'Lounge request id: 8-80 letters, digits, hyphens or underscores. Reuse only for identical retries.',
           },
           targetPetId: {
             type: 'string',
@@ -63,14 +71,14 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
       },
       tags: ['speak', 'write'],
       summary: {
-        zh: '向室友发送受五重熔断保护的一句联机对话。',
+        zh: '向双人房发话，或向本机客厅明确指定的听众发话、留便签。',
         en: 'Send a loop-guarded message to the roommate through the Hub.',
       },
     },
     {
       name: 'duo_inbox',
       description:
-        'Query recent duo messages from the Hub inbox. Requires explicit scope ("room" for shared scene messages or "all" for all entries) to prevent ambiguous unread counts, and optionally marks messages read.',
+        'Query recent duo messages from the Hub inbox. Requires explicit scope ("room" or "all" for pair, "lounge" for authorized local lounge messages and notes) to prevent ambiguous unread counts, and optionally marks messages read.',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -78,8 +86,11 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
         properties: {
           scope: {
             type: 'string',
-            enum: ['room', 'all'],
-            description: 'Required query scope: "room" (shared room banter/events) or "all" (all messages).',
+            enum: ['room', 'all', 'lounge'],
+            description: 'Required: room or all for pair, lounge for local lounge.',
+          },
+          loungeKey: {
+            type: 'string', description: 'Current lounge key from duo_status, required to mark lounge messages read.',
           },
           unreadOnly: {
             type: 'boolean',
@@ -99,7 +110,7 @@ export const DUO_DESCRIBE_SPEC: DescribeSpec = {
       },
       tags: ['read'],
       summary: {
-        zh: '按显式 scope（room/all）查询并可选标已读双宠信箱消息。',
+        zh: '用 room/all 查询双人房，用 lounge 单独收取客厅消息与便签。',
         en: 'Query duo Hub inbox with explicit scope ("room" or "all") and optional markRead.',
       },
     },

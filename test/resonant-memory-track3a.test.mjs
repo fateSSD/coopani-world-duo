@@ -223,7 +223,7 @@ test('轨道三 A-2：真实源表溯源校验（messages / fridge / lease）+ �
     assert.equal(dLease.digest.sourceKind, 'lease');
 
     // 越权不可见的定向冰箱贴（由第三者无法看到，这里模拟第三方宠尝试引用）
-    store.upsertPet(petProjection('guest', '访客'));
+    assert.throws(() => store.upsertPet(petProjection('guest', '访客')), /双人房/);
     assert.throws(
       () => store.saveDigest({
         petId: 'guest', petName: '访客', summary: '偷看别人定向冰箱贴',

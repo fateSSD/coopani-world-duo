@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
-import { DuoHubStore } from './hub-store.ts';
+import { DuoHubStore, PAIR_PAUSED } from './hub-store.ts';
 import {
   CoopError,
   type CoopCreateRequest,
@@ -60,6 +60,7 @@ import {
 } from './protocol.ts';
 
 export interface HubLockFile {
+  pairGuard?: boolean;
   pid: number;
   port: number;
   token: string;
@@ -163,9 +164,10 @@ export class DuoHubServer {
   }
 
   private broadcast(event: string, data: unknown, targetPetId?: string): void {
+    try { this.store.assertPair(); } catch { return; }
     const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const c of this.sseClients) {
-      if (targetPetId && c.petId !== targetPetId) continue;
+      if ((targetPetId && c.petId !== targetPetId) || !this.store.getPet(c.petId)) continue;
       try {
         c.res.write(line);
       } catch {
@@ -197,7 +199,8 @@ export class DuoHubServer {
     clients.forEach((client, idx) => {
       const send = () => {
         try {
-          client.res.write(line);
+          this.store.assertPair(client.petId);
+          if (this.store.getPet(client.petId)) client.res.write(line);
         } catch {
           this.sseClients.delete(client);
         }
@@ -235,6 +238,13 @@ export class DuoHubServer {
           sendJson(res, 401, { error: 'Unauthorized' });
           return;
         }
+
+        if (req.method === 'GET' && u.pathname === '/api/pair-probe') {
+          sendJson(res, 200, { ok: true });
+          return;
+        }
+        const caller = String(req.headers['x-duo-actor'] || u.searchParams.get('petId') || '');
+        this.store.assertPair(caller);
 
         if (req.method === 'GET' && u.pathname === '/api/events') {
           const petId = u.searchParams.get('petId') || '';
@@ -338,6 +348,7 @@ export class DuoHubServer {
         }
 
         const body = await readJsonBody(req);
+        this.store.assertPair(caller);
 
         // ===== Duo ↔ Life v2.4 协作路由（全走 X-Duo-Session 验权，严禁触发任何 SSE message / 间接互醒） =====
         if (u.pathname === '/api/coop/session/register') {
@@ -689,6 +700,7 @@ export class DuoHubServer {
     this.pingTimer.unref?.();
 
     const lock: HubLockFile = {
+      pairGuard: true,
       pid: process.pid,
       port: this.port,
       token: this.token,
@@ -742,8 +754,11 @@ export class DuoHubClient implements IDuoHubClient {
   readonly mode: DuoMode = 'local';
   readonly lock: HubLockFile;
 
-  constructor(lock: HubLockFile) {
+  private actor: string;
+
+  constructor(lock: HubLockFile, actor = '') {
     this.lock = lock;
+    this.actor = actor;
   }
 
   get url(): string {
@@ -751,10 +766,15 @@ export class DuoHubClient implements IDuoHubClient {
   }
 
   private async request<T>(method: 'GET' | 'POST', path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+    if (!this.lock.pairGuard && this.actor && path !== '/api/snapshot') {
+      // Old hubs have no admission check. Verify their roster before any operation.
+      await this.snapshot();
+    }
     const res = await fetch(`${this.url}${path}`, {
       method,
       headers: {
         authorization: `Bearer ${this.lock.token}`,
+        ...(this.actor ? { 'x-duo-actor': this.actor } : {}),
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
         ...(extraHeaders ?? {}),
       },
@@ -769,12 +789,17 @@ export class DuoHubClient implements IDuoHubClient {
     return data as T;
   }
 
-  snapshot(): Promise<HubSnapshot> {
-    return this.request<HubSnapshot>('GET', '/api/snapshot');
+  async snapshot(): Promise<HubSnapshot> {
+    const snap = await this.request<HubSnapshot>('GET', '/api/snapshot');
+    if (!Array.isArray(snap.pets) || snap.pets.length > 2 ||
+      (this.actor && snap.pets.length === 2 && !snap.pets.some(p => p.petId === this.actor))) throw new Error(PAIR_PAUSED);
+    return snap;
   }
 
-  syncPet(proj: PetProjection): Promise<PetProjection> {
-    return this.request<PetProjection>('POST', '/api/pets/sync', proj);
+  async syncPet(proj: PetProjection): Promise<PetProjection> {
+    const result = await this.request<PetProjection>('POST', '/api/pets/sync', proj);
+    this.actor = proj.petId;
+    return result;
   }
 
   removePet(petId: string): Promise<{ removed: boolean }> {
@@ -961,7 +986,7 @@ async function probeLock(lockPath: string): Promise<HubLockFile | null> {
     if (!lock.port || !lock.token) return null;
     const hr = await fetch(`http://127.0.0.1:${lock.port}/health`, { signal: AbortSignal.timeout(1000) });
     if (!hr.ok) return null;
-    const sr = await fetch(`http://127.0.0.1:${lock.port}/api/snapshot`, {
+    const sr = await fetch(`http://127.0.0.1:${lock.port}/api/${lock.pairGuard ? 'pair-probe' : 'snapshot'}`, {
       headers: { authorization: `Bearer ${lock.token}` },
       signal: AbortSignal.timeout(1000),
     });
@@ -994,7 +1019,7 @@ export async function connectOrSpawnHub(
   const lockPath = join(hubDir, 'hub.lock');
   const existing = await probeLock(lockPath);
   if (existing) {
-    return { client: new DuoHubClient(existing), ownedServer: null };
+    return { client: new DuoHubClient(existing, petId), ownedServer: null };
   }
 
   const electPath = join(hubDir, 'hub.starting.lock');
@@ -1009,12 +1034,12 @@ export async function connectOrSpawnHub(
 
       const recheck = await probeLock(lockPath);
       if (recheck) {
-        return { client: new DuoHubClient(recheck), ownedServer: null };
+        return { client: new DuoHubClient(recheck, petId), ownedServer: null };
       }
       const srv = new DuoHubServer(hubDir, petId, undefined, policy);
       try {
         const lock = await srv.start();
-        return { client: new DuoHubClient(lock), ownedServer: srv };
+        return { client: new DuoHubClient(lock, petId), ownedServer: srv };
       } catch (startErr) {
         await srv.stop().catch(() => {});
         throw startErr;
@@ -1058,7 +1083,7 @@ export async function connectOrSpawnHub(
         await new Promise((r) => setTimeout(r, 200));
         const afterWait = await probeLock(lockPath);
         if (afterWait) {
-          return { client: new DuoHubClient(afterWait), ownedServer: null };
+          return { client: new DuoHubClient(afterWait, petId), ownedServer: null };
         }
         continue;
       }
@@ -1086,7 +1111,7 @@ export async function connectOrSpawnHub(
 
   const finalProbe = await probeLock(lockPath);
   if (finalProbe) {
-    return { client: new DuoHubClient(finalProbe), ownedServer: null };
+    return { client: new DuoHubClient(finalProbe, petId), ownedServer: null };
   }
   throw new Error('双宠 Hub 选举锁等待超时，暂未能连接或拉起单一 Hub，请稍后重试。');
 }

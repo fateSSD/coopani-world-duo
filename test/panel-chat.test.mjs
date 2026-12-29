@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import pkgMeta from '../package.json' with { type: 'json' };
-import panel from '../web/panel-0.4.2.js';
+import panel from '../web/panel-dev.js';
 
 const PANEL_PATH = fileURLToPath(new URL('../' + pkgMeta.cortico.webUiClient, import.meta.url)).replace(/\\/g, '/');
 const PANEL_CODE = readFileSync(PANEL_PATH, 'utf8');
@@ -250,7 +250,7 @@ test('面板 0.4.2：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
     { id: 2, originKind: 'pet', originPetId: 'petb', originPetName: '克罗艾', targetPetId: 'peta', text: '我来啦，带了小饼干', tsLocal: '2026-12-15T20:00:05+08:00' },
   ];
   const h = makeCtx({ feedItems });
-  assert.ok(PANEL_PATH.endsWith('web/panel-0.4.2.js'));
+  assert.ok(PANEL_PATH.endsWith('web/panel-dev.js'));
   panel.panels.main.mount(h.ctx);
   await flush();
   const inner = h.inner;

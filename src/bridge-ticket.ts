@@ -12,6 +12,19 @@ import {
   type TripState,
 } from './protocol.ts';
 
+/** A proposal can be countered, so the final offerer and the accepting party
+ * must be distinct. A room roster by itself is never evidence of acceptance. */
+export function agreedPair(trip: TripState, pets?: ReadonlyArray<{ petId: string }>): string[] | null {
+  if (trip.counterRounds > 0 && !trip.lastOfferByPetId) return null;
+  const offer = trip.lastOfferByPetId || trip.proposerPetId;
+  const accepted = trip.acceptedByPetIds;
+  if (!offer || !Array.isArray(accepted) || !accepted.length || accepted.some(id => typeof id !== 'string' || !id.trim())) return null;
+  const pair = [...new Set([offer, ...accepted])];
+  if (pair.length !== 2 || !pair.includes(trip.proposerPetId) || !accepted.some(id => id !== offer)) return null;
+  if (pets && (pets.length !== 2 || !pair.every(id => pets.some(p => p.petId === id)))) return null;
+  return pair;
+}
+
 export type {
   DuoAgreementReceipt,
   DuoAgreementReceiptFile,
@@ -250,7 +263,7 @@ export function syncAgreedTripTicket(
     if (trip.phase === 'CANCELLED') {
       if (existing) {
         byId.set(trip.agreementId, { ...existing, status: 'cancelled' });
-      } else if (trip.tripId) {
+      } else if (trip.tripId && agreedPair(trip, input.pets)?.includes(myPetId)) {
         byId.set(trip.agreementId, {
           agreementId: trip.agreementId,
           tripId: trip.tripId,
@@ -265,15 +278,16 @@ export function syncAgreedTripTicket(
           withPetNames: [],
           agreedAtMs: Math.floor(trip.agreedAtMs ?? trip.updatedAtMs ?? nowMs),
         });
+      } else {
+        return false;
       }
     } else {
-      const partners = [...new Set([
-        ...(trip.acceptedByPetIds ?? []),
-        trip.proposerPetId,
-        ...(input.pets ?? []).map((p) => p.petId),
-      ].filter((id): id is string => typeof id === 'string' && !!id && id !== myPetId))];
-      const chosen = partners.length ? partners : (input.pets ?? []).filter((p) => p.petId !== myPetId).map((p) => p.petId).slice(0, 1);
-      const withPetIds = chosen.slice(0, 8);
+      const pair = agreedPair(trip, input.pets);
+      if (!pair || !pair.includes(myPetId)) {
+        log?.warn?.('双人旅行当事人不明确，已暂停签发新旅票。请核对原约。');
+        return false;
+      }
+      const withPetIds = pair.filter(id => id !== myPetId);
       const withPetNames = withPetIds.map((id) => petNameOf(id));
       byId.set(trip.agreementId, {
         agreementId: trip.agreementId,

@@ -12,6 +12,7 @@ export function duoConfigOptions(kind: string, language?: string): Array<{ value
   if (kind === `${DUO_WORLD_ID}.mode`) {
     return [
       { value: 'local', label: isZh ? '本机同台电脑联机' : 'Local (same computer)' },
+      { value: 'lounge', label: isZh ? '仅本机客厅（新住户，不进入双人房）' : 'Local lounge only (no pair room)' },
       { value: 'cloud', label: isZh ? '云端跨电脑房间' : 'Cloud room (across computers)' },
     ];
   }
@@ -29,7 +30,7 @@ export function duoConfigOptions(kind: string, language?: string): Array<{ value
 export const DEFAULT_CLOUD_HUB_URL = 'https://hub.cooppetsjourney.top';
 
 export function normalizeDuoMode(v: unknown): DuoMode {
-  return v === 'cloud' ? 'cloud' : 'local';
+  return v === 'cloud' || v === 'lounge' ? v : 'local';
 }
 
 export function normCloudHubUrl(raw: unknown): string {
@@ -53,7 +54,7 @@ export function normCloudHubUrl(raw: unknown): string {
 }
 
 export interface DuoConfigSection extends WorldSection {
-  /** 同居联机模式：local（本机 SQLite Hub）或 cloud（云端跨电脑房间）。 */
+  /** 同居联机模式：local（原双人房，可另开客厅）、lounge（仅客厅）或 cloud（云端跨电脑房间）。 */
   mode: DuoMode;
   /** 云端联机 Hub 地址（默认 https://hub.cooppetsjourney.top）。 */
   cloudHubUrl: string;
@@ -61,7 +62,7 @@ export interface DuoConfigSection extends WorldSection {
   cloudRoomCode: string;
   /** 本机轻量 Hub 数据与锁目录（两只桌宠填同一个本地目录）。 */
   hubDir: string;
-  /** 本宠唯一标识（如 yinyu 或 chloe；留空时按实例目录自动推导）。 */
+  /** 本宠唯一标识（如 pet-a 或 pet-b；留空时按实例目录自动推导）。 */
   petId: string;
   /** 本宠展示名（默认读取宿主 botName）。 */
   petName: string;
@@ -108,19 +109,19 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
       owner: `world:${DUO_WORLD_ID}`,
       schema: {
         type: 'object',
-        title: isZh ? '双宠同居' : 'Duo Companion',
+        title: isZh ? '多宠同居' : 'Multi-Companion Home',
         description: isZh
           ? '多开体检提示：同台电脑双开且两只桌宠均开启『拾光手账』时，建议将两边的夜间整理时间（dreamerHour）错开 1 小时（如 2 点与 3 点），避免同一时刻并发整理争抢模型额度。'
           : 'Multi-instance tip: when two companions on one PC both enable Keepsake Memory, stagger their nightly dreamerHour by one hour (e.g. 2 and 3) to avoid concurrent model usage.',
         properties: {
           [`worlds.${DUO_WORLD_ID}.mode`]: {
             type: 'string',
-            enum: ['local', 'cloud'],
+            enum: ['local', 'lounge', 'cloud'],
             'x-options': `${DUO_WORLD_ID}.mode`,
             title: isZh ? '联机模式' : 'Connection Mode',
             description: isZh
-              ? 'local：同一台电脑通过本地目录联机（默认）；cloud：两台电脑或跨实例通过 Coopanion Hub 云端同居房间联机。'
-              : 'local: same-PC shared hubDir; cloud: cross-device Duo room via Coopanion Hub.',
+              ? '新住户请先选「仅本机客厅」再启用。原两位保留本机双人房（默认），可另开客厅。云端仅双人。旧版不支持客厅。'
+              : 'Select lounge BEFORE enabling a new instance. Keep local for an existing pair. Cloud is for two only.',
             'x-hot': true,
           },
           [`worlds.${DUO_WORLD_ID}.cloudHubUrl`]: {
@@ -135,7 +136,7 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
             type: 'string',
             title: isZh ? '云端房间邀请码' : 'Cloud Room Invite Code',
             description: isZh
-              ? '8 位字母数字邀请码（cloud 模式下也可直接在「双宠同居」面板一键建房/输入加入）。'
+              ? '8 位字母数字邀请码（cloud 模式下也可直接在「多宠同居」面板一键建房/输入加入）。'
               : '8-char invite code for cloud mode (can also create/join directly in Duo panel).',
             'x-hot': true,
           },
@@ -143,8 +144,8 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
             type: 'string',
             title: isZh ? '本机联机 Hub 目录' : 'Local Hub Directory',
             description: isZh
-              ? '两只桌宠共用的本机数据与锁目录绝对路径（例如 D:\\coopanion\\duo-hub-data 或默认 ~/.coopanion-duo）。不可指向 Coopanion 安装目录。'
-              : 'Shared local directory for duo-hub.sqlite, hub.lock, and merged duo diaries.',
+              ? '原双人房的本机共享目录（默认 ~/.coopanion-duo）。仅客厅模式不使用此项。不可指向 Coopanion 安装目录。'
+              : 'Original pair directory only. Not used in lounge-only mode.',
             'x-path': { kind: 'directory' },
             'x-hot': true,
           },
@@ -152,8 +153,8 @@ export function duoConfigGroups(language?: string): ConfigGroup[] {
             type: 'string',
             title: isZh ? '本宠标识（petId）' : 'Pet ID',
             description: isZh
-              ? '本实例在双宠中的唯一英文标识（如 yinyu 或 chloe）；留空时按数据目录自动生成。'
-              : 'Unique identifier for this companion instance (e.g. yinyu or chloe).',
+              ? '本实例在双宠中的唯一英文标识（如 pet-a 或 pet-b）；留空时按数据目录自动生成。'
+              : 'Unique identifier for this companion instance (e.g. pet-a or pet-b).',
             'x-hot': true,
           },
           [`worlds.${DUO_WORLD_ID}.petName`]: {

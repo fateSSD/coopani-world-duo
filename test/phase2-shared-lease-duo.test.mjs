@@ -186,15 +186,17 @@ test('DL-15 / DL-17：面板合租小屋只读卡与二次确认退租（无强�
   assert.ok(!panelCode.includes("'proposeLease'") && !panelCode.includes("'acceptLease'"), '面板严禁出现强签/代签 RPC');
 
   // 当前 package.json 已升至 0.2.3 时活跃面板文件名必须同步
-  assert.equal(pkg.cortico.webUiClient, `web/panel-${pkg.version}.js`);
-  assert.equal(pkg.cortico.webUiStyle, `web/panel-${pkg.version}.css`);
+  // Development builds must not overwrite a published panel.
+  const panel = pkg.version === '0.4.2' ? 'dev' : pkg.version;
+  assert.equal(pkg.cortico.webUiClient, 'web/panel-' + panel + '.js');
+  assert.equal(pkg.cortico.webUiStyle, 'web/panel-' + panel + '.css');
   assert.ok(existsSync(new URL('../' + pkg.cortico.webUiClient, import.meta.url)));
   assert.ok(existsSync(new URL('../' + pkg.cortico.webUiStyle, import.meta.url)));
 
   // DL-17：ENV_PROMPT.md 与 describe.json prompts 同步、7 action 声明一致
   const desc = JSON.parse(readFileSync(new URL('../describe.json', import.meta.url), 'utf8'));
   const env = readFileSync(new URL('../ENV_PROMPT.md', import.meta.url), 'utf8');
-  assert.equal(desc.prompts[0].content, env);
+  assert.equal(desc.prompts[0].content, env.replaceAll("\r\n", "\n"));
   const leaseTool = desc.tools.find((t) => t.name === 'duo_lease');
   assert.ok(leaseTool);
   assert.ok(env.includes('duo_lease'));

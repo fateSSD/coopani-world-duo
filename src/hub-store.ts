@@ -59,7 +59,7 @@ import {
   type TripDiscussionNote,
   type TripRouteStop,
 } from './protocol.ts';
-import { normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ticket.ts';
+import { agreedPair, normalizeRouteStops, sanitizePlannedRouteProjection } from './bridge-ticket.ts';
 import { DuoCoopEngine, withSqliteBusyRetry } from './coop-ops.ts';
 import { SharedLeaseEngine, SHARED_LEASE_ONLINE_WINDOW_MS, type SharedLeaseSnapshot } from './shared-lease.ts';
 
@@ -105,6 +105,8 @@ function sanitizeStringList(v: unknown, maxItems: number, maxLen: number, maxTot
 function cleanDiscussionText(v: unknown): string {
   return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
 }
+
+export const PAIR_PAUSED = '双人房登记超过两位或身份不符，已暂停共享与操作。请核对原两位标识，新住户请先选「仅本机客厅」。';
 
 export class DuoHubStore {
   readonly hubDir: string;
@@ -295,6 +297,7 @@ export class DuoHubStore {
     return withSqliteBusyRetry(() => {
       this.db.exec('BEGIN IMMEDIATE;');
       try {
+        this.assertPair();
         const out = fn();
         this.db.exec('COMMIT;');
         return out;
@@ -407,7 +410,19 @@ export class DuoHubStore {
     }
   }
 
+  assertPair(actor = ''): void {
+    const ids = this.db.prepare('SELECT pet_id FROM pets LIMIT 3').all();
+    if (ids.length > 2 || (actor && ids.length === 2 && !ids.some(p => p.pet_id === actor))) throw new Error(PAIR_PAUSED);
+  }
+
   upsertPet(proj: PetProjection): PetProjection {
+    return this.withImmediateTx(() => {
+      this.assertPair(proj?.petId?.trim());
+      return this.writePet(proj);
+    });
+  }
+
+  private writePet(proj: PetProjection): PetProjection {
     const petId = typeof proj?.petId === 'string' ? proj.petId.trim() : '';
     if (!petId) {
       throw new Error('petId 不能为空。');
@@ -1282,6 +1297,8 @@ export class DuoHubStore {
       return { accepted: false, blockedBy: 'empty', reason: '消息正文不能为空。' };
     }
 
+    this.assertPair(originPetId);
+    if (req.targetPetId && !this.getPet(req.targetPetId)) throw new Error('指定对象已离开双人房，未发送。');
     const targetPetId = this.resolveTargetPetId(originPetId, req.targetPetId, ms);
     const gov = this.getGovernance(ms);
 
@@ -2005,6 +2022,17 @@ export class DuoHubStore {
   ): { trip: TripState | null; note: string; emitEvent?: SayRequest } {
     const tsLocal = localIso(ms);
     let trip = this.getTrip();
+    const roster = this.listPets();
+    if (action !== 'status') {
+      if (roster.length !== 2 || !roster.some(p => p.petId === cleanPetId)) throw new Error('旅行需要明确的两位当事人，已暂停。');
+      if (trip && !['SETTLED', 'CANCELLED'].includes(trip.phase)) {
+        const ids = [trip.proposerPetId, trip.lastOfferByPetId, ...(trip.acceptedByPetIds ?? [])].filter(Boolean);
+        if (ids.some(id => !roster.some(p => p.petId === id)) ||
+          (trip.phase !== 'DRAFTING' && !agreedPair(trip, roster))) {
+          throw new Error('双人旅行当事人不明确，已暂停。请先核对原约。');
+        }
+      }
+    }
     if (trip && !Number.isFinite(Number(trip.maxCounterRounds))) {
       trip = { ...trip, maxCounterRounds: 6 };
     }
@@ -2097,9 +2125,8 @@ export class DuoHubStore {
       }
       case 'counter': {
         if (!trip || trip.phase !== 'DRAFTING') throw new Error('当前没有处于商议中（DRAFTING）的行程提案。');
-        const activePeersCounter = this.listPets(120_000, ms);
         const latestOfferBy = trip.lastOfferByPetId || trip.proposerPetId;
-        if (activePeersCounter.length >= 2 && latestOfferBy === cleanPetId) {
+        if (latestOfferBy === cleanPetId) {
           throw new Error('不可连续对自己的方案还价，请等待室友还价或确认。');
         }
         const maxRounds = Number.isInteger(Number(trip.maxCounterRounds)) ? Number(trip.maxCounterRounds) : 6;
@@ -2160,9 +2187,8 @@ export class DuoHubStore {
         if (trip.phase !== 'DRAFTING') {
           throw new Error(`当前行程已进入后续阶段（${trip.phase}），不可再 accept 确认。`);
         }
-        const activePeers = this.listPets(120_000, ms);
         const lastOfferBy = trip.lastOfferByPetId || trip.proposerPetId;
-        if (activePeers.length >= 2 && lastOfferBy === cleanPetId) {
+        if (lastOfferBy === cleanPetId) {
           throw new Error('最新方案由本方提出，须由室友确认（accept），不能单方面自审拍板。');
         }
         const rawDepart = payload.departureTsMs !== undefined ? Number(payload.departureTsMs) : ms + 10 * 60_000;
@@ -2481,6 +2507,7 @@ export class DuoHubStore {
   }
 
   getSnapshot(hubUrl: string, hubPid: number): HubSnapshot {
+    this.assertPair();
     const now = Date.now();
     const rows = this.db.prepare('SELECT * FROM messages ORDER BY id DESC LIMIT 20').all() as Array<Record<string, unknown>>;
     const household = this.getHousehold();
