@@ -1,5 +1,5 @@
 /** Run against unmodified extracted packages. Only writes a fresh synthetic tmpdir.
- * node --import <tsx URL> scripts/replay-upgrade.mjs <0.5.0 package> <candidate package>
+ * node --import <tsx URL> scripts/replay-upgrade.mjs <0.5.0 package> <candidate package> [<0.5.1 package>]
  */
 import './loopback-only.mjs';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 const root=mkdtempSync(join(tmpdir(),'duo-upgrade-'));
 const [a,b,hub,room]=['a','b','pair','lounge'].map(id=>join(root,id));
 for (const path of [a,b]) mkdirSync(path);
-const [oldPkg,newPkg]=process.argv.slice(2);
+const [oldPkg,newPkg,priorPkg]=process.argv.slice(2);
 const read=(pkg,file)=>JSON.parse(readFileSync(resolve(pkg,file),'utf8'));
 const load=(pkg,file)=>import(pathToFileURL(resolve(pkg,file)).href);
 let last;
@@ -53,6 +53,52 @@ newA.run({...send,requestId:'new_post',canWake:true,text:'新增定向话'},'',f
 assert.deepEqual(newB.run({op:'pick'},'',false,now+22000).messages.map(m=>m.body),['新增定向话']);
 assert.deepEqual(oldB.run({op:'inbox'},'',false,now+22000).messages.map(m=>m.body),[send.text,'新增定向话']);
 console.log('Lounge migration: old seat and mail preserved, opt-in off, no historical wake, old inbox readable');
+
+// Both legacy revisions happen before either new instance polls the lounge.
+const c=join(root,'c');
+mkdirSync(c);
+const oldC=new OldLounge(c,room);
+const guest=panel(oldC,'join',{code:panel(newA,'invite').code});
+for (const x of [newA,newB,oldC]) panel(x,'approve',{candidate:guest.me});
+panel(oldC,'leave');
+assert.equal(newB.run().listening,false);
+assert.equal(newA.run().listening,false);
+for(const x of [newA,newB]) panel(x,'listen',{enabled:true});
+assert.deepEqual(newB.run({op:'pick'},'',false,now+43000).messages,[]);
+assert.equal(newB.run({op:'inbox'}).messages.length,2);
+oldA.run({...send,key:oldA.run().key,text:'旧版继续写入',requestId:'old_again'},'',false,now+45000);
+assert.equal(newB.run({op:'inbox'}).messages.length,3);
+assert.deepEqual(newB.run({op:'pick'},'',false,now+66000).messages,[]);
+console.log('0.5.0 changed the roster twice before polling: same names and seats, zero inherited grants or wakes.');
+
+if (priorPkg) {
+  assert.equal(read(priorPkg,'package.json').version,'0.5.1');
+  const {LocalLounge:Prior}=await load(priorPkg,'src/lounge.ts');
+  const other=join(root,'prior-room');
+  const [x,y]=[a,b].map(dir=>new Prior(dir,other));
+  panel(x,'create');
+  const {me}=panel(y,'join',{code:panel(x,'invite').code});
+  for(const actor of [x,y]) panel(actor,'approve',{candidate:me});
+  for(const actor of [x,y]) panel(actor,'listen',{enabled:true});
+  const address={op:'send',key:x.run().key,target:me,canWake:true};
+  const settled=x.run({...address,text:'旧会话回执',requestId:'ack_prior'},'',false,now);
+  y.run({op:'received',key:y.run().key,id:settled.sent});
+  x.run({...address,text:'旧未投',requestId:'wait_prior'},'',false,now+21000);
+  assert.deepEqual(y.run({op:'inbox'}).messages.map(m=>m.live),[2,1]);
+  const [u,v]=[a,b].map(dir=>new NewLounge(dir,other));
+  assert.ok(!v.run().listening && !u.run().listening);
+  assert.deepEqual(v.run({op:'inbox'}).messages.map(m=>m.live),[2,0]);
+  for (const actor of [u,v]) panel(actor,'listen',{enabled:true});
+  assert.deepEqual(v.run({op:'pick'},'',false,now+45000).messages,[]);
+  x.run({...address,text:'旧端重写',requestId:'reopen_old'},'',false,now+45000);
+  assert.equal(y.run({op:'inbox'}).messages.length,3);
+  assert.deepEqual(v.run({op:'pick'},'',false,now+66000).messages,[]);
+  panel(y,'listen',{enabled:false});
+  panel(y,'listen',{enabled:true});
+  assert.equal(v.run().listening,false);
+  assert.equal(v.run({op:'inbox'}).messages[0].live,2);
+  console.log('0.5.1 old receipt survives. Old pending posts, new legacy writes and legacy opt-ins do not wake a new receiver.');
+}
 
 let store=new OldHub(hub);
 const pet=petId=>({petId,petName:'同名',wakeTier:'full',updatedAtMs:now});

@@ -215,6 +215,87 @@ test('停用、撤权重开、同名换席、离开重入、切房和人工发�
   assert.ok(!(await b.run()).listening);
 });
 
+test('刷新键、同毫秒名单往返、重新授权均不承接旧授权、在途投递或旧接话',async t=>{
+  let db;
+  t.after(()=>db?.close());
+  const {a,b,bv,send,advance,reopen}=await talking(t);
+  db=new DatabaseSync(join(a.world.lounge.directory,'lounge-v1.sqlite'));
+  // A legacy writer only knows the room revision. The round trip ends with
+  // the same seat ids and happens before the next poll, without advancing time.
+  const change=()=>db.exec('UPDATE rooms SET revision=revision+1; UPDATE rooms SET revision=revision+1;');
+  const enable=async()=>{for(const x of [a,b]) await x.issue('listen',{enabled:true})};
+  const speak=async n=>a.tool('duo_say',{scope:'lounge',loungeKey:(await a.run()).key,audience:bv.me,
+    requestId:'post_new_'+n,text:'新话'+n});
+  await send(1);
+  advance();
+  await b.world.tick();
+  const pending=b.directs[0].event;
+  change();
+  assert.ok(!(await b.run()).members.some(s=>s.listening));
+  assert.ok((await send(2)).failed);
+  assert.match((await speak(2)).text,/不新增唤醒/);
+  await enable();
+  assert.equal(await pending.render(),null);
+  advance();
+  await b.world.tick();
+  assert.equal(b.directs.length,1);
+  assert.deepEqual((await b.run('inbox')).messages.map(p=>p.live),[0,0]);
+
+  await speak(3);
+  advance();
+  await b.world.tick();
+  const inFlight=b.directs[1].event, reply=route(await inFlight.render());
+  change();
+  await enable();
+  settle(b,inFlight);
+  await b.world.tick();
+  const last=(await b.run('inbox')).messages.at(-1);
+  assert.ok(!last.replyable && last.live!==2);
+  assert.ok((await b.tool('duo_say',{...reply,loungeKey:(await b.run()).key,text:'无权接话'})).failed);
+  await b.world.stop();
+  const fresh=await reopen('b');
+  assert.equal(fresh.directs.length,0);
+  advance(720001);
+  assert.ok(!(await speak(4)).failed);
+  advance();
+  await fresh.world.tick();
+  assert.match(await fresh.directs[0].event.render(),/新话4/);
+  settle(fresh,fresh.directs[0].event);
+  change();
+  const retained=(await fresh.run('inbox')).messages.at(-1);
+  assert.equal(retained.live,2);
+  assert.ok(!retained.replyable);
+});
+
+test('缺失授权修订或帖子修订时，就算旧写入方仍标待投也不唤醒，逾期回执不授接话权',async t=>{
+  let db;
+  t.after(()=>db?.close());
+  const {a,b,send,advance}=await talking(t);
+  db=new DatabaseSync(join(a.world.lounge.directory,'lounge-v1.sqlite'));
+  await send(1);
+  db.exec('UPDATE posts SET revision=NULL');
+  advance();
+  await b.world.tick();
+  assert.equal(b.directs.length,0);
+  await send(2);
+  db.prepare('UPDATE seats SET listenRevision=NULL WHERE id=?').run((await a.run()).me);
+  assert.equal((await a.run()).listening,false);
+  advance();
+  await b.world.tick();
+  assert.equal(b.directs.length,0);
+  await a.issue('listen',{enabled:true});
+  await send(3);
+  advance();
+  await b.world.tick();
+  const event=b.directs[0].event;
+  assert.match(await event.render(),/第3条/);
+  advance(600000);
+  settle(b,event);
+  const posts=(await b.run('inbox')).messages;
+  assert.equal(posts.length,3);
+  assert.ok(posts.every(p=>p.live===0 && !p.replyable));
+});
+
 test('对聊限时、掉线重连、未渲染租期、丢弃、丢回执、重启。不会靠已读或回执不明重唤',async t=>{
   const {b,send,advance,reopen}=await talking(t);
   await b.world.stop();

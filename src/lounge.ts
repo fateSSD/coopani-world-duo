@@ -32,8 +32,22 @@ const schema = `
   ) WITHOUT ROWID;
 `;
 
-interface Seat { id: string; name: string; pending: number; voted: string | null; listenAfter: number | null }
+interface Seat {
+  id: string; name: string; pending: number; voted: string | null;
+  listenAfter: number | null; listenRevision: number | null;
+}
 interface Room { id: string; revision: number; deadline: number; lastTurn: number; turns: number }
+const listening = (seat: Seat, room: Room) => !seat.pending && seat.listenRevision === room.revision &&
+  seat.listenAfter !== null && seat.listenAfter >= 0 && Number.isSafeInteger(seat.listenAfter);
+
+// A room revision can be advanced by an older client. A fresh key alone
+// never authorizes a previous post, even if exactly the same seats remain.
+const authorized = `p.kind='chat' AND p.manual=0 AND p.sender<>p.target AND EXISTS (
+  SELECT 1 FROM rooms r
+  JOIN seats s ON s.room=r.id AND s.id=p.sender AND s.pending=0
+  JOIN seats t ON t.room=r.id AND t.id=p.target AND t.pending=0
+  WHERE r.id=p.room AND r.revision=p.revision AND s.listenRevision=r.revision AND t.listenRevision=r.revision
+    AND s.listenAfter>=0 AND s.listenAfter<p.id AND t.listenAfter>=0 AND t.listenAfter<p.id)`;
 export interface Post {
   id: number; sender: string; label: string; target: string; audience: string;
   body: string; kind: string; at: number; manual: number; unread: number;
@@ -119,6 +133,21 @@ export class LocalLounge {
       if (!db.prepare("SELECT 1 FROM pragma_table_info('seats') WHERE name='listenAfter'").get()) {
         db.exec('ALTER TABLE seats ADD COLUMN listenAfter INTEGER; ALTER TABLE copies ADD COLUMN live INTEGER NOT NULL DEFAULT 0;');
       }
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('posts') WHERE name='revision'").get()) {
+        db.exec(`ALTER TABLE seats ADD COLUMN listenRevision INTEGER;
+          ALTER TABLE posts ADD COLUMN revision INTEGER;
+          UPDATE seats SET listenAfter=NULL;
+          UPDATE copies SET live=0 WHERE live=1;
+          CREATE TRIGGER lounge_roster_change AFTER UPDATE OF revision ON rooms
+            WHEN NEW.revision IS NOT OLD.revision BEGIN
+              UPDATE seats SET listenAfter=NULL,listenRevision=NULL WHERE room=NEW.id;
+              UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=NEW.id);
+            END;
+          CREATE TRIGGER lounge_old_opt_out AFTER UPDATE OF listenAfter ON seats
+            WHEN NEW.listenAfter IS NULL AND NEW.listenRevision IS NOT NULL BEGIN
+              UPDATE seats SET listenRevision=NULL WHERE id=NEW.id;
+            END;`);
+      }
       const result = this.execute(db, actor, input, displayName, manual, now);
       db.exec('COMMIT');
       return result;
@@ -158,7 +187,7 @@ export class LocalLounge {
       return outside();
     }
     const room = db.prepare('SELECT * FROM rooms WHERE id=?').get(me.room) as unknown as Room;
-    const roster = () => db.prepare('SELECT id,name,pending,voted,listenAfter FROM seats WHERE room=? ORDER BY rowid').all(room.id) as unknown as Seat[];
+    const roster = () => db.prepare('SELECT id,name,pending,voted,listenAfter,listenRevision FROM seats WHERE room=? ORDER BY rowid').all(room.id) as unknown as Seat[];
     const before = roster();
     const candidate = before.find(s => s.pending);
     const needsKey = !['create', 'join', 'status', 'inbox', 'pick'].includes(String(op)) || input.markRead === true;
@@ -166,29 +195,32 @@ export class LocalLounge {
     if (me.pending && !['join', 'status', 'inbox', 'pick', 'approve', 'reject'].includes(String(op))) throw new Error('等所有人确认后才可以收发。');
 
     const clearInvite = () => db.prepare('UPDATE rooms SET code=NULL, deadline=NULL WHERE id=?').run(room.id);
-    const cancel = () => db.prepare('UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=?)').run(room.id);
     const advance = () => {
-      cancel();
-      db.prepare('UPDATE seats SET listenAfter=NULL WHERE room=?').run(room.id);
       db.prepare('UPDATE rooms SET revision=revision+1, code=NULL, deadline=NULL WHERE id=?').run(room.id);
       room.revision++;
     };
+    // Downgrade unversioned legacy work to mail. Never alter a confirmed receipt.
+    db.prepare(`UPDATE copies SET live=0 WHERE live=1 AND post IN
+      (SELECT p.id FROM posts p WHERE p.room=? AND (p.at<=? OR NOT (${authorized})))`)
+      .run(room.id, now-CHAT_FRESH_MS);
     let code: string | undefined;
     let sent: number | undefined;
     switch (op) {
       case 'create': case 'join': case 'status': case 'inbox': case 'pick': break;
       case 'listen':
         if (typeof input.enabled !== 'boolean') throw new Error('请选择开启或关闭定向对聊。');
-        if (input.enabled !== (me.listenAfter !== null)) {
-          db.prepare(`UPDATE seats SET listenAfter=CASE WHEN ? THEN (SELECT coalesce(max(id),0) FROM posts) END WHERE id=?`)
-            .run(Number(input.enabled), me.id);
+        if (!input.enabled || !listening(me,room)) {
+          db.prepare(`UPDATE seats SET listenRevision=?, listenAfter=CASE WHEN ? THEN (SELECT coalesce(max(id),0) FROM posts) END WHERE id=?`)
+            .run(input.enabled ? room.revision : null, Number(input.enabled), me.id);
           if (!input.enabled) db.prepare(`UPDATE copies SET live=0 WHERE live=1 AND post IN
             (SELECT id FROM posts WHERE room=? AND (sender=? OR target=?))`).run(room.id, me.id, me.id);
         }
         break;
       case 'received':
         if (typeof input.id !== 'number') throw new Error(CHANGED);
-        db.prepare('UPDATE copies SET live=? WHERE seat=? AND post=? AND live=1').run(input.held ? 0 : 2, me.id, input.id);
+        db.prepare(`UPDATE copies SET live=? WHERE seat=? AND post=? AND live=1 AND post IN (
+          SELECT p.id FROM posts p WHERE p.id=? AND p.room=? AND p.target=? AND p.at>? AND p.at<=? AND ${authorized})`)
+          .run(input.held ? 0 : 2, me.id, input.id, input.id, room.id, me.id, now-CHAT_FRESH_MS, now);
         break;
       case 'invite':
         if (before.length >= 3 || candidate) throw new Error('已有待确认申请或客厅已满三人。');
@@ -228,7 +260,7 @@ export class LocalLounge {
     const view: LoungeView = {
       state: waiting ? 'pending' : 'joined',
       key: keyOf(room, me), me: me.id,
-      members: members.map(s => ({ id: s.id, name: s.name, pending: !!s.pending, agreed: !!applicant && s.voted === applicant.id, listening: s.listenAfter !== null })),
+      members: members.map(s => ({ id: s.id, name: s.name, pending: !!s.pending, agreed: !!applicant && s.voted === applicant.id, listening: listening(s,room) })),
       ...(applicant ? { candidate: applicant.id, deadline: room.deadline } : {}),
       ...(code ? { code, deadline: room.deadline } : {}),
       ...(sent ? { sent } : {}),
@@ -240,15 +272,12 @@ export class LocalLounge {
     view.availableAt = room.lastTurn + (room.turns >= 4 ? 12 * MINUTE : 20_000);
     if (sent) view.queued = !!db.prepare('SELECT 1 FROM copies WHERE post=? AND live=1').get(sent);
     if (op === 'pick') {
-      db.prepare('UPDATE copies SET live=0 WHERE seat=? AND live=1 AND post IN (SELECT id FROM posts WHERE room=? AND at<=?)')
-        .run(me.id, room.id, now-CHAT_FRESH_MS);
       // A panel read is independent of the model receipt. Revalidate both grants,
       // the exact audience and the current roster again at deferred render time.
       view.messages = db.prepare(`SELECT p.*,c.unread,c.live FROM copies c JOIN posts p ON c.post=p.id
-        JOIN seats s ON s.id=p.sender AND s.room=p.room AND s.pending=0 AND s.listenAfter<p.id
-        WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=1 AND p.id>?
-        AND p.kind='chat' AND p.manual=0 AND p.at>? AND p.at<=? ORDER BY p.id`)
-        .all(room.id, me.id, me.listenAfter, now-CHAT_FRESH_MS, now) as unknown as Post[];
+        WHERE p.room=? AND c.seat=? AND p.target=c.seat AND c.live=1 AND ${authorized}
+        AND p.at>? AND p.at<=? ORDER BY p.id`)
+        .all(room.id, me.id, now-CHAT_FRESH_MS, now) as unknown as Post[];
     }
 
     // Neither status nor a pending application needs a conversation transcript.
@@ -257,13 +286,12 @@ export class LocalLounge {
       const limit = typeof input.limit === 'number' && Number.isInteger(input.limit) ? Math.min(50, Math.max(1, input.limit)) : 50;
       view.messages = db.prepare(`SELECT p.id,p.sender,p.label,p.target,p.audience,p.body,p.kind,p.at,p.manual,c.unread,
         (SELECT live FROM copies WHERE post=p.id AND seat=p.target) AS live,
-        (c.live=2 AND p.target=c.seat AND p.at>? AND p.at<=? AND p.id>?
-          AND EXISTS (SELECT 1 FROM seats WHERE id=p.sender AND room=p.room AND listenAfter<p.id)
+        (c.live=2 AND p.target=c.seat AND p.at>? AND p.at<=? AND ${authorized}
           AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND
             (manual=1 OR (sender=c.seat AND request='answer_'||p.id)))) AS replyable
         FROM copies c JOIN posts p ON p.id=c.post WHERE c.seat=? AND p.room=? AND p.at>?
         AND (?=0 OR c.unread=1) ORDER BY p.id DESC LIMIT ?`)
-        .all(now-CHAT_FRESH_MS, now, me.listenAfter, me.id, room.id, since, Number(input.unreadOnly === true), limit).reverse() as unknown as Post[];
+        .all(now-CHAT_FRESH_MS, now, me.id, room.id, since, Number(input.unreadOnly === true), limit).reverse() as unknown as Post[];
       if (input.markRead === true) {
         const mark = db.prepare('UPDATE copies SET unread=0 WHERE seat=? AND post=?');
         for (const p of view.messages) {
@@ -296,8 +324,8 @@ export class LocalLounge {
     db.prepare('DELETE FROM posts WHERE at<=?').run(now - 7 * DAY);
     if (reply && (!input.canWake || !db.prepare(`SELECT 1 FROM copies c JOIN posts p ON p.id=c.post
         WHERE c.post=? AND c.seat=? AND c.live=2 AND p.room=? AND p.sender=? AND p.target=c.seat AND p.at>?
-        AND p.at<=? AND p.id>? AND p.id>? AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND manual=1)`)
-        .get(reply, me.id, room.id, target, now-CHAT_FRESH_MS, now, me.listenAfter, listeners[0].listenAfter))) {
+        AND p.at<=? AND ${authorized} AND NOT EXISTS (SELECT 1 FROM posts WHERE room=p.room AND id>p.id AND manual=1)`)
+        .get(reply, me.id, room.id, target, now-CHAT_FRESH_MS, now))) {
       throw new Error('这条客厅接话已失效，未发送。请核对当前席位和对聊授权。');
     }
     if (!manual) {
@@ -321,10 +349,10 @@ export class LocalLounge {
     if (manual || turns >= 4) db.prepare('UPDATE copies SET live=0 WHERE live=1 AND post IN (SELECT id FROM posts WHERE room=?)').run(room.id);
     db.prepare('UPDATE rooms SET lastTurn=?,turns=? WHERE id=?').run(manual ? 0 : now, turns, room.id);
     const audience = (target === 'all' ? '大家 · ' : '') + listeners.map(label).join('、');
-    const post = db.prepare(`INSERT INTO posts(room,sender,label,target,audience,body,kind,manual,at,request)
-      VALUES(?,?,?,?,?,?,?,?,?,?)`).run(room.id, me.id, label(me), target, audience, body, kind, Number(manual), now, request);
+    const post = db.prepare(`INSERT INTO posts(room,revision,sender,label,target,audience,body,kind,manual,at,request)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(room.id, room.revision, me.id, label(me), target, audience, body, kind, Number(manual), now, request);
     const live = !manual && input.canWake === true && target !== 'all' && kind === 'chat' && turns < Math.min(4, Number(input.turnLimit ?? 4)) &&
-      me.listenAfter !== null && listeners[0].listenAfter !== null;
+      listening(me,room) && listening(listeners[0],room);
     const copy = db.prepare('INSERT INTO copies(seat,post,unread,live) VALUES(?,?,?,?)');
     for (const seat of [me, ...listeners]) copy.run(seat.id, post.lastInsertRowid, Number(seat.id !== me.id), Number(live && seat.id === target));
     return Number(post.lastInsertRowid);
