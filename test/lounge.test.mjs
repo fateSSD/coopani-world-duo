@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
@@ -307,4 +308,54 @@ test('首次输错邀请码能重新进入。两个合成进程抢同一申请�
   assert.ok(receipts[0].sent);
   assert.equal(receipts[0].sent,receipts[1].sent);
   assert.equal(winner.run({op:'inbox'}).messages.length,1);
+});
+
+test('定向客厅留言与二人纪要同场。收件人可读，旧房快照、导出和手账入库都不含定向内容', async t => {
+  const ks = process.env.DUO_KEEPSAKE_DIR || fileURLToPath(new URL('../../coopani-world-keepsake-memory/', import.meta.url));
+  if (!existsSync(join(ks, 'src', 'event-bus-adapter.ts'))) return t.skip('请提供相邻的手账源码归档');
+  const { KeepsakeDb } = await import(pathToFileURL(join(ks, 'src', 'db.ts')).href);
+  const { ingestOpenJsonlInbox } = await import(pathToFileURL(join(ks, 'src', 'event-bus-adapter.ts')).href);
+  const { root, open } = sandbox(t);
+  const a = await open('alpha', 'local'), b = await open('beta', 'local'), c = await open('gamma');
+  await a.world.tick();
+  await a.run('create');
+  const bv = await admit([a], b);
+  const cv = await admit([a, b], c);
+  await c.issue('send', { target: bv.me, text: '定向留给乙的合成便签', kind: 'note', requestId: 'private_beta' });
+  await b.issue('send', { target: cv.me, text: '定向留给丙的合成发言', requestId: 'private_gamma' });
+  const privateData = /定向留给[乙丙]/;
+  assert.match(JSON.stringify(await b.run('inbox')), /定向留给乙/);
+  assert.match(JSON.stringify(await c.run('inbox')), /定向留给丙/);
+  assert.doesNotMatch(JSON.stringify(await a.run('inbox')), privateData);
+
+  const key = 'pet:alpha:pair-weekend';
+  const saved = await a.tool('duo_digest', { action: 'save', summary: '周六一起去公园', digestKey: key });
+  assert.ok(!saved.failed, saved.text);
+  const confirmed = await b.tool('duo_digest', { action: 'second', digest_key: key, seconded_note: '带上野餐垫' });
+  assert.ok(!confirmed.failed, confirmed.text);
+  for (const person of [a, b, c]) {
+    await person.world.tick();
+    assert.doesNotMatch(JSON.stringify(await person.invoke('snapshot')), privateData);
+    if (person !== c) {
+      const digests = JSON.stringify(await person.invoke('listDigests', {}));
+      assert.match(digests, /周六一起去公园/);
+      assert.doesNotMatch(digests, privateData);
+      assert.doesNotMatch(JSON.stringify(await person.invoke('humanFeed', 100)), privateData);
+      const inbox = readFileSync(join(person.dataDir, 'keepsake-inbox', 'duo-digest.jsonl'), 'utf8');
+      assert.match(inbox, /周六一起去公园/);
+      assert.doesNotMatch(inbox, privateData);
+      assert.doesNotMatch(readFileSync(join(person.dataDir, 'duo-public.json'), 'utf8'), privateData);
+    } else {
+      assert.ok(!existsSync(join(person.dataDir, 'keepsake-inbox')));
+    }
+    const memory = new KeepsakeDb(join(root, person.cfg.petId + '-ks.sqlite'));
+    try {
+      const result = ingestOpenJsonlInbox(memory, person.dataDir, { nowMs: Date.now() });
+      assert.equal(result.inserted, person === c ? 0 : 1);
+      const rows = memory.db.prepare('SELECT * FROM memory_items').all();
+      assert.equal(rows.length, person === c ? 0 : 1);
+      if (person !== c) assert.equal(rows[0].source_key, 'open-inbox:duo-digest:' + key);
+      assert.doesNotMatch(JSON.stringify(rows), privateData);
+    } finally { memory.close(); }
+  }
 });

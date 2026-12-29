@@ -921,15 +921,34 @@
 .duo-lounge { padding-bottom: 0; overflow-wrap: anywhere; }
 .duo-lounge summary { cursor: pointer; padding: 4px 0; }
 .duo-lounge summary strong { font-size: 16px; margin-right: 6px; }
-.duo-lounge [data-guide], .duo-lounge small { color: var(--ink-soft); }
+.duo-lounge [data-guide], .duo-lounge [data-verify], .duo-lounge small { color: var(--ink-soft); }
+.duo-lounge summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.duo-lounge [data-verify]:not([open]) > :not(summary) { display: none; }
+.duo-lounge [data-verify] ul { padding: 0; list-style: none; }
+.duo-lounge [data-verify] samp { color: var(--ink); user-select: all; }
 .duo-lounge-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .duo-lounge-row > *, .duo-lounge select { max-width: 100%; }
 .duo-lounge-row .duo-tag { white-space: normal; }
 .duo-lounge-row code { user-select: all; color: var(--accent); }
 .duo-lounge label { display: grid; gap: 4px; flex: 1 1 140px; }
+.duo-lounge .duo-lounge-people { margin: 8px 0 0; }
+.duo-lounge-people .duo-tag { font-size: 13px; padding: 4px 9px; border-radius: 12px; }
+.duo-lounge-compose { padding-top: 10px; border-top: 1px solid var(--line); }
+.duo-lounge-compose label:first-child { flex: 3 1 165px; }
+.duo-lounge-compose label:last-child { flex: 1 1 85px; }
+.duo-lounge .duo-input { font: inherit; }
 .duo-lounge textarea { width: 100%; resize: vertical; font: inherit; }
+.duo-lounge-actions .duo-muted { margin-inline-start: auto; }
+.duo-lounge-actions [role=status]:not(:empty) { flex: 1 1 195px; }
+.duo-lounge-actions [role=status]:not(:empty) + .duo-muted { display: none; }
+.duo-lounge-recent { margin-top: 16px; }
+.duo-lounge-recent strong { font-size: 14px; }
+.duo-lounge-footer { justify-content: space-between; margin-bottom: 0; }
+.duo-lounge-address { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 5px; }
+.duo-lounge-address strong { color: var(--accent); font-size: 14px; }
+.duo-lounge small { font-size: 12px; }
 .duo-lounge-feed { padding: 0; list-style: none; max-height: 315px; overflow-y: auto; }
 .duo-lounge-post { padding: 10px; margin: 6px 0; background: var(--sheet-2); border-radius: 8px; }
 .duo-lounge-post.is-new { border-inline-start: 3px solid var(--accent); }
-.duo-lounge-post p { margin: 3px 0 0; font-size: 14px; white-space: pre-wrap; }
+.duo-lounge-post p { margin: 5px 0; font-size: 14px; white-space: pre-wrap; }
 .duo-lounge [role="status"] { color: var(--ink); }

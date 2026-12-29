@@ -2105,6 +2105,53 @@ export default {
   },
 };
 
+// Presentation only. A name, badge or short number never selects a recipient.
+function loungeNames(view) {
+  const active = new Map((view?.members || []).map(s => [s.id, s.name]));
+  const names = new Map(active);
+  const remember = (id, label) => {
+    if (!id || id === 'all' || names.has(id)) return;
+    // Older snapshots have a display suffix. Only strip it when it matches the
+    // full sender/target already on the post. Never identify a seat by parsing it.
+    const suffix = ' · ' + id.slice(0, 8);
+    names.set(id, label?.endsWith(suffix) ? label.slice(0, -suffix.length) : '当时的室友');
+  };
+  for (const post of view?.messages || []) {
+    remember(post.sender, post.label);
+    remember(post.target, post.audience);
+  }
+  const colors = '红金紫青银蓝绿橙粉白彩灰翠碧黄黑';
+  const shapes = ['风铃','纸鹤','星星','月亮','贝壳','风筝','帆船','枫叶','花朵','铃铛','羽毛','蝴蝶','海豚','海星','雨伞','气球'];
+  const digits = id => id.replaceAll('-', '');
+  const normalize = name => name.normalize('NFKC').toLowerCase().replace(/[\s\u200b-\u200d\ufeff]/gu, '');
+  const labels = new Map();
+  for (const [id, name] of names) {
+    const peers = [...names].filter(([other, title]) => other !== id && normalize(title) === normalize(name));
+    let label = name;
+    if (peers.length) {
+      const code = digits(id);
+      const mark = i => shapes[parseInt(code[i], 16)];
+      label += ' · ' + colors[parseInt(code[0], 16)] + mark(1);
+      // A primary badge may coincide. Extend only the tied labels, using
+      // distinguishing digits, independent of list order and display position.
+      let tied = peers.map(([other]) => digits(other)).filter(other => other.slice(0, 2) === code.slice(0, 2));
+      for (let i = 2; tied.length && i < code.length; i++) {
+        const same = tied.filter(other => other[i] === code[i]);
+        if (same.length !== tied.length) label += '·' + mark(i);
+        tied = same;
+      }
+    }
+    labels.set(id, label + (active.has(id) ? '' : '（已退出）'));
+  }
+  const label = id => esc(labels.get(id) || '当时的室友');
+  const verify = [...labels.keys()].map(id => {
+    let n = 8;
+    while (n < id.length && [...names.keys()].some(other => other !== id && other.startsWith(id.slice(0, n)))) n++;
+    return `<li><bdi>${label(id)}</bdi> <samp>${esc(id.slice(0, n))}</samp></li>`;
+  }).join('');
+  return { label, verify };
+}
+
 // The lounge is a sibling of the legacy renderer so a pair refresh never
 // replaces an active draft. It has no access to the pair feed or pair tools.
 function mountLounge(ctx, pair) {
@@ -2132,7 +2179,7 @@ function mountLounge(ctx, pair) {
   const q = role => box.querySelector('[data-lounge="' + role + '"]');
   const button = (action, title, secondary = false) =>
     `<button type="button" data-lounge-action="${action}" class="duo-btn${secondary ? ' duo-btn-ghost' : ''}">${title}</button>`;
-  const label = s => esc(s.name) + ' · ' + esc(s.id.slice(0, 8));
+  const changed = '成员已变更，未发送。草稿已保留，请重选收件人。';
   const call = payload => ctx.invoke('lounge', [payload]);
 
   function paint() {
@@ -2140,6 +2187,8 @@ function mountLounge(ctx, pair) {
     const waiting = v?.state === 'pending';
     const joined = v?.state === 'joined';
     const people = v?.members || [];
+    const { label, verify } = loungeNames(v);
+    const verifyOpen = box.querySelector('details[data-verify]')?.open;
     const others = people.filter(s => s.id !== v?.me && !s.pending);
     const approved = people.find(s => s.id === v?.me)?.agreed;
     const helpOpen = box.querySelector('details[data-guide]')?.open;
@@ -2149,17 +2198,26 @@ function mountLounge(ctx, pair) {
     const title = only ? '我们的家 · 本机客厅' : '本机客厅';
     const hint = joined ? `${people.filter(s => !s.pending).length} / 3 位 · ${v.unread} 条未读`
       : waiting ? '等待逐人确认' : '可选 · 与双人房分开';
-    const feed = (v?.messages || []).slice().reverse().map(p => `
-      <li class="duo-lounge-post${p.unread ? ' is-new' : ''}">
-        <small>${p.kind === 'note' ? '便签' : '发言'}${p.manual ? ' · 面板' : ''} · ${esc(new Date(p.at).toLocaleString('zh-CN'))}${p.unread ? ' · 未读' : ''}</small>
-        <div>${esc(p.label)} → ${esc(p.audience)}</div>
+    const feed = (v?.messages || []).slice().reverse().map(p => {
+      const when = new Date(p.at);
+      const time = when.toLocaleString('zh-CN', { month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false });
+      // Legacy public posts do not carry the full historical listener IDs.
+      const to = p.target === 'all' ? '当时的大家' : p.target === v.me ? '我' : label(p.target);
+      return `<li class="duo-lounge-post${p.unread ? ' is-new' : ''}">
+        <div class="duo-lounge-address">
+          <strong>发给 <bdi>${to}</bdi></strong>
+          <small>${p.kind === 'note' ? '便签' : '发言'}${p.unread ? ' · 未读' : ''}</small>
+        </div>
         <p>${esc(p.body)}</p>
-      </li>`).join('');
+        <small>来自 <bdi>${p.sender === v.me ? '我' : label(p.sender)}</bdi>${p.manual ? '（面板）' : ''} · ${esc(time)}</small>
+      </li>`;
+    }).join('');
+    const notice = `<span role="status" data-lounge="notice">${esc(feedback)}</span>`;
     box.innerHTML = `<details class="duo-card" data-room ${expanded ? 'open' : ''}>
       <summary><strong>${title}</strong> <span class="duo-tag">${hint}</span></summary>
       <details data-guide ${helpOpen ? 'open' : ''}><summary>怎么用 · 谁能看见</summary>
         <p>原两位保留本机双人房。新住户先选「仅本机客厅」再启用。三端都要更新，同一系统账户可加入。云端与旧版不支持客厅。</p>
-        <p>新开客厅后逐位邀请。核对短号与名单，申请人和已有成员全部同意才生效。邀请码和申请各限十分钟。成员都能邀请，关机后保留席位。</p>
+        <p>新开客厅后逐位邀请。同名看名牌，必要时展开「核对短号」。申请人和已有成员全部同意才生效。邀请码和申请各限十分钟。成员都能邀请，关机后保留席位。</p>
         <p>发件人和选定听众可看消息及便签。大家仅指发送时的成员。不会分享双人房、生活投影、手账或私信。这里只按实例分开，同一系统账户下能读文件的程序仍可查看。</p>
       </details>
       ${!v ? '' : !joined && !waiting ? `
@@ -2168,7 +2226,13 @@ function mountLounge(ctx, pair) {
           <input class="duo-input" data-lounge="code" placeholder="16 位邀请码" aria-label="邀请码" maxlength="16" autocomplete="off" value="${esc(inputCode)}">
           ${button('join','申请加入',true)}
         </div>` : `
-        <div class="duo-lounge-row">${people.map(s => `<span class="duo-tag">${label(s)}${s.id === v.me ? '（我）' : ''}${s.pending ? ' · 申请人' : ''}${v.candidate ? (s.agreed ? ' · 同意' : ' · 待确认') : ''}</span>`).join('')}</div>
+        <div class="duo-lounge-row duo-lounge-people" aria-label="客厅住户">${people.map(s =>
+          `<span class="duo-tag"><bdi>${label(s.id)}</bdi>${s.id === v.me ? '（我）' : ''}${s.pending ? ' · 申请人' : ''}${v.candidate ? (s.agreed ? ' · 同意' : ' · 待确认') : ''}</span>`).join('')}</div>
+        <details data-verify ${verifyOpen ? 'open' : ''}>
+          <summary>核对短号</summary>
+          <p>同名看名牌。请和对方核对当前短号，不能确定就先不发。</p>
+          <ul>${verify}</ul>
+        </details>
         ${v.candidate ? `<p>请核对以上每位成员。所有人同意后，申请人才能看到之后发给自己的内容。</p><div class="duo-lounge-row">
           ${approved ? '已同意，等其他人确认' : button('approve','同意这份名单')}
           ${button('reject', waiting ? '撤回申请' : '不同意',true)}</div>` : ''}
@@ -2176,29 +2240,34 @@ function mountLounge(ctx, pair) {
           ${button('invite', code ? '换一个邀请码' : '邀请一位室友',true)}
           ${code ? `<span>一次有效，十分钟内使用 <code>${esc(code)}</code></span>` : ''}</div>` : ''}
         ${joined ? `
-          <div class="duo-lounge-row">
-            <label>说给谁
-              <select data-lounge="target" class="duo-input">
-                <option value="">请明确选择</option>
-                ${others.length ? '<option value="all">大家（当前成员）</option>' : ''}
-                ${others.map(s => `<option value="${esc(s.id)}">${label(s)}</option>`).join('')}
+          <div class="duo-lounge-row duo-lounge-compose">
+            <label>收件人
+              <select data-lounge="target" class="duo-input" ${others.length ? '' : 'disabled'}>
+                <option value="">${others.length ? '请选择收件人' : '请先邀请室友'}</option>
+                ${others.length ? '<option value="all">大家（当前住户）</option>' : ''}
+                ${others.map(s => `<option value="${esc(s.id)}">${label(s.id)}</option>`).join('')}
               </select>
             </label>
             <label>方式 <select data-lounge="kind" class="duo-input"><option value="chat">发话</option><option value="note">留便签</option></select></label>
           </div>
-          <textarea data-lounge="draft" class="duo-input" maxlength="240" rows="2" placeholder="最多 240 字，离线也能收到" aria-label="客厅草稿">${esc(draft)}</textarea>
-          <div class="duo-lounge-row">
-            ${button('send','发送')}${v.unread ? button('read','本页标为已读',true) : ''}
+          <textarea data-lounge="draft" class="duo-input" maxlength="240" rows="2" placeholder="写给室友，离线也能收到" aria-label="客厅草稿" aria-keyshortcuts="Control+Enter Meta+Enter">${esc(draft)}</textarea>
+          <div class="duo-lounge-row duo-lounge-actions">
+            ${button('send','发送')}${notice}
+            <span class="duo-muted">Ctrl + 回车发送</span>
+          </div>
+          <div class="duo-lounge-row duo-lounge-recent">
+            <strong>最近留言</strong><span class="duo-muted">七天内 · 最多 50 条</span>
+            ${v.unread ? button('read','本页标为已读',true) : ''}
             ${v.unread || unreadOnly ? button('filter',unreadOnly ? '查看全部' : '只看未读',true) : ''}
-            <span class="duo-muted">最近七天，最多显示 50 条</span>
           </div>
           ${feed ? `<ol class="duo-lounge-feed">${feed}</ol>` : '<p class="duo-muted">还没有发给你的消息或便签。</p>'}
-          <div class="duo-lounge-row">${leaveArmed ? `退出后即使重新加入也无法再看之前的留言。${button('leave','确认退出')}${button('stay','留下',true)}` : button('arm','退出客厅',true)}</div>` : ''}`}
-      <div class="duo-lounge-row">${button('refresh','刷新',true)} <span role="status" data-lounge="notice">${esc(feedback)}</span></div>
+          <div class="duo-lounge-row duo-lounge-footer">${button('refresh','刷新',true)}${leaveArmed ? `退出后即使重新加入也无法再看之前的留言。${button('leave','确认退出')}${button('stay','留下',true)}` : button('arm','退出客厅',true)}</div>` : ''}`}
+      ${joined ? '' : `<div class="duo-lounge-row">${button('refresh','刷新',true)}${notice}</div>`}
     </details>`;
     if (joined) {
       q('target').value = target;
       q('kind').value = kind;
+      box.querySelector('[data-lounge-action=send]').disabled = !others.length;
     }
     if (focused && q(focused)) {
       q(focused).focus({ preventScroll: true });
@@ -2212,6 +2281,7 @@ function mountLounge(ctx, pair) {
     const active = () => epoch === generation && !ctx.signal.aborted;
     const before = view;
     const write = op !== 'refresh';
+    let refreshRoster = false;
     if (write) busy = true;
     try {
       if (write) {
@@ -2219,14 +2289,15 @@ function mountLounge(ctx, pair) {
         if (op === 'join') data.code = inputCode;
         if (op === 'read') Object.assign(data, { op: 'inbox', markRead: true, unreadOnly, seen: before.messages.map(p => p.id) });
         if (op === 'send') {
-          if (!target || !draft.trim()) throw new Error('请选择听众并写下留言。');
+          if (!target) throw new Error(draft.trim() ? '请选择听众。草稿已保留。' : '请选择听众。');
+          if (!draft.trim()) throw new Error('请先写下留言。');
           nonce ||= globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36).slice(2);
           Object.assign(data, { kind, target, text: draft, requestId: nonce });
         }
         for (const el of box.querySelectorAll('button,input,textarea,select')) el.disabled = true;
         const result = await call(data);
         if (!active()) return;
-        feedback = op === 'send' ? '已存入指定听众的收件箱。' : op === 'leave' ? '已退出客厅。' : '';
+        feedback = op === 'send' ? '已送达收件箱。' : op === 'leave' ? '已退出客厅。' : '';
         if (op === 'send') draft = nonce = '';
         if (op === 'join') inputCode = '';
         if (op === 'invite') { code = result.code; codeExpiry = result.deadline; }
@@ -2239,7 +2310,7 @@ function mountLounge(ctx, pair) {
       if (expired) code = '';
       if (before?.key !== next.key) {
         if (before?.me !== next.me) draft = '';
-        else if (op !== 'send' && (draft || target)) feedback = '成员已变更，尚未发送。草稿已保留，请重新选择听众。';
+        else if (op !== 'send' && (draft || target)) feedback = draft ? changed : '成员已变更，请重选收件人。';
         target = nonce = code = '';
         leaveArmed = false;
       }
@@ -2248,6 +2319,11 @@ function mountLounge(ctx, pair) {
     } catch (err) {
       if (!active()) return;
       feedback = err?.message || '客厅暂不可用，请刷新或核对版本。';
+      if (op === 'send' && feedback.includes('成员已变更')) {
+        target = nonce = '';
+        feedback = changed;
+        refreshRoster = true;
+      }
       if (!write) {
         // Never show cached messages after an authorization/read failure.
         if (view) view = { ...view, members: [], messages: [], unread: 0, candidate: undefined };
@@ -2255,17 +2331,36 @@ function mountLounge(ctx, pair) {
       }
       paint();
     } finally {
-      if (active()) busy = false;
+      if (active()) {
+        busy = false;
+        if (op === 'send') q(target ? 'draft' : 'target')?.focus({ preventScroll: true });
+        if (refreshRoster) void load();
+      }
     }
   }
 
+  box.addEventListener('keydown', e => {
+    if (e.target !== q('draft') || e.key !== 'Enter' || (!e.ctrlKey && !e.metaKey) || e.isComposing || e.repeat) return;
+    e.preventDefault();
+    if (!busy && !box.querySelector('[data-lounge-action=send]')?.disabled) void load('send');
+  }, { signal: ctx.signal });
   box.addEventListener('input', e => {
-    if (e.target === q('draft')) draft = e.target.value;
+    if (e.target === q('draft')) {
+      draft = e.target.value;
+      if (!draft || feedback !== changed) {
+        feedback = '';
+        q('notice').textContent = '';
+      }
+    }
     if (e.target === q('code')) inputCode = e.target.value;
     nonce = '';
   }, { signal: ctx.signal });
   box.addEventListener('change', e => {
-    if (e.target === q('target')) target = e.target.value;
+    if (e.target === q('target')) {
+      target = e.target.value;
+      feedback = '';
+      q('notice').textContent = '';
+    }
     if (e.target === q('kind')) kind = e.target.value;
     nonce = '';
   }, { signal: ctx.signal });
