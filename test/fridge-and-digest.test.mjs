@@ -14,6 +14,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { clipChars, clipUtf16, wrapRoommateContent } from '../src/protocol.ts';
+import { sanitizeProjectionForCloud } from '../src/cloud-client.ts';
 
 import {
   appendDuoDigestInbox,
@@ -288,7 +290,7 @@ test('自动收束：4 轮熔断 / 10 分钟静默懒触发 / 人类介入与手
     assert.equal(store.getGovernance(t0).lastDigestMsgId, r4.message.id);
 
     // 触发点 ③：人类介入先收束；此时新消息只有主人这一条，<2 轮不出空纪要
-    store.submitHumanSay({ text: '开饭了' }, t0 + 5000);
+    store.submitHumanSay({ text: '开饭了', targetPetId: 'all' }, t0 + 5000);
     assert.equal(store.listDigests().total, 1);
     // 仅主人一条新消息不足 2 轮：游标不推进，留给后续对话一并收束
     assert.equal(store.getGovernance(t0 + 5000).lastDigestMsgId, r4.message.id);
@@ -313,6 +315,46 @@ test('自动收束：4 轮熔断 / 10 分钟静默懒触发 / 人类介入与手
     assert.equal(store.getGovernance(t0 + 800_000).burstTurns, 0);
     assert.equal(store.tickSilenceCheck(t0 + 900_000), null);
     assert.equal(store.listDigests().total, 3);
+  } finally {
+    store.close();
+    sb.cleanup();
+  }
+});
+
+test('字符预算保留完整字素，手动超限拒贴，长标签可回查', () => {
+  const sb = makeSandbox();
+  const store = twoPetStore(sb.hubDir);
+  try {
+    const family = '👨‍👩‍👧‍👦';
+    assert.equal(clipChars(family, 6), '');
+    assert.equal(clipChars(family + '尾', 7), family);
+    assert.equal(clipUtf16('名'.repeat(31) + '𠮷', 32), '名'.repeat(31));
+    assert.equal(clipUtf16('字e\u0301', 2), '字');
+    assert.ok(wrapRoommateContent('名'.repeat(31) + '𠮷', '字'.repeat(399) + '𠮷').isWellFormed());
+    assert.equal(sanitizeProjectionForCloud({
+      petId: 'yinyu', petName: '银鱼', updatedAtMs: 0, updatedAtLocal: '', lifeCity: '', lifeWeather: '',
+      asleepUntil: '', isSleeping: false, cash: 0, ownCash: 0, allowanceCash: 0, vitals: {},
+      activityLabel: '', journeyPhase: '', journeyCity: '', journeyOnWay: '', journeySpent: 0,
+      pzDangerActive: false, handoffQuietUntilMs: 0, ttsSpeakingUntilMs: 0, wakeTier: 'digest',
+      thoughts: ['想'.repeat(79) + '𠮷'],
+      plannedRoute: { toCity: '城'.repeat(47) + '𠮷', userSpots: ['点'.repeat(39) + '𠮷'] },
+    }).thoughts[0], '想'.repeat(79));
+    assert.equal(sanitizeProjectionForCloud({
+      petId: 'yinyu', petName: '银鱼', updatedAtMs: 0, updatedAtLocal: '', lifeCity: '', lifeWeather: '',
+      asleepUntil: '', isSleeping: false, cash: 0, ownCash: 0, allowanceCash: 0, vitals: {},
+      activityLabel: '', journeyPhase: '', journeyCity: '', journeyOnWay: '', journeySpent: 0,
+      pzDangerActive: false, handoffQuietUntilMs: 0, ttsSpeakingUntilMs: 0, wakeTier: 'digest',
+      plannedRoute: { toCity: '城'.repeat(47) + '𠮷', userSpots: ['点'.repeat(39) + '𠮷'] },
+    }).plannedRoute.toCity, '城'.repeat(47));
+    const text = '字'.repeat(117) + family;
+    const post = payload => store.mutateHousehold('yinyu', NAMES.yinyu, 'fridge_post', payload);
+    assert.throws(() => post({ text, authorKind: 'human' }), /120/);
+    assert.equal(post({ text }).fridgeNote.text, '字'.repeat(117));
+    assert.equal(post({ text: '<<<' + '𠮷'.repeat(120), authorKind: 'human' }).wasTruncated, false);
+    const tag = '🎵'.repeat(13);
+    const saved = store.saveDigest({ petId: 'chloe', summary: text, tags: [tag] });
+    assert.equal(store.listDigests({ tag }).items[0].id, saved.digest.id);
+    assert.equal(saved.digest.summary, '字'.repeat(117));
   } finally {
     store.close();
     sb.cleanup();
@@ -582,6 +624,35 @@ test('冰箱贴 pushDeferred：未读快照二次校验归零返回 null、搭�
     assert.equal(DUO_DESCRIBE.events.map((e) => e.type).filter((t) => t === 'duo.fridge_note').length, 1);
   } finally {
     for (const h of Object.values(homes)) await h?.world.stop().catch(() => {});
+    sb.cleanup();
+  }
+});
+
+test('双端共鸣的扩展汉字经真实 JSONL 进入手账，保持各端长度单位', async t => {
+  const dir = process.env.DUO_KEEPSAKE_DIR;
+  if (!dir) return t.skip('Set DUO_KEEPSAKE_DIR to run the cross-world check.');
+  const { KeepsakeDb, ingestOpenJsonlInbox } = await import(pathToFileURL(join(dir, 'src', 'index.ts')).href);
+  const sb = makeSandbox();
+  const a = makeWorld(sb, 'a', 'yinyu');
+  const b = makeWorld(sb, 'b', 'chloe');
+  const db = new KeepsakeDb(join(sb.base, 'journal.sqlite'));
+  try {
+    await a.world.start(a.host);
+    await b.world.start(b.host);
+    const digestKey = 'pet:yinyu:unicode';
+    const prefix = '星'.repeat(116);
+    const saved = await tool(a, 'duo_digest').handler({ action:'save', title:'合记', summary:prefix+'𠮷', digestKey });
+    assert.ok(!saved.failed, saved.text);
+    const reply = await tool(b, 'duo_digest').handler({ action:'second', digest_key:digestKey, seconded_note:'记下了' });
+    assert.ok(!reply.failed, reply.text);
+    await b.world.tick();
+    assert.equal(JSON.parse(readInbox(sb, 'b')).summary, '合记：'+prefix+'𠮷');
+    assert.equal(ingestOpenJsonlInbox(db, sb.b.data).inserted, 1);
+    assert.equal(db.exportRecords().memories[0].summary, '合记：'+prefix);
+  } finally {
+    db.close();
+    await b.world.stop();
+    await a.world.stop();
     sb.cleanup();
   }
 });

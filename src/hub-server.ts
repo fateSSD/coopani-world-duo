@@ -48,6 +48,7 @@ import {
   type HouseholdState,
   type HubPolicyOptions,
   type HubSnapshot,
+  humanTarget,
   type HumanSayRequest,
   type HumanSayResult,
   type IDuoHubClient,
@@ -526,11 +527,7 @@ export class DuoHubServer {
             sendJson(res, 400, { error: 'text 不能超过 1000 字。' });
             return;
           }
-          const targetPetId = body.targetPetId === undefined ? 'all' : String(body.targetPetId).trim();
-          if (!targetPetId) {
-            sendJson(res, 400, { error: 'targetPetId 非法。' });
-            return;
-          }
+          const targetPetId = humanTarget(body.targetPetId);
           const result = this.store.submitHumanSay({
             text: clean,
             targetPetId,
@@ -646,7 +643,7 @@ export class DuoHubServer {
           );
           this.broadcast('lease_updated', resL.sharedLease);
           this.broadcast('state', { kind: 'lease' });
-          sendJson(res, resL.ok ? 200 : 400, resL);
+          sendJson(res, resL.ok ? 200 : 400, resL.ok ? resL : { ...resL, error: resL.note });
           return;
         }
 

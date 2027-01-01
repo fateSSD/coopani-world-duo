@@ -358,6 +358,11 @@ test('判据1：空文本/超 1000/非法 targetPetId → 400；未授权 → 40
     assert.equal(tooLong.status, 400);
     const badTarget = await post(url, '/api/human-say', { text: '找错人了', targetPetId: 'ghost' });
     assert.equal(badTarget.status, 400);
+    for (const targetPetId of [undefined, null, '', '  ', false, 0, ['all']]) {
+      const blocked = await post(url, '/api/human-say', { text: '不得群发', targetPetId });
+      assert.equal(blocked.status, 400);
+      assert.match(blocked.data.error, /重新选择/);
+    }
 
     const anonymous = await fetch(`${url}/api/human-say`, {
       method: 'POST',
@@ -366,7 +371,7 @@ test('判据1：空文本/超 1000/非法 targetPetId → 400；未授权 → 40
     });
     assert.equal(anonymous.status, 401);
 
-    const boundary = await post(url, '/api/human-say', { text: '字'.repeat(1000) });
+    const boundary = await post(url, '/api/human-say', { text: '字'.repeat(1000), targetPetId: 'all' });
     assert.equal(boundary.status, 200);
     assert.equal(boundary.data.governance.burstTurns, 0);
   } finally {

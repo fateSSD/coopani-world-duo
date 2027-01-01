@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { clipUtf16 } from './protocol.ts';
 
 // This database is deliberately separate from the two-person Hub. Never put
 // projections, Hub credentials, conversation transcripts or digests here.
@@ -193,7 +194,7 @@ export class LocalLounge {
     let me = membership();
     if (op === 'create' || op === 'join') {
       if (me) throw new Error('本实例已加入或正在申请，请刷新。');
-      const name = text(displayName).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').slice(0, 32);
+      const name = clipUtf16(text(displayName).replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, ''), 32);
       if (!name) throw new Error('请先设置桌宠名称。');
       let id: string;
       if (op === 'create') {

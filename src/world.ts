@@ -73,6 +73,10 @@ import {
   DUO_DIGEST_INBOX_FILE,
   isUnreadFridgeNote,
   clipChars,
+  clipUtf16,
+  humanTarget,
+  FRIDGE_TEXT_MAX,
+  sanitizeFridgeText,
   type DigestListFilter,
   type DigestQueryOptions,
   type DuoDigest,
@@ -762,7 +766,7 @@ export class DuoWorld implements World {
 
   private resolvePetName(): string {
     const raw = typeof this.cfg.petName === 'string' ? this.cfg.petName.trim() : '';
-    return raw || this.opts.botName || 'Coopanion';
+    return clipUtf16(raw || this.opts.botName?.trim() || 'Coopanion', 32) || 'Coopanion';
   }
 
   private resolveHubDir(): string {
@@ -827,7 +831,7 @@ export class DuoWorld implements World {
     const pzDangerActive = false;
 
     const safeNum = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : (Number.isFinite(Number(v)) ? Number(v) : fb));
-    const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+    const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? clipUtf16(v.trim(), max) : '');
     const safeOptNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
 
     const inTrip = jPhase === 'traveling' || jPhase === 'staying';
@@ -872,7 +876,7 @@ export class DuoWorld implements World {
 
     return {
       petId: petId.slice(0, 64),
-      petName: petName.trim().slice(0, 32) || 'Coopanion',
+      petName,
       updatedAtMs: nowMs,
       updatedAtLocal: localIso(nowMs),
       lifeCity: safeStr(town.name, 32),
@@ -899,17 +903,17 @@ export class DuoWorld implements World {
         fun: safeOptNum(vitalsRaw.fun),
         social: safeOptNum(vitalsRaw.social),
       },
-      activityLabel: activityLabel.trim().slice(0, 80) || '日常待机',
+      activityLabel: clipUtf16(activityLabel.trim(), 80) || '日常待机',
       activityKind,
       activityId,
       activityScene,
       activityUntil,
       atHome,
       journeyPhase: safeStr(jPhase, 32),
-      journeyCity: journeyCityName.trim().slice(0, 48),
+      journeyCity: clipUtf16(journeyCityName.trim(), 48),
       journeyCityId: safeStr(jCity.id, 64),
       hotelTier: safeStr(journey?.hotelTier, 32),
-      journeyOnWay: journeyOnWay.trim().slice(0, 80),
+      journeyOnWay: clipUtf16(journeyOnWay.trim(), 80),
       journeySpent: Math.max(0, safeNum(jMoney.spent, 0)),
       pzDangerActive,
       handoffQuietUntilMs: this.handoffQuietUntilMs,
@@ -922,7 +926,7 @@ export class DuoWorld implements World {
           for (const item of v) {
             if (out.length >= maxItems) break;
             if (typeof item !== 'string') continue;
-            const s = item.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+            const s = clipUtf16(item.replace(/\s+/g, ' ').trim(), maxLen);
             if (!s || out.includes(s)) continue;
             if (JSON.stringify([...out, s]).length > maxTotal) break;
             out.push(s);
@@ -935,15 +939,15 @@ export class DuoWorld implements World {
         let profileSummary: string | undefined;
         if (lifeProfile) {
           const parts: string[] = [];
-          const bot = typeof lifeProfile.botName === 'string' ? lifeProfile.botName.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
-          const home = typeof lifeProfile.homeCity === 'string' ? lifeProfile.homeCity.replace(/\s+/g, ' ').trim().slice(0, 40) : '';
+          const bot = typeof lifeProfile.botName === 'string' ? clipUtf16(lifeProfile.botName.replace(/\s+/g, ' ').trim(), 40) : '';
+          const home = typeof lifeProfile.homeCity === 'string' ? clipUtf16(lifeProfile.homeCity.replace(/\s+/g, ' ').trim(), 40) : '';
           if (bot) parts.push(bot);
           if (home) parts.push(`住在${home}`);
           if (Array.isArray(lifeProfile.traits)) {
             const traits = cleanList(lifeProfile.traits, 6, 40, 160);
             if (traits.length) parts.push(traits.join('、'));
           }
-          const joined = parts.join(' · ').replace(/\s+/g, ' ').trim().slice(0, 200);
+          const joined = clipUtf16(parts.join(' · ').replace(/\s+/g, ' ').trim(), 200);
           if (joined) profileSummary = joined;
         }
         const thoughts = cleanList(life?.thoughts, 3, 80, 200);
@@ -3406,7 +3410,7 @@ export class DuoWorld implements World {
           try {
             const sealed = await client.coopSealCreate(
               sessionToken,
-              this.buildSealFromLinks(attemptedIntent, iLink, tLink, localMeta, nowMs, `create_failed_or_interrupted:${msg.slice(0, 70)}`),
+              this.buildSealFromLinks(attemptedIntent, iLink, tLink, localMeta, nowMs, `create_failed_or_interrupted:${clipUtf16(msg, 70)}`),
             );
             if (sealed?.sealed || sealed?.alreadyCreated) removePendingIntent(this.opts.dataDir, key);
           } catch {
@@ -5170,8 +5174,12 @@ export class DuoWorld implements World {
           // 身份字段由后端硬置为主人：前端传入的 authorKind / actorKind 一律不采信
           if (method === 'fridgePost') {
             const body = (argList[0] && typeof argList[0] === 'object' ? argList[0] : {}) as Record<string, unknown>;
+            const text = sanitizeFridgeText(body.text);
+            if (!text || [...text].length > FRIDGE_TEXT_MAX) {
+              throw new Error('冰箱贴整理后须为 1–120 个码点，请修改后再贴。');
+            }
             const res = await client.mutateHousehold(this.resolvePetId(), myName, 'fridge_post', {
-              text: body.text,
+              text,
               targetPetId: typeof body.targetPetId === 'string' ? body.targetPetId.trim() || undefined : undefined,
               ttlHours: typeof body.ttlHours === 'number' && Number.isFinite(body.ttlHours) ? body.ttlHours : undefined,
               authorKind: 'human',
@@ -5419,11 +5427,15 @@ export class DuoWorld implements World {
           const text = typeof argList[0] === 'string' ? argList[0].trim() : '';
           if (!text) throw new Error('请先输入要发送的内容。');
           if (text.length > 1000) throw new Error('单次发言不能超过 1000 字。');
-          const targetPetId = typeof argList[1] === 'string' && argList[1].trim() ? argList[1].trim() : 'all';
+          const targetPetId = humanTarget(argList[1]);
           const senderName = typeof argList[2] === 'string' && argList[2].trim() ? argList[2].trim() : undefined;
           const client = await this.ensureClientForTool();
           if (!client) throw new Error(this.lastHubError || '双宠 Hub 未连接');
+          if (targetPetId !== 'all' && !(await client.snapshot()).pets.some((p) => p.petId === targetPetId)) {
+            throw new Error('对象已变更，未发送。请重新选择听众。');
+          }
           const res = await client.humanSay({ text, targetPetId, ...(senderName ? { senderName } : {}) });
+          if (!res.accepted) throw new Error(res.reason || '未发送，请重新选择听众。');
           // 让面板下一次刷新即可看到主人消息与双宠回复
           await this.tick().catch(() => {});
           return { ok: true, ...res };

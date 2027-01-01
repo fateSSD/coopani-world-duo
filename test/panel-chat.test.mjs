@@ -244,6 +244,51 @@ function keydownEnter(inner, value, shiftKey = false) {
   });
 }
 
+test('组词与长按不误发，冰箱贴按清洗结果限长且保留在途新草稿', async () => {
+  const post = Promise.withResolvers();
+  const h = makeCtx({ onInvoke: method => method === 'fridgePost' ? post.promise : undefined });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  const box = h.inner;
+  typeInto(box, 'にほん');
+  for (const flag of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+    box.fire('keydown', { key: 'Enter', target: { getAttribute: () => 'chat-input' }, ...flag });
+  }
+  assert.ok(!h.calls.some(c => c.method === 'humanSay'));
+  typeInto(box, '𠮷'.repeat(121), 'fridge-input');
+  clickButton(box, 'fridge-post');
+  await flush();
+  assert.ok(!h.calls.some(c => c.method === 'fridgePost'));
+  assert.ok(box.innerHTML.includes('𠮷'.repeat(121)));
+  typeInto(box, '<<<' + '𠮷'.repeat(120), 'fridge-input');
+  clickButton(box, 'fridge-post');
+  typeInto(box, '第二张草稿', 'fridge-input');
+  post.resolve({ ok: true });
+  await flush();
+  assert.equal(h.calls.filter(c => c.method === 'fridgePost').length, 1);
+  assert.ok(box.innerHTML.includes('第二张草稿'));
+  h.timeouts.forEach(clearTimeout);
+});
+
+test('写入失败须给出原因，不把缺失基金或本宠印成室友快照', async () => {
+  const methods = ['setMode', 'setCloudHubUrl', 'createCloudRoom', 'joinCloudRoom', 'leaveCloudRoom', 'dissolveSharedLease'];
+  const h = makeCtx({ state: stateOf({ snapshot: null, clockRollbackAlert: { active: true, deltaMs: null } }), onInvoke: m => methods.includes(m) ? { ok:false, error:m + '失败' } : undefined });
+  panel.panels.main.mount(h.ctx);
+  await flush();
+  assert.match(h.inner.innerHTML, /基金 —/);
+  assert.match(h.inner.innerHTML, /暂无本宠状态/);
+  assert.match(h.inner.innerHTML, /倒退了约 — 分钟/);
+  assert.doesNotMatch(h.inner.innerHTML, /NaN/);
+  typeInto(h.inner, 'ABCD1234', 'join-code');
+  const actions = ['set-mode', 'save-cloud-url', 'create-cloud-room', 'join-cloud-room', 'leave-cloud-room', 'lease-dissolve-confirm'];
+  for (const [i, action] of actions.entries()) {
+    clickButton(h.inner, action, { 'data-mode':'cloud' });
+    await flush();
+    assert.ok(h.inner.innerHTML.includes(methods[i] + '失败'), action);
+  }
+  h.timeouts.forEach(clearTimeout);
+});
+
 test('面板 0.5.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染', async () => {
   const feedItems = [
     { id: 1, originKind: 'human', originPetId: 'human', originPetName: '主人', targetPetId: '', text: '你们俩一起喝下午茶吧', tsLocal: '2026-12-15T20:00:00+08:00' },

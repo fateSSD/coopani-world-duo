@@ -6,6 +6,9 @@ import {
   buildAutoDigestDraft,
   charNgramJaccard,
   clipChars,
+  clipUtf16,
+  digestTag,
+  humanTarget,
   DIGEST_CIRCUIT_FAIL_THRESHOLD,
   DIGEST_CIRCUIT_OPEN_MS,
   DIGEST_DAILY_PIN_CAP,
@@ -84,7 +87,7 @@ function assertNonEmptyPetId(petId: unknown, field = 'petId'): string {
 
 function sanitizeProfileSummary(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined;
-  const s = v.replace(/\s+/g, ' ').trim().slice(0, 200);
+  const s = clipUtf16(v.replace(/\s+/g, ' ').trim(), 200);
   return s || undefined;
 }
 
@@ -94,7 +97,7 @@ function sanitizeStringList(v: unknown, maxItems: number, maxLen: number, maxTot
   for (const raw of v) {
     if (out.length >= maxItems) break;
     if (typeof raw !== 'string') continue;
-    const s = raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+    const s = clipUtf16(raw.replace(/\s+/g, ' ').trim(), maxLen);
     if (!s || out.includes(s)) continue;
     if (JSON.stringify([...out, s]).length > maxTotal) break;
     out.push(s);
@@ -103,7 +106,7 @@ function sanitizeStringList(v: unknown, maxItems: number, maxLen: number, maxTot
 }
 
 function cleanDiscussionText(v: unknown): string {
-  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+  return typeof v === 'string' ? clipUtf16(v.replace(/\s+/g, ' ').trim(), 300) : '';
 }
 
 export const PAIR_PAUSED = '双人房登记超过两位或身份不符，已暂停共享与操作。请核对原两位标识，新住户请先选「仅本机客厅」。';
@@ -851,7 +854,7 @@ export class DuoHubStore {
       params.push(Math.floor(Number(opts.beforeId)));
     }
     if (opts.keyword && String(opts.keyword).trim()) {
-      const kw = `%${String(opts.keyword).trim().slice(0, 60).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      const kw = `%${clipUtf16(String(opts.keyword).trim(), 60).replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
       where.push("(d.title LIKE ? ESCAPE '\\' OR d.summary LIKE ? ESCAPE '\\')");
       params.push(kw, kw);
     }
@@ -875,7 +878,7 @@ export class DuoHubStore {
     }
     if (opts.tag && String(opts.tag).trim()) {
       where.push('EXISTS (SELECT 1 FROM json_each(d.tags_json) WHERE value = ?)');
-      params.push(String(opts.tag).trim().slice(0, 24));
+      params.push(digestTag(opts.tag));
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const asc = useUpdatedCursor || where.includes('d.id > ?');
@@ -907,7 +910,7 @@ export class DuoHubStore {
   saveDigest(req: DigestSaveRequest, nowMs: number = Date.now()): DigestSaveResult {
     const outcome = this.withImmediateTx((): { ok: true; data: DigestSaveResult } | { ok: false; error: string } => {
       const petId = assertNonEmptyPetId(req?.petId, 'petId');
-      const petName = String(req.petName || petId).trim().slice(0, 32) || petId;
+      const petName = clipUtf16(String(req.petName || petId).trim(), 32) || petId;
       const ms = Math.floor(nowMs);
       const gov = this.getGovernance(ms);
       const localDay = this.resolveDigestLocalDay(ms, gov);
@@ -992,8 +995,8 @@ export class DuoHubStore {
         };
       }
 
-      const summaryClean = sanitizeFridgeText(req.summary);
-      if (!summaryClean) {
+      const summary = clipChars(sanitizeFridgeText(req.summary), FRIDGE_TEXT_MAX);
+      if (!summary) {
         return { ok: false, error: 'VALIDATION_ERROR 纪要摘要不能为空。' };
       }
 
@@ -1016,9 +1019,8 @@ export class DuoHubStore {
         );
       }
 
-      const summary = clipChars(summaryClean, FRIDGE_TEXT_MAX);
       const topic = clipChars(sanitizeFridgeText(req.topic) || 'daily', 40);
-      const tags = [...new Set((Array.isArray(req.tags) ? req.tags : ['双宠同居', topicZhLabel(topic), '桌宠手记']).map((t) => clipChars(sanitizeFridgeText(t), 20)).filter(Boolean))].slice(0, 6);
+      const tags = [...new Set((Array.isArray(req.tags) ? req.tags : ['双宠同居', topicZhLabel(topic), '桌宠手记']).map(digestTag).filter(Boolean))].slice(0, 6);
       const updatedAtMs = this.nextDigestUpdatedAtMs(ms);
       const info = this.db
         .prepare(`
@@ -1077,7 +1079,7 @@ export class DuoHubStore {
   secondDigest(req: DigestSecondRequest, nowMs: number = Date.now()): DigestSecondResult {
     const outcome = this.withImmediateTx((): { ok: true; data: DigestSecondResult } | { ok: false; error: string } => {
       const petId = assertNonEmptyPetId(req?.petId, 'petId');
-      const petName = String(req.petName || '').trim().slice(0, 32);
+      const petName = clipUtf16(String(req.petName || '').trim(), 32);
       const ms = Math.floor(nowMs);
       const gov = this.getGovernance(ms);
       const localDay = this.resolveDigestLocalDay(ms, gov);
@@ -1553,13 +1555,14 @@ export class DuoHubStore {
    */
   submitHumanSay(req: HumanSayRequest, nowMs: number = Date.now()): HumanSayResult {
     return this.withImmediateTx(() => {
-      const cleanText = String(req?.text ?? '').trim().slice(0, 1000);
+      const cleanText = String(req?.text ?? '').trim();
       if (!cleanText) throw new Error('主人发言文本不能为空。');
-      const rawTarget = String(req?.targetPetId || 'all').trim() || 'all';
+      if (cleanText.length > 1000) throw new Error('单次发言不能超过 1000 字。');
+      const rawTarget = humanTarget(req?.targetPetId);
       const pets = this.listPets();
       const targets = rawTarget === 'all' ? pets.map((p) => p.petId) : [rawTarget];
       if (rawTarget !== 'all' && !pets.some((p) => p.petId === rawTarget)) {
-        throw new Error('targetPetId 不是房内有效宠物。');
+        throw new Error('targetPetId 不是房内有效宠物，请重新选择发言对象。');
       }
 
       const ms = Math.floor(nowMs);
@@ -1577,7 +1580,7 @@ export class DuoHubStore {
 
       const eventId = `duo-human-${ms}-${randomUUID().slice(0, 8)}`;
       const tsLocal = localIso(ms);
-      const senderName = String(req?.senderName || '').trim().slice(0, 40) || '主人';
+      const senderName = clipUtf16(String(req?.senderName || '').trim(), 40) || '主人';
       const wrappedText = wrapHumanContent(senderName, cleanText);
       const targetForDb = rawTarget === 'all' ? '' : rawTarget;
 
@@ -1868,9 +1871,12 @@ export class DuoHubStore {
       case 'fridge_post': {
         // 旧动作 leave_fridge_note 委托 fridge_post（贴给全员、72h、桌宠身份）
         const legacy = action === 'leave_fridge_note';
-        const chars = [...sanitizeFridgeText(payload.text)];
-        if (chars.length === 0) throw new Error('VALIDATION_ERROR 冰箱贴内容不能为空。');
+        const cleaned = sanitizeFridgeText(payload.text);
+        const wasTruncated = [...cleaned].length > FRIDGE_TEXT_MAX;
+        const text = clipChars(cleaned, FRIDGE_TEXT_MAX);
+        if (!text) throw new Error('VALIDATION_ERROR 冰箱贴内容不能为空。');
         const authorKind: 'pet' | 'human' = !legacy && payload.authorKind === 'human' ? 'human' : 'pet';
+        if (authorKind === 'human' && wasTruncated) throw new Error('冰箱贴整理后最多 120 个码点，请修改后再贴。');
         const targetPetId = legacy || !payload.targetPetId ? 'all' : String(payload.targetPetId).trim();
         if (targetPetId !== 'all' && (!this.getPet(targetPetId) || (authorKind === 'pet' && targetPetId === cleanPetId))) {
           throw new Error('INVALID_TARGET targetPetId 必须是房内另一位有效成员，不能贴给自己。');
@@ -1893,14 +1899,13 @@ export class DuoHubStore {
           if (used >= FRIDGE_DAILY_CAP) throw new Error(`FRIDGE_DAILY_CAP 今天已贴 ${FRIDGE_DAILY_CAP} 张，明天再来贴吧。`);
           h.fridgeDailyCounts = { ...(h.fridgeDailyCounts ?? {}), [cleanPetId]: used + 1 };
         }
-        const wasTruncated = chars.length > FRIDGE_TEXT_MAX;
         const fridgeNote: FridgeNote = {
           id: `fn-${ms}-${Math.random().toString(36).slice(2, 6)}`,
           authorKind,
           authorPetId: authorKind === 'human' ? 'human' : cleanPetId,
           authorPetName: authorKind === 'human' ? '主人' : cleanPetName,
           targetPetId,
-          text: clipChars(sanitizeFridgeText(payload.text), FRIDGE_TEXT_MAX),
+          text,
           wasTruncated,
           readByPetIds: authorKind === 'pet' ? [cleanPetId] : [],
           ttlHours,
@@ -1980,7 +1985,7 @@ export class DuoHubStore {
         const mode: 'drop_by' | 'help' | 'bring_drink' =
           rawMode === 'help' ? 'help' : (rawMode === 'bring_drink' ? 'bring_drink' : 'drop_by');
         const modeVerb = mode === 'help' ? '顺手搭了把手' : (mode === 'bring_drink' ? '顺路送了杯喝的' : '过去探了个班');
-        const rawNote = String(payload.note || '').trim().slice(0, 120);
+        const rawNote = clipUtf16(String(payload.note || '').trim(), 120);
         h.workVisits = [
           {
             id: `wv-${ms}-${Math.random().toString(36).slice(2, 6)}`,

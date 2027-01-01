@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { normCloudHubUrl } from './config.ts';
+import { clipUtf16, humanTarget } from './protocol.ts';
 import type {
   CloudRoomInfo,
   DuoMessage,
@@ -40,10 +41,10 @@ export const HUB_AUTH_FILENAME = 'coopanion-hub-auth.json';
 export function sanitizeProjectionForCloud(proj: PetProjection): PetProjection {
   const safeNum = (v: unknown, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
   const safeOptNum = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
-  const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const safeStr = (v: unknown, max: number) => (typeof v === 'string' ? clipUtf16(v.trim(), max) : '');
   const cleanStrList = (v: unknown, maxItems: number, maxLen: number) =>
     Array.isArray(v)
-      ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim().slice(0, maxLen)).filter(Boolean).slice(0, maxItems)
+      ? v.filter((x): x is string => typeof x === 'string').map((x) => clipUtf16(x.trim(), maxLen)).filter(Boolean).slice(0, maxItems)
       : undefined;
   const vRaw = proj.vitals && typeof proj.vitals === 'object' ? proj.vitals : {};
   const cleanVitals = {
@@ -70,12 +71,12 @@ export function sanitizeProjectionForCloud(proj: PetProjection): PetProjection {
     ? null
     : (proj.plannedRoute && typeof proj.plannedRoute === 'object'
         ? {
-            ...(typeof proj.plannedRoute.toCity === 'string' ? { toCity: proj.plannedRoute.toCity.slice(0, 48) } : {}),
+            ...(typeof proj.plannedRoute.toCity === 'string' ? { toCity: clipUtf16(proj.plannedRoute.toCity, 48) } : {}),
             ...(typeof proj.plannedRoute.toCityId === 'string' ? { toCityId: proj.plannedRoute.toCityId.slice(0, 64) } : {}),
             ...(typeof proj.plannedRoute.days === 'number' && Number.isFinite(proj.plannedRoute.days) ? { days: proj.plannedRoute.days } : {}),
             ...(typeof proj.plannedRoute.transportMode === 'string' ? { transportMode: proj.plannedRoute.transportMode.slice(0, 32) } : {}),
             ...(Array.isArray(proj.plannedRoute.userSpots)
-              ? { userSpots: proj.plannedRoute.userSpots.filter((s): s is string => typeof s === 'string').slice(0, 12).map((s) => s.slice(0, 40)) }
+              ? { userSpots: proj.plannedRoute.userSpots.filter((s): s is string => typeof s === 'string').slice(0, 12).map((s) => clipUtf16(s, 40)) }
               : {}),
           }
         : undefined);
@@ -364,7 +365,7 @@ export async function ensureCloudHubAuth(
       {
         headers: { 'Idempotency-Key': claimSecret },
         body: {
-          displayName: (displayName || '大肥鱼').trim().slice(0, 32) || '大肥鱼',
+          displayName: clipUtf16((displayName || '大肥鱼').trim(), 32) || '大肥鱼',
           ...(legacyUid ? { legacyUid } : {}),
           claimSecret,
         },
@@ -507,7 +508,7 @@ export class CloudDuoHubClient implements IDuoHubClient {
   humanSay(req: HumanSayRequest): Promise<HumanSayResult> {
     return cloudFetch<HumanSayResult>(this.url, 'POST', `/v1/duo/rooms/${encodeURIComponent(this.roomId)}/human-say`, {
       token: this.token,
-      body: req,
+      body: { ...req, targetPetId: humanTarget(req.targetPetId) },
     });
   }
 
