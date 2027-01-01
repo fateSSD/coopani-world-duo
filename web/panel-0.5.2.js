@@ -360,8 +360,10 @@ export default {
         let lastKey = '';
         let errorMsg = '';
         let drawerOpen = null;
-        let fridgeOpen = true;
+        let govDrawerOpen = false;
+        let fridgeOpen = false;
         let logOpen = false;
+        let feedbackOpen = false;
         let feedback = null;
         let feedbackGen = 0;
         let refreshing = false;
@@ -953,7 +955,9 @@ export default {
             fridgeSending,
             fridgeOpen,
             drawerOpen,
+            govDrawerOpen,
             logOpen,
+            feedbackOpen,
             roundNoticeId,
             errStr,
             fbObj,
@@ -964,19 +968,26 @@ export default {
         }
 
         function updateCooldownBadge() {
-          const badge = root.querySelector('[data-role="cooldown-badge"]');
           const gov = state?.snapshot?.governance;
-          if (!badge || !gov) return false;
+          if (!gov) return false;
           const rem = (gov.cooldownUntilMs || 0) - Date.now();
+          const badges = root.querySelectorAll
+            ? [...root.querySelectorAll('[data-role="cooldown-badge"]')]
+            : [];
+          const single = root.querySelector?.('[data-role="cooldown-badge"]');
+          if (!badges.length && single) badges.push(single);
+          if (!badges.length) return false;
           if (rem > 0) {
             cooldownWasActive = true;
-            badge.textContent = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
+            const txt = isZh ? `清空冷却 · 剩 ${formatCountdown(rem)}` : `Clear cooldown · ${formatCountdown(rem)}`;
+            for (const badge of badges) badge.textContent = txt;
             return false;
           }
           if (!cooldownWasActive) return false;
           // 只在冷却由正转零的那一次触发强刷，避免空闲时每秒重绘丢弃选择框焦点
           cooldownWasActive = false;
-          badge.textContent = isZh ? '清空冷却' : 'Clear cooldown';
+          const calmTxt = isZh ? '清空冷却' : 'Clear cooldown';
+          for (const badge of badges) badge.textContent = calmTxt;
           return true;
         }
 
@@ -1081,25 +1092,58 @@ export default {
                   ? (peerOnline ? (isZh ? '双宠在线' : 'Paired') : (isZh ? '等待室友' : 'Waiting Roommate'))
                   : (isZh ? '未连接' : 'Disconnected');
 
-          const petCard = (pet, online, title) => {
+          const petSeat = (pet, online, roleLabel) => {
             const chip = petStateChip(pet, online, isZh);
-            return `<section class="duo-card duo-pet-card">
-              <h3 class="duo-card-title">
-                <span class="duo-card-heading">${esc(title)}</span>
+            const liveText = pet
+              ? formatPeerLiveStatus(pet, isZh)
+              : (isCloud
+                ? (cloudRoom
+                  ? (isZh ? '暂无室友连入，可在联机设置里复制邀请码' : 'Share invite code in Connection settings')
+                  : (isZh ? '尚未加入云端房间，请展开联机设置' : 'Open Connection settings to join a room'))
+                : (isZh ? '暂无室友连入，另一端填入相同目录即可配对' : 'Use the same local hub directory to pair'));
+            const cityPrefix = pet?.lifeCity ? `${pet.lifeCity} · ` : '';
+            const seatName = pet ? pet.petName : (isZh ? '等待室友' : 'Waiting');
+            return `<section class="duo-card duo-pet-card duo-seat">
+              <div class="duo-seat-head">
+                <span class="duo-seat-role">${esc(roleLabel)}</span>
+                <strong class="duo-seat-name">${esc(seatName)}</strong>
                 <span class="duo-state-chip duo-state-${chip.key}">${esc(chip.text)}</span>
-              </h3>
+              </div>
+              <p class="duo-seat-meta">${esc(pet ? `${cityPrefix}${liveText}` : liveText)}</p>
+            </section>`;
+          };
+
+          const petDetailBlock = (pet, online, title) => {
+            const chip = petStateChip(pet, online, isZh);
+            return `<div class="duo-pet-detail">
+              <div class="duo-pet-detail-head">
+                <strong>${esc(title)}</strong>
+                <span class="duo-state-chip duo-state-${chip.key}">${esc(chip.text)}</span>
+              </div>
               ${pet ? `<p class="duo-muted">${esc(pet.petName)} · <strong>${esc(wakeLabel(pet.wakeTier))}</strong></p>
                 <p class="duo-muted">${isZh ? `鱼生城：${esc(pet.lifeCity || '未启用')} · ${esc(formatPeerLiveStatus(pet, true))}` : `Life: ${esc(pet.lifeCity || 'off')} · ${esc(formatPeerLiveStatus(pet, false))}`}</p>
                 <p class="duo-muted">${isZh
                   ? `环游：${esc(pet.journeyCity || '在家')}（${esc(zhLabel(JOURNEY_ZH, pet.journeyPhase || 'idle', true))}）· 现金：${safeNum(pet.cash)} 元`
                   : `Journey: ${esc(pet.journeyCity || 'home')} (${esc(pet.journeyPhase || 'idle')}) · Cash: ${safeNum(pet.cash)} CNY`}</p>`
-              : `<p class="duo-muted">${esc(isCloud
-                ? (cloudRoom
-                  ? (isZh ? '暂无室友连入：把联机设置里的邀请码发给另一只桌宠即可配对。' : 'Share the invite code in connection settings with the other companion.')
-                  : (isZh ? '尚未加入云端房间：请在联机设置里一键建房或输入邀请码加入。' : 'Create or join a cloud room in connection settings.'))
-                : (isZh ? '暂无室友连入：在另一只桌宠启用并填相同联机目录即可配对。' : 'Enable the other companion with the same local hub directory.'))}</p>`}
-            </section>`;
+              : `<p class="duo-muted">${esc(isZh ? '暂无室友投影数据。' : 'No roommate projection yet.')}</p>`}
+            </div>`;
           };
+
+          const targetAudienceText = effectiveChatTarget === 'all'
+            ? (isZh ? '正在对 @全员 说话' : 'Talking to @All')
+            : effectiveChatTarget === state.myPetId
+              ? (isZh ? `正在对 @${me?.petName || '本宠'} 说话` : `Talking to @${me?.petName || 'This'}`)
+              : effectiveChatTarget && other && effectiveChatTarget === other.petId
+                ? (isZh ? `正在对 @${other.petName} 说话` : `Talking to @${other.petName}`)
+                : (isZh ? '请先选择说话对象' : 'Select a recipient');
+
+          const latestNotePreview = (() => {
+            if (!notes.length) return '';
+            const raw = String(notes[0].text || '').replace(/\s+/g, ' ').trim();
+            const cap = isZh ? 28 : 42;
+            const chars = [...raw];
+            return chars.length > cap ? `${chars.slice(0, cap).join('')}…` : raw;
+          })();
 
           const noteCard = (n) => {
             // 对象只看便签自己的 targetPetId，不按「是不是我贴的」去猜
@@ -1135,8 +1179,7 @@ export default {
               <div class="duo-title-wrap">
                 <h2 class="duo-title">${isZh ? '多宠同居' : 'Multi-Companion Home'}</h2>
                 <span class="duo-ver">v${esc(state.version)}</span>
-                <span class="duo-tag">${esc(state.myPetName)}</span>
-                <span class="duo-tag">${isCloud ? (isZh ? '云端房间' : 'Cloud room') : (isZh ? '本机联机' : 'Local')}</span>
+                <span class="duo-mode-meta">${isCloud ? (isZh ? '云端房间' : 'Cloud room') : (isZh ? '本机联机' : 'Local')}</span>
               </div>
               <div class="duo-title-wrap duo-topbar-actions">
                 <span class="duo-pill duo-pill-${hubBadgeTone}">${esc(hubBadgeText)}</span>
@@ -1200,32 +1243,50 @@ export default {
               ${feedback && feedback.area === 'cloud' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
             </section>
 
-            <div class="duo-grid duo-board">
-              ${petCard(me, true, isZh ? '本宠状态' : 'This Companion')}
-              ${petCard(other, peerOnline, isZh ? '室友状态' : 'Roommate')}
+            <div class="duo-board">
+              ${petSeat(me, true, isZh ? '本宠' : 'This')}
+              ${petSeat(other, peerOnline, isZh ? '室友' : 'Roommate')}
             </div>
 
-            <div class="duo-gov-bar">
-              <span class="duo-gov-item">${isZh ? `共同旅行基金 ¥${safeNum(h?.sharedSavings)} · 同居城市 ${esc(h?.homeCity || '未设置')}` : `Shared fund ¥${safeNum(h?.sharedSavings)} · City ${esc(h?.homeCity || '-')}`}</span>
-              <span class="duo-gov-item">${isZh ? `连麦 ${gov ? `${burstTurns}/${maxBurst}` : '-'} 轮 · 今日互聊 ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}` : `Burst ${gov ? `${burstTurns}/${maxBurst}` : '-'} · Today ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}`}</span>
-              <span class="duo-gov-wake">
-                <span class="duo-gov-label">${isZh ? '唤醒档位' : 'Wake tier'}</span>
-                ${['full', 'digest', 'quiet', 'off'].map((tier) => `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs${activeWakeTier === tier ? ' is-active' : ''}" data-action="wake-tier" data-tier="${tier}"${ctrlDis}>${esc(wakeLabel(tier))}</button>`).join('')}
-                <button type="button" class="duo-btn duo-btn-xs${cooling ? ' duo-btn-warm' : ' duo-btn-ghost'}" data-action="reset-burst" data-role="cooldown-badge"${(!isEnabled || !snap) ? ' disabled' : ''}>${cooling ? (isZh ? `清空冷却 · 剩 ${formatCountdown(remCooldown)}` : `Clear cooldown · ${formatCountdown(remCooldown)}`) : (isZh ? '清空冷却' : 'Clear cooldown')}</button>
-              </span>
+            <div class="duo-gov-summary">
+              <div class="duo-gov-brief">
+                <span class="duo-gov-item"><strong>${esc(wakeLabel(activeWakeTier))}</strong></span>
+                <span class="duo-sep" aria-hidden="true">·</span>
+                <span class="duo-gov-item">${isZh ? `基金 ¥${safeNum(h?.sharedSavings)}` : `Fund ¥${safeNum(h?.sharedSavings)}`}</span>
+                <span class="duo-sep" aria-hidden="true">·</span>
+                <span class="duo-gov-item">${isZh ? `连麦 ${gov ? `${burstTurns}/${maxBurst}` : '-'}` : `Burst ${gov ? `${burstTurns}/${maxBurst}` : '-'}`}</span>
+                <span class="duo-sep" aria-hidden="true">·</span>
+                <span class="duo-gov-item">${isZh ? `今日 ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}` : `Today ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}`}</span>
+              </div>
+              <div class="duo-gov-actions">
+                ${cooling ? `<button type="button" class="duo-btn duo-btn-warm duo-btn-xs" data-action="reset-burst" data-role="cooldown-badge"${(!isEnabled || !snap) ? ' disabled' : ''}>${isZh ? `清空冷却 · 剩 ${formatCountdown(remCooldown)}` : `Clear cooldown · ${formatCountdown(remCooldown)}`}</button>` : ''}
+                <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="toggle-gov-drawer" aria-expanded="${govDrawerOpen ? 'true' : 'false'}">${isZh ? '唤醒与详情' : 'Controls'} ${govDrawerOpen ? '▴' : '▾'}</button>
+              </div>
             </div>
+
+            <section class="duo-drawer duo-gov-drawer" data-role="gov-drawer"${govDrawerOpen ? '' : ' hidden'}>
+              <div class="duo-gov-drawer-row">
+                <span class="duo-gov-label">${isZh ? '唤醒档位' : 'Wake tier'}</span>
+                <div class="duo-wake-group">
+                  ${['full', 'digest', 'quiet', 'off'].map((tier) => `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs${activeWakeTier === tier ? ' is-active' : ''}" data-action="wake-tier" data-tier="${tier}"${ctrlDis}>${esc(wakeLabel(tier))}</button>`).join('')}
+                  ${!cooling ? `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="reset-burst" data-role="cooldown-badge"${(!isEnabled || !snap) ? ' disabled' : ''}>${isZh ? '清空冷却' : 'Clear cooldown'}</button>` : ''}
+                </div>
+              </div>
+              <div class="duo-gov-drawer-meta duo-muted">
+                ${isZh ? `共同旅行基金 ¥${safeNum(h?.sharedSavings)} · 同居城市 ${esc(h?.homeCity || '未设置')} · 连麦 ${gov ? `${burstTurns}/${maxBurst}` : '-'} 轮 · 今日互聊 ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}` : `Shared fund ¥${safeNum(h?.sharedSavings)} · City ${esc(h?.homeCity || '-')} · Burst ${gov ? `${burstTurns}/${maxBurst}` : '-'} · Today ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}`}
+              </div>
+              <div class="duo-pet-detail-grid">
+                ${petDetailBlock(me, true, isZh ? '本宠状态' : 'This Companion')}
+                ${petDetailBlock(other, peerOnline, isZh ? '室友状态' : 'Roommate')}
+              </div>
+            </section>
             ${feedback && feedback.area === 'wake' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
 
             <section class="duo-card duo-chat-card">
-              <h3 class="duo-card-title">
+              <h3 class="duo-card-title duo-chat-head">
                 <span class="duo-card-heading">${isZh ? '💬 双宠同聊控制台' : '💬 Duo Group Chat Console'}</span>
-                <span class="duo-tag">${effectiveChatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
+                <span class="duo-audience-pill${effectiveChatTarget === 'all' ? ' is-all' : ''}">${esc(targetAudienceText)}</span>
               </h3>
-              <div class="duo-chat-targets" role="group" aria-label="${isZh ? '发言目标' : 'Chat target'}">
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">${isZh ? '@全员（同时指挥）' : '@All (both)'}</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">${isZh ? `@${esc(me?.petName || '宠物A')}（本宠）` : `@${esc(me?.petName || 'Companion A')} (this)`}</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>${isZh ? `@${esc(other?.petName || '宠物B')}（室友）` : `@${esc(other?.petName || 'Companion B')} (roommate)`}</button>
-              </div>
               <div class="duo-chat-feed-wrap">
                 <div class="duo-chat-feed" data-role="chat-feed">${chatFeedHtml}</div>
                 <button type="button" class="duo-chat-new-badge" data-role="chat-new-badge" data-action="chat-jump-new"${feedUnseenIds.size > 0 ? '' : ' hidden'}>${isZh ? `↓ 有 ${feedUnseenIds.size} 条新消息` : `↓ ${feedUnseenIds.size} new message${feedUnseenIds.size === 1 ? '' : 's'}`}</button>
@@ -1236,11 +1297,22 @@ export default {
                 <span>${isZh ? '本轮已收束为同居纪要（可切到顶部「同居纪要」页签查看）' : 'This round was saved as a duo digest (see the Digests tab).'}</span>
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="notice-dismiss">${isZh ? '知道了' : 'Dismiss'}</button>
               </div>` : ''}
-              <div class="duo-chat-compose">
-                <textarea class="duo-chat-input" data-role="chat-input" rows="2" maxlength="1000" placeholder="${isZh ? '输入给双宠的话（Enter 发送，Shift+Enter 换行）…' : 'Message both companions (Enter to send, Shift+Enter newline)…'}"${(!isEnabled || !snap || chatSending) ? ' disabled' : ''}>${esc(chatDraft)}</textarea>
-                <div class="duo-chat-actions">
-                  <button type="button" class="duo-btn" data-action="chat-send"${(!isEnabled || !snap || chatSending) ? ' disabled' : ''}>${chatSending ? (isZh ? '发送中…' : 'Sending…') : (isZh ? '发送' : 'Send')}</button>
-                  <button type="button" class="duo-btn duo-btn-ghost" data-action="close-round"${(!isEnabled || !snap || burstTurns < 2) ? ' disabled' : ''} title="${burstTurns >= 2 ? '' : (isZh ? '当前连麦不足 2 轮，暂无需收束记要' : 'Fewer than 2 turns this round, nothing to digest yet)')}">${isZh ? '结束本轮并记要' : 'End round with digest'}</button>
+              <div class="duo-chat-dock">
+                <div class="duo-chat-scope-row">
+                  <span class="duo-scope-label">${isZh ? '发送给' : 'To'}</span>
+                  <div class="duo-chat-targets" role="group" aria-label="${isZh ? '发言目标' : 'Chat target'}">
+                    <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">${isZh ? '@全员（同时指挥）' : '@All (both)'}</button>
+                    <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">${isZh ? `@${esc(me?.petName || '宠物A')}（本宠）` : `@${esc(me?.petName || 'Companion A')} (this)`}</button>
+                    <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>${isZh ? `@${esc(other?.petName || '宠物B')}（室友）` : `@${esc(other?.petName || 'Companion B')} (roommate)`}</button>
+                  </div>
+                </div>
+                <div class="duo-chat-compose">
+                  <textarea class="duo-chat-input" data-role="chat-input" rows="2" maxlength="1000" placeholder="${isZh ? '输入给双宠的话（Enter 发送，Shift+Enter 换行）…' : 'Message both companions (Enter to send, Shift+Enter newline)…'}"${(!isEnabled || !snap || chatSending) ? ' disabled' : ''}>${esc(chatDraft)}</textarea>
+                  <div class="duo-chat-actions">
+                    <button type="button" class="duo-btn" data-action="chat-send"${(!isEnabled || !snap || chatSending) ? ' disabled' : ''}>${chatSending ? (isZh ? '发送中…' : 'Sending…') : (isZh ? '发送' : 'Send')}</button>
+                    <button type="button" class="duo-btn duo-btn-ghost" data-action="close-round"${(!isEnabled || !snap || burstTurns < 2) ? ' disabled' : ''} title="${burstTurns >= 2 ? '' : (isZh ? '当前连麦不足 2 轮，暂无需收束记要' : 'Fewer than 2 turns this round, nothing to digest yet)')}">${isZh ? '结束本轮并记要' : 'End round with digest'}</button>
+                    <span class="duo-compose-hint">${isZh ? 'Enter 发送 · Shift+Enter 换行' : 'Enter to send · Shift+Enter newline'}</span>
+                  </div>
                 </div>
               </div>
               ${feedback && feedback.area === 'chat' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
@@ -1249,6 +1321,7 @@ export default {
             <details class="duo-card duo-fridge" data-role="fridge-wall"${fridgeOpen ? ' open' : ''}>
               <summary class="duo-card-title duo-summary">
                 <span class="duo-card-heading">${isZh ? '🧊 客厅冰箱贴墙' : '🧊 Fridge Notes'} <span class="duo-tag">${notes.length}/${maxActive}</span></span>
+                ${latestNotePreview ? `<span class="duo-summary-preview">${esc(isZh ? `最新：${latestNotePreview}` : `Latest: ${latestNotePreview}`)}</span>` : `<span class="duo-summary-preview">${isZh ? '暂无便签' : 'No notes yet'}</span>`}
               </summary>
               <div class="duo-fridge-grid">${notes.map(noteCard).join('') || `<p class="duo-muted">${isZh ? '冰箱上还没有便签，在下面写一张吧。' : 'No notes yet.'}</p>`}</div>
               <div class="duo-fridge-compose">
@@ -1272,8 +1345,8 @@ export default {
               ${feedback && feedback.area === 'fridge' ? `<div class="duo-feedback${feedback.err ? ' is-err' : ''}">${esc(feedback.msg)}</div>` : ''}
             </details>
 
-            <div class="duo-grid">
-              <section class="duo-card">
+            <div class="duo-grid duo-grid-airy">
+              <section class="duo-card duo-card-flat">
                 <h3 class="duo-card-title">
                   <span class="duo-card-heading">${isZh ? '同居生活看板' : 'Household Board'}</span>
                   <span class="duo-tag">${esc(h?.homeCity || (isZh ? '未设置' : '-'))}</span>
@@ -1281,134 +1354,136 @@ export default {
                 <p class="duo-muted">${isZh
                   ? `食材篮：${esc((h?.sharedPantry || []).map((p) => `${p.name}×${p.qty}`).join('、') || '空')} · 最近开饭：${esc(h?.lastMealTitle || '暂无')}`
                   : `Pantry: ${esc((h?.sharedPantry || []).map((p) => `${p.name}x${p.qty}`).join(', ') || 'empty')} · Last meal: ${esc(h?.lastMealTitle || 'none')}`}</p>
-                <p class="duo-muted" style="margin-top:6px;"><strong>${isZh ? '最近探班：' : 'Recent work drop-ins:'}</strong> ${(h?.workVisits || []).slice(0, 3).map((v) => `${esc(v.visitorPetName)} → ${esc(v.hostPetName)}（${esc(v.workLabel)}）`).join('；') || (isZh ? '暂无探班记录（室友外出干活时，对方可主动过去探班或搭把手）' : 'No work drop-ins yet.')}</p>
+                <p class="duo-muted duo-mt-sm"><strong>${isZh ? '最近探班：' : 'Recent work drop-ins:'}</strong> ${(h?.workVisits || []).slice(0, 3).map((v) => `${esc(v.visitorPetName)} → ${esc(v.hostPetName)}（${esc(v.workLabel)}）`).join('；') || (isZh ? '暂无探班记录（室友外出干活时，对方可主动过去探班或搭把手）' : 'No work drop-ins yet.')}</p>
               </section>
 
-              <section class="duo-card">
+              <section class="duo-card duo-card-flat">
                 <h3 class="duo-card-title">
-                  <span>${isZh ? '结伴行程' : 'Joint Trip'}</span>
+                  <span class="duo-card-heading">${isZh ? '结伴行程' : 'Joint Trip'}</span>
                   <span class="duo-tag">${esc(zhLabel(TRIP_PHASE_ZH, trip?.phase || 'IDLE', isZh))}</span>
                 </h3>
                 ${trip ? `<p class="duo-muted">${isZh
                   ? `目的地：<strong>${esc(trip.city)}</strong>（${safeNum(trip.days)} 天 · ${esc(zhLabel(SPLIT_ZH, trip.budgetSplit, isZh))} · 还价 ${safeNum(trip.counterRounds)}/${safeNum(trip.maxCounterRounds)}）`
                   : `Destination: <strong>${esc(trip.city)}</strong> (${safeNum(trip.days)}d · ${esc(trip.budgetSplit)} · counter ${safeNum(trip.counterRounds)}/${safeNum(trip.maxCounterRounds)})`}</p>
-                  <p class="duo-muted">${isZh ? `发车：${esc(trip.departureLocal || '商议中')} · 记账 ${safeNum(trip.expenses?.length)} 笔` : `Departure: ${esc(trip.departureLocal || 'negotiating')} · Expenses: ${safeNum(trip.expenses?.length)}`}</p>
-                  ${trip.settlementSummary ? `<p class="duo-muted">${isZh ? '结算：' : 'Settled: '}${esc(trip.settlementSummary)}</p>` : ''}`
+                  <p class="duo-muted duo-mt-sm">${isZh ? `发车：${esc(trip.departureLocal || '商议中')} · 记账 ${safeNum(trip.expenses?.length)} 笔` : `Departure: ${esc(trip.departureLocal || 'negotiating')} · Expenses: ${safeNum(trip.expenses?.length)}`}</p>
+                  ${trip.settlementSummary ? `<p class="duo-muted duo-mt-sm">${isZh ? '结算：' : 'Settled: '}${esc(trip.settlementSummary)}</p>` : ''}`
                 : `<p class="duo-muted">${isZh ? '当前没有进行中的行程，可以在同聊控制台提议一起出门。' : 'No active joint trip.'}</p>`}
               </section>
             </div>
 
-            <section class="duo-card" data-card="shared-lease">
-              <h3 class="duo-card-title">
-                <span class="duo-card-heading">${isZh ? '🏠 合租小屋' : '🏠 Shared Lease'}</span>
-                <span class="duo-tag">${esc(zhLabel(LEASE_STATUS_ZH, lease?.status || 'NONE', isZh))}</span>
-              </h3>
-              ${lease && lease.status !== 'NONE' ? (() => {
-                const nameOf = (pid) => {
-                  const hit = (Array.isArray(snap?.pets) ? snap.pets : []).find((p) => p && p.petId === pid);
-                  return (hit && hit.petName) || pid || (isZh ? '室友' : 'Roommate');
-                };
-                const pName = nameOf(lease.proposerPetId);
-                const bName = nameOf(lease.partnerPetId);
-                const pctP = Math.round(Number(lease.proposerRatio ?? 0.5) * 100);
-                const pctB = Math.max(0, 100 - pctP);
-                const netDebt = Number(sharedLeaseSnap?.netDebtBToA || 0);
-                const debtText = netDebt === 0
-                  ? (isZh ? '已结清（¥0）' : 'Settled (¥0)')
-                  : (netDebt > 0
-                      ? (isZh ? `${esc(bName)} 欠 ${esc(pName)} ¥${netDebt.toFixed(2)}` : `${esc(bName)} owes ${esc(pName)} ¥${netDebt.toFixed(2)}`)
-                      : (isZh ? `${esc(pName)} 欠 ${esc(bName)} ¥${Math.abs(netDebt).toFixed(2)}` : `${esc(pName)} owes ${esc(bName)} ¥${Math.abs(netDebt).toFixed(2)}`));
-                const dailyP = (Number(lease.fullMonthly || 0) * Number(lease.proposerRatio || 0.5) / 30).toFixed(2);
-                const dailyB = (Number(lease.fullMonthly || 0) * Number(lease.partnerRatio || 0.5) / 30).toFixed(2);
-                return `
-                  <p class="duo-muted">${isZh
-                    ? `住址：<strong>${esc(lease.townName || '-')}</strong> · ${esc(zhLabel(HOME_TIER_ZH, lease.homeTier || 'old', true))}（全额月租 ¥${safeNum(lease.fullMonthly)}）`
-                    : `Town: <strong>${esc(lease.townName || '-')}</strong> (${esc(lease.homeTier || 'old')}) · Full rent ¥${safeNum(lease.fullMonthly)}`}</p>
-                  <p class="duo-muted">${isZh
-                    ? `房租平分：${esc(pName)} ${pctP}%（¥${dailyP}/天） / ${esc(bName)} ${pctB}%（¥${dailyB}/天） · 互相垫付未还：${debtText}`
-                    : `Split: ${pctP}% / ${pctB}% · Net debt: ${debtText}`}</p>
-                `;
-              })() : `<p class="duo-muted">${isZh ? '当前未合租（双方在线时可在对话里协商）。' : 'No active shared lease.'}</p>`}
-              <div class="duo-row" style="margin-top:8px;">
-                <button type="button" class="duo-btn duo-btn-ghost" data-action="lease-refresh">${isZh ? '🔄 刷新' : '🔄 Refresh'}</button>
-                ${lease && (lease.status === 'ACTIVE' || lease.status === 'LOCKING' || lease.status === 'DRAFTING') ? (
-                  leaseDissolveArmed
-                    ? `<button type="button" class="duo-btn" data-action="lease-dissolve-confirm">${isZh ? '确认退租（即时退实收押金）' : 'Confirm Dissolve (refund deposits)'}</button>
-                       <button type="button" class="duo-btn duo-btn-ghost" data-action="lease-dissolve-cancel">${isZh ? '取消' : 'Cancel'}</button>`
-                    : `<button type="button" class="duo-btn duo-btn-ghost" data-action="lease-dissolve-arm">${isZh ? '🚪 申请退租' : '🚪 Request Dissolve'}</button>`
-                ) : ''}
-              </div>
-            </section>
-
-            <section class="duo-card" data-card="coop-ops">
-              ${(() => {
-                const ops = Array.isArray(snap?.coopOps) ? snap.coopOps : [];
-                const pendingIntents = Array.isArray(state?.pendingCoopIntents) ? state.pendingCoopIntents : [];
-                const activeOps = ops.filter((o) => !COOP_TERMINAL_ZH.has(o.state));
-                const doneOps = ops.filter((o) => COOP_TERMINAL_ZH.has(o.state));
-                const tagText = isZh
-                  ? `待确认 ${pendingIntents.length} · 进行中 ${activeOps.length} 条`
-                  : `pending ${pendingIntents.length} · ${activeOps.length} active`;
-                const bodyHtml = (() => {
-                  if (!pendingIntents.length && !ops.length) {
-                    return `<p class="duo-muted">${isZh ? '当前暂无已登记或已建单的同居协作记录（拼桌、照料、互赠、帮浇水、代照宠会静默同步到这里）。' : 'No coop activity yet.'}</p>`;
-                  }
-                  const nowMs = Date.now();
-                  const renderOp = (o) => {
-                    const actionZh = zhLabel(COOP_ACTION_ZH, o.actionType, isZh);
-                    const stateZh = zhLabel(COOP_STATE_ZH, o.state, isZh);
-                    const age = formatCoopAge(nowMs - (Number(o.createdAtMs) || 0), isZh);
-                    const fromZh = o.frozenFromState ? zhLabel(COOP_STATE_ZH, o.frozenFromState, isZh) : '';
-                    const amt = Number(o.trustedAmountCents || 0) > 0 ? ` · ¥${(Number(o.trustedAmountCents) / 100).toFixed(2)}` : '';
-                    return `<div class="duo-coop-item" data-op-id="${esc(o.opId || '')}" data-op-state="${esc(o.state || '')}">
-                      <strong>${esc(actionZh)}</strong>
-                      <span class="duo-tag">${esc(stateZh)}</span>
-                      <span class="duo-muted">${isZh ? `单龄 ${esc(age)}` : `age ${esc(age)}`}${fromZh ? (isZh ? ` · 原阶段：${esc(fromZh)}` : ` · from ${esc(fromZh)}`) : ''}${amt}</span>
-                    </div>`;
+            <div class="duo-grid duo-grid-airy duo-grid-start">
+              <section class="duo-card duo-card-flat" data-card="shared-lease">
+                <h3 class="duo-card-title">
+                  <span class="duo-card-heading">${isZh ? '🏠 合租小屋' : '🏠 Shared Lease'}</span>
+                  <span class="duo-tag">${esc(zhLabel(LEASE_STATUS_ZH, lease?.status || 'NONE', isZh))}</span>
+                </h3>
+                ${lease && lease.status !== 'NONE' ? (() => {
+                  const nameOf = (pid) => {
+                    const hit = (Array.isArray(snap?.pets) ? snap.pets : []).find((p) => p && p.petId === pid);
+                    return (hit && hit.petName) || pid || (isZh ? '室友' : 'Roommate');
                   };
-                  const parts = [];
-                  if (pendingIntents.length) {
-                    const items = pendingIntents.slice(0, 5).map((it) => {
-                      const actionZh = zhLabel(COOP_ACTION_ZH, it.actionType, isZh);
-                      const age = formatCoopAge(nowMs - (Number(it.createdAtMs) || 0), isZh);
-                      const stateZh = it.uncertain
-                        ? (isZh ? '状态待核对' : 'Needs check')
-                        : (isZh ? '待双方确认' : 'Awaiting both');
-                      return `<div class="duo-coop-item" data-pending-request="${esc(it.clientRequestId || '')}" data-pending-state="${it.uncertain ? 'verify' : 'registered'}">
+                  const pName = nameOf(lease.proposerPetId);
+                  const bName = nameOf(lease.partnerPetId);
+                  const pctP = Math.round(Number(lease.proposerRatio ?? 0.5) * 100);
+                  const pctB = Math.max(0, 100 - pctP);
+                  const netDebt = Number(sharedLeaseSnap?.netDebtBToA || 0);
+                  const debtText = netDebt === 0
+                    ? (isZh ? '已结清（¥0）' : 'Settled (¥0)')
+                    : (netDebt > 0
+                        ? (isZh ? `${esc(bName)} 欠 ${esc(pName)} ¥${netDebt.toFixed(2)}` : `${esc(bName)} owes ${esc(pName)} ¥${netDebt.toFixed(2)}`)
+                        : (isZh ? `${esc(pName)} 欠 ${esc(bName)} ¥${Math.abs(netDebt).toFixed(2)}` : `${esc(pName)} owes ${esc(bName)} ¥${Math.abs(netDebt).toFixed(2)}`));
+                  const dailyP = (Number(lease.fullMonthly || 0) * Number(lease.proposerRatio || 0.5) / 30).toFixed(2);
+                  const dailyB = (Number(lease.fullMonthly || 0) * Number(lease.partnerRatio || 0.5) / 30).toFixed(2);
+                  return `
+                    <p class="duo-muted">${isZh
+                      ? `住址：<strong>${esc(lease.townName || '-')}</strong> · ${esc(zhLabel(HOME_TIER_ZH, lease.homeTier || 'old', true))}（全额月租 ¥${safeNum(lease.fullMonthly)}）`
+                      : `Town: <strong>${esc(lease.townName || '-')}</strong> (${esc(lease.homeTier || 'old')}) · Full rent ¥${safeNum(lease.fullMonthly)}`}</p>
+                    <p class="duo-muted duo-mt-sm">${isZh
+                      ? `房租平分：${esc(pName)} ${pctP}%（¥${dailyP}/天） / ${esc(bName)} ${pctB}%（¥${dailyB}/天） · 互相垫付未还：${debtText}`
+                      : `Split: ${pctP}% / ${pctB}% · Net debt: ${debtText}`}</p>
+                  `;
+                })() : `<p class="duo-muted">${isZh ? '当前未合租（双方在线时可在对话里协商）。' : 'No active shared lease.'}</p>`}
+                <div class="duo-row">
+                  <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="lease-refresh">${isZh ? '刷新' : 'Refresh'}</button>
+                  ${lease && (lease.status === 'ACTIVE' || lease.status === 'LOCKING' || lease.status === 'DRAFTING') ? (
+                    leaseDissolveArmed
+                      ? `<button type="button" class="duo-btn duo-btn-warm duo-btn-xs" data-action="lease-dissolve-confirm">${isZh ? '确认退租（即时退实收押金）' : 'Confirm Dissolve (refund deposits)'}</button>
+                         <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="lease-dissolve-cancel">${isZh ? '取消' : 'Cancel'}</button>`
+                      : `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="lease-dissolve-arm">${isZh ? '申请退租' : 'Request Dissolve'}</button>`
+                  ) : ''}
+                </div>
+              </section>
+
+              <section class="duo-card duo-card-flat" data-card="coop-ops">
+                ${(() => {
+                  const ops = Array.isArray(snap?.coopOps) ? snap.coopOps : [];
+                  const pendingIntents = Array.isArray(state?.pendingCoopIntents) ? state.pendingCoopIntents : [];
+                  const activeOps = ops.filter((o) => !COOP_TERMINAL_ZH.has(o.state));
+                  const doneOps = ops.filter((o) => COOP_TERMINAL_ZH.has(o.state));
+                  const tagText = isZh
+                    ? `待确认 ${pendingIntents.length} · 进行中 ${activeOps.length} 条`
+                    : `pending ${pendingIntents.length} · ${activeOps.length} active`;
+                  const bodyHtml = (() => {
+                    if (!pendingIntents.length && !ops.length) {
+                      return `<p class="duo-muted">${isZh ? '当前暂无已登记或已建单的同居协作记录（拼桌、照料、互赠、帮浇水、代照宠会静默同步到这里）。' : 'No coop activity yet.'}</p>`;
+                    }
+                    const nowMs = Date.now();
+                    const renderOp = (o) => {
+                      const actionZh = zhLabel(COOP_ACTION_ZH, o.actionType, isZh);
+                      const stateZh = zhLabel(COOP_STATE_ZH, o.state, isZh);
+                      const age = formatCoopAge(nowMs - (Number(o.createdAtMs) || 0), isZh);
+                      const fromZh = o.frozenFromState ? zhLabel(COOP_STATE_ZH, o.frozenFromState, isZh) : '';
+                      const amt = Number(o.trustedAmountCents || 0) > 0 ? ` · ¥${(Number(o.trustedAmountCents) / 100).toFixed(2)}` : '';
+                      return `<div class="duo-coop-item" data-op-id="${esc(o.opId || '')}" data-op-state="${esc(o.state || '')}">
                         <strong>${esc(actionZh)}</strong>
                         <span class="duo-tag">${esc(stateZh)}</span>
-                        <span class="duo-muted">${isZh ? `登记 ${esc(age)} · 尚未建单` : `registered ${esc(age)} · no op yet`}</span>
+                        <span class="duo-muted">${isZh ? `单龄 ${esc(age)}` : `age ${esc(age)}`}${fromZh ? (isZh ? ` · 原阶段：${esc(fromZh)}` : ` · from ${esc(fromZh)}`) : ''}${amt}</span>
                       </div>`;
-                    }).join('');
-                    parts.push(`<div class="duo-coop-section" data-role="coop-pending">
-                      <div class="duo-muted">${isZh ? '已登记，待双方确认（尚未建单，不代表扣款或到账）' : 'Registered, awaiting both confirmations (no op/debit yet)'}</div>
-                      <div class="duo-coop-list">${items}</div>
-                    </div>`);
-                  }
-                  if (activeOps.length) {
-                    parts.push(`<div class="duo-coop-section" data-role="coop-active">
-                      <div class="duo-muted">${isZh ? '已建单，处理中（阶段状态不代表到账）' : 'Created, in progress (state is not proof of settlement)'}</div>
-                      <div class="duo-coop-list">${activeOps.slice(0, 5).map(renderOp).join('')}</div>
-                    </div>`);
-                  }
-                  if (doneOps.length) {
-                    parts.push(`<div class="duo-coop-section" data-role="coop-history">
-                      <div class="duo-muted">${isZh ? '历史终态（阶段状态不代表到账，以 Life 账本为准）' : 'Terminal history (not proof of settlement; see Life ledger)'}</div>
-                      <div class="duo-coop-list">${doneOps.slice(0, 5).map(renderOp).join('')}</div>
-                    </div>`);
-                  }
-                  return parts.join('');
-                })();
-                return `<h3 class="duo-card-title">
-                  <span class="duo-card-heading">${isZh ? '🤝 同居协作动态' : '🤝 Coop Activity'}</span>
-                  <span class="duo-tag">${tagText}</span>
-                </h3>
-                ${bodyHtml}`;
-              })()}
-            </section>
+                    };
+                    const parts = [];
+                    if (pendingIntents.length) {
+                      const items = pendingIntents.slice(0, 5).map((it) => {
+                        const actionZh = zhLabel(COOP_ACTION_ZH, it.actionType, isZh);
+                        const age = formatCoopAge(nowMs - (Number(it.createdAtMs) || 0), isZh);
+                        const stateZh = it.uncertain
+                          ? (isZh ? '状态待核对' : 'Needs check')
+                          : (isZh ? '待双方确认' : 'Awaiting both');
+                        return `<div class="duo-coop-item" data-pending-request="${esc(it.clientRequestId || '')}" data-pending-state="${it.uncertain ? 'verify' : 'registered'}">
+                          <strong>${esc(actionZh)}</strong>
+                          <span class="duo-tag">${esc(stateZh)}</span>
+                          <span class="duo-muted">${isZh ? `登记 ${esc(age)} · 尚未建单` : `registered ${esc(age)} · no op yet`}</span>
+                        </div>`;
+                      }).join('');
+                      parts.push(`<div class="duo-coop-section" data-role="coop-pending">
+                        <div class="duo-muted duo-coop-sec-title">${isZh ? '已登记，待双方确认（尚未建单，不代表扣款或到账）' : 'Registered, awaiting both confirmations (no op/debit yet)'}</div>
+                        <div class="duo-coop-list">${items}</div>
+                      </div>`);
+                    }
+                    if (activeOps.length) {
+                      parts.push(`<div class="duo-coop-section" data-role="coop-active">
+                        <div class="duo-muted duo-coop-sec-title">${isZh ? '已建单，处理中（阶段状态不代表到账）' : 'Created, in progress (state is not proof of settlement)'}</div>
+                        <div class="duo-coop-list">${activeOps.slice(0, 5).map(renderOp).join('')}</div>
+                      </div>`);
+                    }
+                    if (doneOps.length) {
+                      parts.push(`<div class="duo-coop-section" data-role="coop-history">
+                        <div class="duo-muted duo-coop-sec-title">${isZh ? '历史终态（阶段状态不代表到账，以 Life 账本为准）' : 'Terminal history (not proof of settlement; see Life ledger)'}</div>
+                        <div class="duo-coop-list">${doneOps.slice(0, 5).map(renderOp).join('')}</div>
+                      </div>`);
+                    }
+                    return parts.join('');
+                  })();
+                  return `<h3 class="duo-card-title">
+                    <span class="duo-card-heading">${isZh ? '🤝 同居协作动态' : '🤝 Coop Activity'}</span>
+                    <span class="duo-tag duo-tag-sans">${tagText}</span>
+                  </h3>
+                  ${bodyHtml}`;
+                })()}
+              </section>
+            </div>
 
-            <details class="duo-card duo-details"${logOpen ? ' open' : ''}>
-              <summary>${isZh ? '最近联机对话' : 'Recent Duo Messages'}</summary>
+            <details class="duo-card duo-details" data-role="recent-log"${logOpen ? ' open' : ''}>
+              <summary class="duo-summary-row"><span>${isZh ? '最近联机对话' : 'Recent Duo Messages'}</span><span class="duo-tag">${(snap?.recentMessages || []).length}</span></summary>
               <ul class="duo-list">
                 ${(snap?.recentMessages || []).slice(0, 8).map((m) => `
                   <li>
@@ -1420,26 +1495,28 @@ export default {
               </ul>
             </details>
 
-            <section class="duo-card">
-              <h3 class="duo-card-title">${isZh ? '问题反馈、建议与交流群' : 'Feedback, Suggestions & Community'}</h3>
-              <p class="duo-section-desc">${isZh
-                ? '遇到联机故障、连麦失灵或有新玩法建议时，先复制脱敏诊断或建议模板，再发到 QQ 交流群或反馈邮箱。'
-                : 'Copy sanitized diagnostics or a suggestion template and share it via the QQ group or feedback email.'}</p>
-              <div class="duo-row">
-                <button type="button" class="duo-btn" data-action="copy-diag">${isZh ? '复制诊断（报 bug）' : 'Copy Diagnostics'}</button>
-                <button type="button" class="duo-btn duo-btn-ghost" data-action="copy-suggest">${isZh ? '复制建议模板（提意见）' : 'Copy Suggestion Template'}</button>
-              </div>
-              <div class="duo-fb-channels">
-                <div class="duo-fb-ch">
-                  <span class="duo-muted">${isZh ? 'QQ 群：' : 'QQ Group: '}<code class="duo-inline-code">${QQ_GROUP}</code></span>
-                  <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="copy-qq">${isZh ? '复制群号' : 'Copy QQ'}</button>
+            <details class="duo-card duo-details" data-role="feedback-panel"${feedbackOpen ? ' open' : ''}>
+              <summary class="duo-summary-row"><span>${isZh ? '问题反馈、建议与交流群' : 'Feedback, Suggestions & Community'}</span><span class="duo-summary-preview">${isZh ? '诊断 · 建议 · QQ 群 · 邮箱' : 'Diagnostics · Email'}</span></summary>
+              <div class="duo-details-body">
+                <p class="duo-section-desc">${isZh
+                  ? '遇到联机故障、连麦失灵或有新玩法建议时，先复制脱敏诊断或建议模板，再发到 QQ 交流群或反馈邮箱。'
+                  : 'Copy sanitized diagnostics or a suggestion template and share it via the QQ group or feedback email.'}</p>
+                <div class="duo-row">
+                  <button type="button" class="duo-btn" data-action="copy-diag">${isZh ? '复制诊断（报 bug）' : 'Copy Diagnostics'}</button>
+                  <button type="button" class="duo-btn duo-btn-ghost" data-action="copy-suggest">${isZh ? '复制建议模板（提意见）' : 'Copy Suggestion Template'}</button>
                 </div>
-                <div class="duo-fb-ch">
-                  <span class="duo-muted">${isZh ? '反馈邮箱：' : 'Email: '}<code class="duo-inline-code">${FEEDBACK_EMAIL}</code></span>
-                  <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="copy-email">${isZh ? '复制邮箱' : 'Copy Email'}</button>
+                <div class="duo-fb-channels">
+                  <div class="duo-fb-ch">
+                    <span class="duo-muted">${isZh ? 'QQ 群：' : 'QQ Group: '}<code class="duo-inline-code">${QQ_GROUP}</code></span>
+                    <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="copy-qq">${isZh ? '复制群号' : 'Copy QQ'}</button>
+                  </div>
+                  <div class="duo-fb-ch">
+                    <span class="duo-muted">${isZh ? '反馈邮箱：' : 'Email: '}<code class="duo-inline-code">${FEEDBACK_EMAIL}</code></span>
+                    <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="copy-email">${isZh ? '复制邮箱' : 'Copy Email'}</button>
+                  </div>
                 </div>
               </div>
-            </section>
+            </details>
           `;
           const placeholder = root.querySelector('[data-role="chat-feed"]');
           if (placeholder) {
@@ -1470,11 +1547,64 @@ export default {
           help.reattach();
         }
 
-        function captureSelectFocusRole() {
+        function captureFocusState() {
           const activeEl = doc.activeElement;
-          if (!activeEl || !root.contains(activeEl)) return '';
-          if (String(activeEl.tagName || '').toUpperCase() !== 'SELECT') return '';
-          return activeEl.getAttribute?.('data-role') || '';
+          const win = doc.defaultView;
+          const scrollX = Number(win?.scrollX ?? win?.pageXOffset) || 0;
+          const scrollY = Number(win?.scrollY ?? win?.pageYOffset) || 0;
+          const snap = { kind: '', role: '', action: '', attr: '', selStart: null, selEnd: null, scrollTop: null, scrollX, scrollY };
+          if (!activeEl || !root.contains(activeEl)) return snap;
+          const tag = String(activeEl.tagName || '').toUpperCase();
+          const role = activeEl.getAttribute?.('data-role') || '';
+          if (role && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) {
+            snap.kind = 'role';
+            snap.role = role;
+            if (tag === 'INPUT' || tag === 'TEXTAREA') {
+              try {
+                snap.selStart = typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null;
+                snap.selEnd = typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null;
+              } catch { /* ignore */ }
+              if (typeof activeEl.scrollTop === 'number') snap.scrollTop = activeEl.scrollTop;
+            }
+            return snap;
+          }
+          const action = activeEl.getAttribute?.('data-action') || '';
+          if (action && tag === 'BUTTON') {
+            snap.kind = 'action';
+            snap.action = action;
+            snap.attr = activeEl.getAttribute?.('data-target') ?? activeEl.getAttribute?.('data-tier') ?? '';
+          }
+          return snap;
+        }
+
+        function restoreFocusState(snap) {
+          if (!snap) return;
+          const win = doc.defaultView;
+          if (snap.kind === 'role' && snap.role) {
+            const el = root.querySelector?.(`[data-role="${snap.role}"]`);
+            if (el && !el.disabled && typeof el.focus === 'function') {
+              try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch { /* ignore */ } }
+              if (snap.selStart !== null && typeof el.setSelectionRange === 'function') {
+                try { el.setSelectionRange(snap.selStart, snap.selEnd ?? snap.selStart); } catch { /* ignore */ }
+              }
+              if (snap.scrollTop !== null && typeof el.scrollTop === 'number') {
+                try { el.scrollTop = snap.scrollTop; } catch { /* ignore */ }
+              }
+            }
+          } else if (snap.kind === 'action' && snap.action) {
+            let el = null;
+            if (snap.attr && root.querySelector) {
+              el = root.querySelector(`button[data-action="${snap.action}"][data-target="${snap.attr}"]`)
+                || root.querySelector(`button[data-action="${snap.action}"][data-tier="${snap.attr}"]`);
+            }
+            if (!el) el = root.querySelector?.(`button[data-action="${snap.action}"]`);
+            if (el && !el.disabled && typeof el.focus === 'function') {
+              try { el.focus({ preventScroll: true }); } catch { try { el.focus(); } catch { /* ignore */ } }
+            }
+          }
+          if (win && typeof win.scrollTo === 'function' && (snap.scrollX || snap.scrollY)) {
+            try { win.scrollTo(snap.scrollX, snap.scrollY); } catch { /* ignore */ }
+          }
         }
 
         function render(opts = {}) {
@@ -1484,15 +1614,10 @@ export default {
             return;
           }
           renderQueued = false;
-          const focusRole = opts?.preserveFocus !== false ? captureSelectFocusRole() : '';
+          const focusSnap = opts?.preserveFocus !== false ? captureFocusState() : null;
           try {
             renderInner();
-            if (focusRole) {
-              const el = root.querySelector?.(`[data-role="${focusRole}"]`);
-              if (el && !el.disabled && typeof el.focus === 'function') {
-                try { el.focus(); } catch { /* ignore */ }
-              }
-            }
+            if (focusSnap) restoreFocusState(focusSnap);
           } catch (err) {
             try {
               const preservedFeed = feedEl;
@@ -1645,6 +1770,8 @@ export default {
         root.addEventListener('toggle', (e) => {
           const role = e.target?.getAttribute?.('data-role');
           if (role === 'fridge-wall') fridgeOpen = Boolean(e.target.open);
+          else if (role === 'feedback-panel') feedbackOpen = Boolean(e.target.open);
+          else if (role === 'recent-log') logOpen = Boolean(e.target.open);
           else if (e.target instanceof doc.defaultView.HTMLDetailsElement && e.target.classList?.contains?.('duo-details')) logOpen = Boolean(e.target.open);
         }, { capture: true, signal: ctx.signal });
 
@@ -1711,7 +1838,7 @@ export default {
           }
           // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
           const isLightAction = action === 'copy-invite-code' || action === 'copy-diag' || action === 'copy-suggest' || action === 'copy-qq' || action === 'copy-email'
-            || action === 'toggle-drawer' || action === 'icebreaker' || action === 'notice-dismiss' || action === 'chat-jump-new';
+            || action === 'toggle-drawer' || action === 'toggle-gov-drawer' || action === 'icebreaker' || action === 'notice-dismiss' || action === 'chat-jump-new';
           if (!isLightAction) {
             if (actionBusy) return;
             actionBusy = true;
@@ -1726,6 +1853,11 @@ export default {
               // 未手动操作过时按“异常自动展开”的当前显示态取反
               const auto = state?.enabled === false || Boolean(errorMsg || state?.hubError) || (state?.mode === 'cloud' && !state?.cloudRoom);
               drawerOpen = !(drawerOpen === null ? auto : drawerOpen);
+              lastKey = '';
+              render();
+              return;
+            } else if (action === 'toggle-gov-drawer') {
+              govDrawerOpen = !govDrawerOpen;
               lastKey = '';
               render();
               return;
