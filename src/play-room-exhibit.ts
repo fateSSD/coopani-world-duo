@@ -86,9 +86,11 @@ export interface RoomExhibitThemeProposal {
 
 export interface RoomExhibitItemConsent {
   previewRev: number;
+  decisionSeq: number;
   consentedAtMs: number;
   consentedByPetId: string;
   consentedLabelIds: string[];
+  approvedGuestPetIds: string[];
 }
 
 export interface RoomExhibitItem {
@@ -99,6 +101,11 @@ export interface RoomExhibitItem {
   willingToDisplay: true;
   allowLabels: boolean;
   ownerNote?: string;
+  contentRev: number;
+  decisionSeq: number;
+  revokedPreviewRevs: number[];
+  /** 仅用于同主未撤展时刷新预览沿用已获批受众；撤展/撤分享时立即清理。 */
+  retainedShareGuestPetIds: string[];
   displayState: RoomExhibitDisplayState;
   ownerConsent: RoomExhibitItemConsent | null;
   selectedAtMs: number;
@@ -127,7 +134,35 @@ export interface RoomExhibitPreviewSlot {
   title: string;
   roomZone: SharedPublicRoom;
   ownerNote?: string;
+  contentRev: number;
+  stale?: boolean;
   labels: RoomExhibitPreviewLabel[];
+}
+
+export interface RoomExhibitPublishedItem {
+  slotIndex: number;
+  itemId: string;
+  ownerPetId: string;
+  title: string;
+  roomZone: SharedPublicRoom;
+  ownerNote?: string;
+  ownershipNotice: '归原主所有';
+  previewRev: number;
+  decisionSeq: number;
+  labels: RoomExhibitPreviewLabel[];
+  allowedGuestPetIds: string[];
+}
+
+export interface RoomExhibitPublishedSnapshot {
+  previewRev: number;
+  roomZone: SharedPublicRoom;
+  cornerLabel: string;
+  theme: {
+    title: string;
+    note?: string;
+  };
+  items: RoomExhibitPublishedItem[];
+  updatedAtMs: number;
 }
 
 export interface RoomExhibitPreview {
@@ -176,6 +211,7 @@ interface RoomExhibitRecord {
   items: RoomExhibitItem[];
   labels: RoomExhibitLabel[];
   preview: RoomExhibitPreview | null;
+  published: RoomExhibitPublishedSnapshot | null;
   shareState: RoomExhibitShareState;
   history: RoomExhibitHistoryEntry[];
   createdAtMs: number;
@@ -199,6 +235,7 @@ export interface RoomExhibitResidentView {
   items: RoomExhibitItem[];
   labels: RoomExhibitLabel[];
   preview: RoomExhibitPreview | null;
+  published: RoomExhibitPublishedSnapshot | null;
   shareState: RoomExhibitShareState;
   history: RoomExhibitHistoryEntry[];
   createdAtMs: number;
@@ -223,7 +260,7 @@ export interface RoomExhibitGuestView {
   exhibitId: string;
   kind: typeof ROOM_EXHIBIT_KIND;
   weekKey: string;
-  roomZone: SharedPublicRoom;
+  roomZone: SharedPublicRoom | null;
   cornerLabel: string;
   shareRev: number;
   theme: {
@@ -285,23 +322,36 @@ function isoWeekKey(ms: number): string {
   return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
-function isItemCurrentlyDisplayed(item: RoomExhibitItem, preview: RoomExhibitPreview | null): boolean {
+function isItemCurrentlyDisplayed(item: RoomExhibitItem, published: RoomExhibitPublishedSnapshot | null): boolean {
   return Boolean(
-    preview &&
+    published &&
     item.displayState === 'displayed' &&
     item.ownerConsent &&
-    item.ownerConsent.previewRev === preview.previewRev &&
-    preview.slots.some((slot) => slot.itemId === item.itemId && slot.ownerPetId === item.ownerPetId),
+    item.ownerConsent.previewRev === published.previewRev &&
+    published.items.some((entry) => entry.itemId === item.itemId && entry.ownerPetId === item.ownerPetId),
   );
 }
 
 function recomputeStatus(rec: RoomExhibitRecord): void {
-  if (!rec.preview) {
-    rec.status = 'draft';
+  const hasDisplayed = rec.items.some((item) => isItemCurrentlyDisplayed(item, rec.published));
+  if (hasDisplayed) {
+    rec.status = 'displayed';
     return;
   }
-  const hasDisplayed = rec.items.some((item) => isItemCurrentlyDisplayed(item, rec.preview));
-  rec.status = hasDisplayed ? 'displayed' : 'preview';
+  rec.status = rec.preview ? 'preview' : 'draft';
+}
+
+function removeFromPublished(rec: RoomExhibitRecord, itemId: string, nowMs: number): void {
+  if (!rec.published) return;
+  const next = rec.published.items.filter((entry) => entry.itemId !== itemId);
+  rec.published = next.length > 0 ? { ...rec.published, items: next, updatedAtMs: nowMs } : null;
+}
+
+function slotLabelsMatchCurrent(rec: RoomExhibitRecord, slot: RoomExhibitPreviewSlot): boolean {
+  const current = rec.labels.filter((lbl) => lbl.itemId === slot.itemId);
+  if (current.length !== slot.labels.length) return false;
+  const slotIds = new Set(slot.labels.map((lbl) => lbl.labelId));
+  return current.every((lbl) => slotIds.has(lbl.labelId));
 }
 
 function recordHistory(
@@ -341,6 +391,7 @@ function toResidentView(rec: RoomExhibitRecord): RoomExhibitResidentView {
     items: rec.items,
     labels: rec.labels,
     preview: rec.preview,
+    published: rec.published,
     shareState: rec.shareState,
     history: rec.history,
     createdAtMs: rec.createdAtMs,
@@ -349,43 +400,35 @@ function toResidentView(rec: RoomExhibitRecord): RoomExhibitResidentView {
   });
 }
 
-function toGuestView(rec: RoomExhibitRecord): RoomExhibitGuestView {
+function toGuestView(rec: RoomExhibitRecord, viewerPetId: string): RoomExhibitGuestView {
+  // 外客页头与展品全部取自 rec.published 同一已核准快照，绝不读取 rec.preview / rec.roomZone / rec.themeProposals。
   const items: RoomExhibitGuestItemView[] = [];
-  if (rec.preview) {
-    const itemById = new Map(rec.items.map((item) => [item.itemId, item]));
-    for (const slot of rec.preview.slots) {
-      const item = itemById.get(slot.itemId);
-      if (!item || !isItemCurrentlyDisplayed(item, rec.preview) || !item.ownerConsent) continue;
-      // 仅输出物主在当前 previewRev 下显式确认过的展签快照，防止后续改写渗漏给外客。
-      const approvedIds = new Set(item.ownerConsent.consentedLabelIds);
-      const labels = slot.labels.filter((lbl) => approvedIds.has(lbl.labelId));
+  if (rec.published) {
+    for (const entry of rec.published.items) {
+      if (!entry.allowedGuestPetIds.includes(viewerPetId)) continue;
       items.push({
-        slotIndex: slot.slotIndex,
-        itemId: slot.itemId,
-        ownerPetId: slot.ownerPetId,
-        title: slot.title,
-        roomZone: slot.roomZone,
-        ...(slot.ownerNote ? { ownerNote: slot.ownerNote } : {}),
-        ownershipNotice: '归原主所有',
-        labels,
+        slotIndex: entry.slotIndex,
+        itemId: entry.itemId,
+        ownerPetId: entry.ownerPetId,
+        title: entry.title,
+        roomZone: entry.roomZone,
+        ...(entry.ownerNote ? { ownerNote: entry.ownerNote } : {}),
+        ownershipNotice: entry.ownershipNotice,
+        labels: entry.labels,
       });
     }
   }
+  const hasVisible = items.length > 0 && rec.published !== null;
   return structuredClone({
     viewerRole: 'guest' as const,
     readOnly: true as const,
     exhibitId: rec.exhibitId,
     kind: rec.kind,
     weekKey: rec.weekKey,
-    roomZone: rec.preview?.roomZone ?? rec.roomZone,
-    cornerLabel: rec.preview?.cornerLabel ?? rec.cornerLabel,
+    roomZone: hasVisible ? rec.published!.roomZone : null,
+    cornerLabel: hasVisible ? rec.published!.cornerLabel : '',
     shareRev: rec.shareState.shareRev,
-    theme: rec.preview
-      ? {
-          title: rec.preview.theme.title,
-          ...(rec.preview.theme.note ? { note: rec.preview.theme.note } : {}),
-        }
-      : null,
+    theme: hasVisible ? { ...rec.published!.theme } : null,
     items,
     updatedAtMs: rec.updatedAtMs,
     effects: noSideEffects(),
@@ -395,6 +438,7 @@ function toGuestView(rec: RoomExhibitRecord): RoomExhibitGuestView {
 function invalidatePreviewForLayoutChange(rec: RoomExhibitRecord): void {
   rec.layoutRev += 1;
   rec.preview = null;
+  rec.published = null;
   for (const item of rec.items) {
     item.displayState = 'draft';
     item.ownerConsent = null;
@@ -476,6 +520,7 @@ export class RoomExhibitStore {
       items: [],
       labels: [],
       preview: null,
+      published: null,
       shareState: {
         shared: false,
         shareRev: 0,
@@ -630,6 +675,10 @@ export class RoomExhibitStore {
       willingToDisplay: true,
       allowLabels: input.allowLabels !== false,
       ...(ownerNote ? { ownerNote } : {}),
+      contentRev: 1,
+      decisionSeq: 0,
+      revokedPreviewRevs: [],
+      retainedShareGuestPetIds: [],
       displayState: 'draft',
       ownerConsent: null,
       selectedAtMs: nowMs,
@@ -661,17 +710,21 @@ export class RoomExhibitStore {
       throw new RoomExhibitError('NOT_ITEM_OWNER', '仅物主本人可撤回该物品。', 403);
     }
 
+    const nowMs = this.now();
     rec.items.splice(idx, 1);
     rec.labels = rec.labels.filter((lbl) => lbl.itemId !== item.itemId);
+    removeFromPublished(rec, item.itemId, nowMs);
     if (rec.preview) {
+      // 保留剩余物品原 slotIndex 不重排；已核准者留在原位，待确认旧预览槽位标 stale 防止越版确认。
+      const displayedIds = new Set(rec.published?.items.map((entry) => entry.itemId) ?? []);
       const nextSlots = rec.preview.slots
         .filter((slot) => slot.itemId !== item.itemId)
-        .map((slot, slotIndex) => ({ ...slot, slotIndex }));
+        .map((slot) => (displayedIds.has(slot.itemId) ? slot : { ...slot, stale: true }));
       rec.preview = nextSlots.length > 0 ? { ...rec.preview, slots: nextSlots } : null;
     }
     rec.layoutRev += 1;
     recomputeStatus(rec);
-    recordHistory(rec, 'withdraw_item', actorPetId, this.now(), item.itemId, input.reason);
+    recordHistory(rec, 'withdraw_item', actorPetId, nowMs, item.itemId, input.reason);
     return this.mutationResult(rec);
   }
 
@@ -712,6 +765,14 @@ export class RoomExhibitStore {
       createdAtMs,
       updatedAtMs: nowMs,
     });
+    item.contentRev += 1;
+    // 若该物品尚未核准发布，改签立即令该物品在当前预览下的待签槽位失效；旧已发布快照保持不变。
+    if (rec.preview && !isItemCurrentlyDisplayed(item, rec.published)) {
+      rec.preview = {
+        ...rec.preview,
+        slots: rec.preview.slots.map((slot) => (slot.itemId === itemId ? { ...slot, stale: true } : slot)),
+      };
+    }
     recordHistory(rec, 'write_label', actorPetId, nowMs, itemId, text);
     return this.mutationResult(rec);
   }
@@ -767,6 +828,7 @@ export class RoomExhibitStore {
       title: item.title,
       roomZone: item.roomZone,
       ...(item.ownerNote ? { ownerNote: item.ownerNote } : {}),
+      contentRev: item.contentRev,
       labels: rec.labels
         .filter((lbl) => lbl.itemId === item.itemId)
         .map((lbl) => ({ labelId: lbl.labelId, authorPetId: lbl.authorPetId, text: lbl.text })),
@@ -785,6 +847,7 @@ export class RoomExhibitStore {
       createdByPetId: actorPetId,
       createdAtMs: nowMs,
     };
+    rec.published = null;
     for (const item of rec.items) {
       item.displayState = 'draft';
       item.ownerConsent = null;
@@ -794,11 +857,17 @@ export class RoomExhibitStore {
     return this.mutationResult(rec);
   }
 
-  /** 物主本人对指定 previewRev 显式同意展示；严禁代他人同意或消费旧预览版本。 */
+  /** 物主本人对指定 previewRev 显式同意或否决展示；正反均校验版本，撤展后旧同意不可重放恢复。 */
   consentItemDisplay(
     exhibitId: string,
     actorPetIdRaw: string,
-    input: { itemId: string; expectedPreviewRev: number; consent: boolean },
+    input: {
+      itemId: string;
+      expectedPreviewRev: number;
+      consent: boolean;
+      expectedDecisionSeq?: number;
+      guestPetIds?: string[];
+    },
   ): RoomExhibitMutationResult {
     const { rec, actorPetId } = this.getResidentAuthorized(exhibitId, actorPetIdRaw);
     const itemId = cleanText(input?.itemId, MAX_LEN.itemId);
@@ -809,40 +878,137 @@ export class RoomExhibitStore {
     if (item.ownerPetId !== actorPetId) {
       throw new RoomExhibitError('CANNOT_CONSENT_FOR_OTHER', '必须由物主本人显式同意后才可进入展示态，严禁代他人同意。', 403);
     }
-    if (input.consent === false) {
-      return this.revokeItemDisplay(exhibitId, actorPetId, { itemId });
-    }
-    if (input.consent !== true) {
+    if (typeof input.consent !== 'boolean') {
       throw new RoomExhibitError('INVALID_CONSENT', 'consent 必须为布尔值 true 或 false。', 400);
     }
     if (!rec.preview) {
       throw new RoomExhibitError('PREVIEW_REQUIRED', '请先生成布局预览后再确认展示。', 409);
     }
+    // 正反答复一律先校验 previewRev，防止旧版否决撤掉新版已同意展品。
     if (!Number.isInteger(input.expectedPreviewRev) || input.expectedPreviewRev !== rec.preview.previewRev) {
       throw new RoomExhibitError('STALE_PREVIEW_REVISION', '布局预览已更新，请重新查看最新预览后再确认。', 409);
     }
+    if (input.expectedDecisionSeq !== undefined) {
+      if (!Number.isInteger(input.expectedDecisionSeq) || input.expectedDecisionSeq !== item.decisionSeq) {
+        throw new RoomExhibitError('STALE_DECISION_SEQ', '该物品的确认状态已变更，请刷新后基于最新状态再决定。', 409);
+      }
+    }
+    if (input.consent === false) {
+      return this.applyRevokeDisplay(rec, item, actorPetId, rec.preview.previewRev);
+    }
+
     const slot = rec.preview.slots.find((s) => s.itemId === item.itemId && s.ownerPetId === actorPetId);
     if (!slot) {
       throw new RoomExhibitError('ITEM_NOT_IN_PREVIEW', '该物品不在当前预览中，请重新生成预览。', 409);
     }
-    if (isItemCurrentlyDisplayed(item, rec.preview)) {
+    if (slot.stale) {
+      throw new RoomExhibitError('STALE_PREVIEW_REVISION', '布局或展签已变动，请重新生成预览并核对后再确认。', 409);
+    }
+    if (slot.contentRev !== item.contentRev || !slotLabelsMatchCurrent(rec, slot)) {
+      throw new RoomExhibitError('STALE_PREVIEW_REVISION', '展签内容已更新，请重新生成预览并核对现稿后再确认。', 409);
+    }
+    if (item.revokedPreviewRevs.includes(rec.preview.previewRev) && input.expectedDecisionSeq !== item.decisionSeq) {
+      throw new RoomExhibitError(
+        'CONSENT_REVOKED_FOR_PREVIEW',
+        '该物品在本预览版本下已撤展，旧同意不可重放恢复；请重新生成预览或基于最新决定序号重新确认。',
+        409,
+      );
+    }
+
+    let approvedGuestPetIds: string[];
+    if (input.guestPetIds !== undefined) {
+      if (!Array.isArray(input.guestPetIds)) {
+        throw new RoomExhibitError('INVALID_GUEST_LIST', 'guestPetIds 必须为外客 petId 数组。', 400);
+      }
+      const requested = [...new Set(input.guestPetIds.map((id) => requirePetId(id, 'guestPetIds')))];
+      if (requested.some((id) => rec.residentPetIds.includes(id))) {
+        throw new RoomExhibitError('RESIDENT_ALREADY_MEMBER', '同住成员无需作为外客授权。', 400);
+      }
+      if (requested.some((id) => !rec.shareState.invitedGuestPetIds.includes(id))) {
+        throw new RoomExhibitError('GUEST_NOT_INVITED', '仅可授权给当前受邀名单内的外客。', 400);
+      }
+      approvedGuestPetIds = requested;
+    } else {
+      const invitedSet = new Set(rec.shareState.invitedGuestPetIds);
+      approvedGuestPetIds = item.retainedShareGuestPetIds.filter((id) => invitedSet.has(id));
+    }
+
+    if (isItemCurrentlyDisplayed(item, rec.published) && input.guestPetIds === undefined) {
       return this.mutationResult(rec);
     }
 
     const nowMs = this.now();
+    item.decisionSeq += 1;
+    item.retainedShareGuestPetIds = [...approvedGuestPetIds];
     item.displayState = 'displayed';
     item.ownerConsent = {
       previewRev: rec.preview.previewRev,
+      decisionSeq: item.decisionSeq,
       consentedAtMs: nowMs,
       consentedByPetId: actorPetId,
       consentedLabelIds: slot.labels.map((lbl) => lbl.labelId),
+      approvedGuestPetIds: [...approvedGuestPetIds],
+    };
+
+    const publishedEntry: RoomExhibitPublishedItem = {
+      slotIndex: slot.slotIndex,
+      itemId: slot.itemId,
+      ownerPetId: slot.ownerPetId,
+      title: slot.title,
+      roomZone: slot.roomZone,
+      ...(slot.ownerNote ? { ownerNote: slot.ownerNote } : {}),
+      ownershipNotice: '归原主所有',
+      previewRev: rec.preview.previewRev,
+      decisionSeq: item.decisionSeq,
+      labels: slot.labels.map((lbl) => ({ ...lbl })),
+      allowedGuestPetIds: [...approvedGuestPetIds],
+    };
+    const prevItems = rec.published && rec.published.previewRev === rec.preview.previewRev
+      ? rec.published.items.filter((entry) => entry.itemId !== item.itemId)
+      : [];
+    const nextItems = [...prevItems, publishedEntry].sort((a, b) => a.slotIndex - b.slotIndex);
+    rec.published = {
+      previewRev: rec.preview.previewRev,
+      roomZone: rec.preview.roomZone,
+      cornerLabel: rec.preview.cornerLabel,
+      theme: {
+        title: rec.preview.theme.title,
+        ...(rec.preview.theme.note ? { note: rec.preview.theme.note } : {}),
+      },
+      items: nextItems,
+      updatedAtMs: nowMs,
     };
     recomputeStatus(rec);
     recordHistory(rec, 'consent_display', actorPetId, nowMs, itemId, `rev:${rec.preview.previewRev}`);
     return this.mutationResult(rec);
   }
 
-  /** 物主本人撤展（恢复草稿，保留本地物品记录，对已分享外客立即不可见）。 */
+  private applyRevokeDisplay(
+    rec: RoomExhibitRecord,
+    item: RoomExhibitItem,
+    actorPetId: string,
+    previewRevForBlock?: number,
+    reason?: string,
+  ): RoomExhibitMutationResult {
+    const nowMs = this.now();
+    const alreadyRevokedForRev = previewRevForBlock === undefined || item.revokedPreviewRevs.includes(previewRevForBlock);
+    if (item.displayState === 'draft' && item.ownerConsent === null && alreadyRevokedForRev) {
+      return this.mutationResult(rec);
+    }
+    if (previewRevForBlock !== undefined && !item.revokedPreviewRevs.includes(previewRevForBlock)) {
+      item.revokedPreviewRevs.push(previewRevForBlock);
+    }
+    item.decisionSeq += 1;
+    item.displayState = 'draft';
+    item.ownerConsent = null;
+    item.retainedShareGuestPetIds = [];
+    removeFromPublished(rec, item.itemId, nowMs);
+    recomputeStatus(rec);
+    recordHistory(rec, 'revoke_display', actorPetId, nowMs, item.itemId, reason);
+    return this.mutationResult(rec);
+  }
+
+  /** 物主本人主动撤展（始终可用，不依赖预览版本；保留本地物品记录，外客立即不可见）。 */
   revokeItemDisplay(
     exhibitId: string,
     actorPetIdRaw: string,
@@ -857,17 +1023,10 @@ export class RoomExhibitStore {
     if (item.ownerPetId !== actorPetId) {
       throw new RoomExhibitError('CANNOT_CONSENT_FOR_OTHER', '仅物主本人可撤展该物品。', 403);
     }
-    if (item.displayState === 'draft' && item.ownerConsent === null) {
-      return this.mutationResult(rec);
-    }
-    item.displayState = 'draft';
-    item.ownerConsent = null;
-    recomputeStatus(rec);
-    recordHistory(rec, 'revoke_display', actorPetId, this.now(), itemId, input.reason);
-    return this.mutationResult(rec);
+    return this.applyRevokeDisplay(rec, item, actorPetId, rec.preview?.previewRev, input.reason);
   }
 
-  /** 向指定非同住朋友分享当前已同意展示的展页（仅在至少 1 件物品已展示时允许开启）。 */
+  /** 向指定非同住朋友发起/扩展分享；仅自动授权发起者本人已展示物品，其余物主须另行明确同意。 */
   shareExhibit(
     exhibitId: string,
     actorPetIdRaw: string,
@@ -881,7 +1040,7 @@ export class RoomExhibitStore {
     if (guests.some((id) => rec.residentPetIds.includes(id))) {
       throw new RoomExhibitError('RESIDENT_ALREADY_MEMBER', '同住成员无需作为外客邀请。', 400);
     }
-    const hasDisplayed = rec.items.some((item) => isItemCurrentlyDisplayed(item, rec.preview));
+    const hasDisplayed = rec.items.some((item) => isItemCurrentlyDisplayed(item, rec.published));
     if (!hasDisplayed) {
       throw new RoomExhibitError('NO_DISPLAYED_ITEMS', '尚无经物主同意展示的物品，不可对外分享草稿。', 409);
     }
@@ -894,11 +1053,68 @@ export class RoomExhibitStore {
       invitedGuestPetIds: merged,
       updatedAtMs: nowMs,
     };
+    // 发起分享者本人名下已展示物品视为本人授权本次入列外客；其他物主物品绝不连带放行。
+    const ownItem = rec.items.find((it) => it.ownerPetId === actorPetId && isItemCurrentlyDisplayed(it, rec.published));
+    if (ownItem && ownItem.ownerConsent) {
+      const nextApproved = [...new Set([...ownItem.ownerConsent.approvedGuestPetIds, ...guests])];
+      ownItem.ownerConsent.approvedGuestPetIds = nextApproved;
+      ownItem.retainedShareGuestPetIds = [...nextApproved];
+      if (rec.published) {
+        const pubItem = rec.published.items.find((entry) => entry.itemId === ownItem.itemId);
+        if (pubItem) pubItem.allowedGuestPetIds = [...nextApproved];
+        rec.published.updatedAtMs = nowMs;
+      }
+    }
     recordHistory(rec, 'share_exhibit', actorPetId, nowMs, `shareRev:${rec.shareState.shareRev}`);
     return this.mutationResult(rec);
   }
 
-  /** 撤回指定外客或全部外客的分享权限；外客立即不可见，同住成员本地记录保持完整。 */
+  /** 物主本人显式同意新增受邀外客查看自己已展示物品（不影响其他物主或其他已批外客）。 */
+  approveShareGuests(
+    exhibitId: string,
+    actorPetIdRaw: string,
+    input: { itemId?: string; guestPetIds: string[]; expectedShareRev?: number },
+  ): RoomExhibitMutationResult {
+    const { rec, actorPetId } = this.getResidentAuthorized(exhibitId, actorPetIdRaw);
+    const targetItemId = cleanText(input?.itemId, MAX_LEN.itemId);
+    const item = targetItemId
+      ? rec.items.find((it) => it.itemId === targetItemId)
+      : rec.items.find((it) => it.ownerPetId === actorPetId);
+    if (!item) {
+      throw new RoomExhibitError('ITEM_NOT_FOUND', '未找到对应的参展物品。', 404);
+    }
+    if (item.ownerPetId !== actorPetId) {
+      throw new RoomExhibitError('CANNOT_CONSENT_FOR_OTHER', '扩大可见范围须由物主本人明确同意，严禁代他人放行。', 403);
+    }
+    if (!isItemCurrentlyDisplayed(item, rec.published) || !item.ownerConsent || !rec.published) {
+      throw new RoomExhibitError('ITEM_NOT_DISPLAYED', '该物品尚未进入展示态，不可对外授权查看。', 409);
+    }
+    if (input.expectedShareRev !== undefined && (!Number.isInteger(input.expectedShareRev) || input.expectedShareRev !== rec.shareState.shareRev)) {
+      throw new RoomExhibitError('STALE_SHARE_REVISION', '受邀名单已更新，请刷新后基于最新分享版本确认。', 409);
+    }
+    if (!Array.isArray(input.guestPetIds) || input.guestPetIds.length === 0) {
+      throw new RoomExhibitError('INVALID_GUEST_LIST', '请至少指定一位受邀外客 petId。', 400);
+    }
+    const guests = [...new Set(input.guestPetIds.map((id) => requirePetId(id, 'guestPetIds')))];
+    if (guests.some((id) => rec.residentPetIds.includes(id))) {
+      throw new RoomExhibitError('RESIDENT_ALREADY_MEMBER', '同住成员无需作为外客授权。', 400);
+    }
+    if (guests.some((id) => !rec.shareState.invitedGuestPetIds.includes(id))) {
+      throw new RoomExhibitError('GUEST_NOT_INVITED', '仅可授权给当前受邀名单内的外客。', 400);
+    }
+
+    const nowMs = this.now();
+    const nextApproved = [...new Set([...item.ownerConsent.approvedGuestPetIds, ...guests])];
+    item.ownerConsent.approvedGuestPetIds = nextApproved;
+    item.retainedShareGuestPetIds = [...nextApproved];
+    const pubItem = rec.published.items.find((entry) => entry.itemId === item.itemId);
+    if (pubItem) pubItem.allowedGuestPetIds = [...nextApproved];
+    rec.published.updatedAtMs = nowMs;
+    recordHistory(rec, 'approve_share_guests', actorPetId, nowMs, item.itemId, guests.join(','));
+    return this.mutationResult(rec);
+  }
+
+  /** 撤回指定外客或全部外客的分享权限；同步清除该外客在所有物品上的旧授权，本地记录保持完整。 */
   revokeShare(
     exhibitId: string,
     actorPetIdRaw: string,
@@ -912,6 +1128,18 @@ export class RoomExhibitStore {
       if (nextGuests.length === rec.shareState.invitedGuestPetIds.length) {
         return this.mutationResult(rec);
       }
+      for (const item of rec.items) {
+        item.retainedShareGuestPetIds = item.retainedShareGuestPetIds.filter((id) => id !== target);
+        if (item.ownerConsent) {
+          item.ownerConsent.approvedGuestPetIds = item.ownerConsent.approvedGuestPetIds.filter((id) => id !== target);
+        }
+      }
+      if (rec.published) {
+        for (const pubItem of rec.published.items) {
+          pubItem.allowedGuestPetIds = pubItem.allowedGuestPetIds.filter((id) => id !== target);
+        }
+        rec.published.updatedAtMs = nowMs;
+      }
       rec.shareState = {
         shared: nextGuests.length > 0,
         shareRev: rec.shareState.shareRev + 1,
@@ -924,6 +1152,18 @@ export class RoomExhibitStore {
     if (!rec.shareState.shared && rec.shareState.invitedGuestPetIds.length === 0) {
       return this.mutationResult(rec);
     }
+    for (const item of rec.items) {
+      item.retainedShareGuestPetIds = [];
+      if (item.ownerConsent) {
+        item.ownerConsent.approvedGuestPetIds = [];
+      }
+    }
+    if (rec.published) {
+      for (const pubItem of rec.published.items) {
+        pubItem.allowedGuestPetIds = [];
+      }
+      rec.published.updatedAtMs = nowMs;
+    }
     rec.shareState = {
       shared: false,
       shareRev: rec.shareState.shareRev + 1,
@@ -934,7 +1174,7 @@ export class RoomExhibitStore {
     return this.mutationResult(rec);
   }
 
-  /** 按查看者身份投影展页：同住看本地完整视图，受邀外客仅看已分享且物主已同意的只读展页，其余 404。 */
+  /** 按查看者身份投影展页：同住看本地完整视图，受邀外客仅看本人已获物主授权的已发布只读展页，其余 404。 */
   getExhibitView(exhibitId: string, viewerPetIdRaw: string): RoomExhibitResidentView | RoomExhibitGuestView {
     const rec = this.exhibits.get(cleanText(exhibitId, 80));
     const viewerPetId = requirePetId(viewerPetIdRaw, 'viewerPetId');
@@ -945,7 +1185,7 @@ export class RoomExhibitStore {
       return toResidentView(rec);
     }
     if (rec.shareState.shared && rec.shareState.invitedGuestPetIds.includes(viewerPetId)) {
-      return toGuestView(rec);
+      return toGuestView(rec, viewerPetId);
     }
     throw new RoomExhibitError('EXHIBIT_NOT_FOUND', '未找到可查看的同屋小展览。', 404);
   }
