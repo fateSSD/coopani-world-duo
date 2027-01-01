@@ -210,32 +210,76 @@ function helpTopics(isZh) {
   return out;
 }
 
-/** 「？」弹窗：单一共享遮罩 + 对话框，挂在 ctx.root 内部（绝不触碰 document.body）。 */
+const MAIN_HELP_KEYS = ['overview', 'board', 'guard', 'chat', 'fridge', 'household', 'lease'];
+
+function helpTopicNavLabel(key, isZh) {
+  const zh = {
+    overview: '总览',
+    board: '状态看板',
+    guard: '唤醒与熔断',
+    chat: '同聊控制台',
+    fridge: '冰箱贴墙',
+    household: '生活与行程',
+    lease: '合租小屋',
+    digests: '同居纪要',
+  };
+  const en = {
+    overview: 'Overview',
+    board: 'Status',
+    guard: 'Wake & Guard',
+    chat: 'Chat',
+    fridge: 'Fridge',
+    household: 'Household',
+    lease: 'Lease',
+    digests: 'Digests',
+  };
+  return (isZh ? zh[key] : en[key]) || key;
+}
+
+/** 汇总「？」帮助抽屉：单一共享遮罩 + 规则目录对话框，挂在 ctx.root 内部（绝不触碰 document.body）。 */
 function createHelp(ctx, root, doc, isZh) {
   const topics = helpTopics(isZh);
   let host = null;
   let trigger = null;
-  function open(key, btn) {
-    close();
+  let activeNavKeys = [];
+  function renderDialog(key) {
     const topic = topics[key];
-    if (!topic) return;
-    trigger = btn || null;
-    host = doc.createElement('div');
-    host.className = 'duo-help-backdrop';
+    if (!topic || !host) return;
     host.setAttribute('data-help', key);
+    const navHtml = activeNavKeys.length > 1
+      ? `<nav class="duo-help-nav" role="tablist" aria-label="${isZh ? '规则目录' : 'Help topics'}">${activeNavKeys.map((k) => `<button type="button" role="tab" aria-selected="${k === key ? 'true' : 'false'}" class="duo-help-tab${k === key ? ' is-active' : ''}" data-action="help-topic" data-help="${esc(k)}">${esc(helpTopicNavLabel(k, isZh))}</button>`).join('')}</nav>`
+      : '';
     host.innerHTML = `<div class="duo-help-dialog" role="dialog" aria-modal="true" aria-label="${esc(topic.title)}">
       <div class="duo-help-head">
         <strong>${esc(topic.title)}</strong>
         <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="help-close">${isZh ? '关闭' : 'Close'}</button>
       </div>
+      ${navHtml}
       <div class="duo-help-body">${topic.html}</div>
     </div>`;
+  }
+  function open(key, btn, navKeys = []) {
+    close();
+    const list = Array.isArray(navKeys) ? navKeys.filter((k) => topics[k]) : [];
+    const targetKey = topics[key] ? key : (list[0] || '');
+    if (!targetKey) return;
+    activeNavKeys = list;
+    trigger = btn || null;
+    host = doc.createElement('div');
+    host.className = 'duo-help-backdrop';
+    renderDialog(targetKey);
     root.appendChild(host);
     host.querySelector?.('[data-action="help-close"]')?.focus?.();
+  }
+  function select(key) {
+    if (!host || !topics[key]) return;
+    renderDialog(key);
+    host.querySelector?.(`[data-action="help-topic"][data-help="${key}"]`)?.focus?.();
   }
   function close() {
     const el = host;
     host = null;
+    activeNavKeys = [];
     const back = trigger;
     trigger = null;
     if (el) {
@@ -246,6 +290,7 @@ function createHelp(ctx, root, doc, isZh) {
   }
   return {
     open,
+    select,
     close,
     isOpen: () => host !== null,
     isBackdrop: (target) => host !== null && target === host,
@@ -290,6 +335,11 @@ function helpActions(help, e, btn, action) {
   if (action === 'help') {
     e.preventDefault?.();
     help.open(btn.getAttribute('data-help'), btn);
+    return true;
+  }
+  if (action === 'help-topic') {
+    e.preventDefault?.();
+    help.select(btn.getAttribute('data-help'));
     return true;
   }
   if (action === 'help-close') {
@@ -594,8 +644,8 @@ export default {
           return items.map((m) => {
             const human = m.originKind === 'human';
             const time = String(m.tsLocal || '').slice(11, 16);
-            const label = human ? (m.originPetName || '主人') : (m.originPetName || petNameById(m.originPetId));
-            const targetTag = human ? (m.targetPetId ? `@${esc(petNameById(m.targetPetId))}` : '@全员') : '';
+            const label = human ? (m.originPetName || (isZh ? '主人' : 'Owner')) : (m.originPetName || petNameById(m.originPetId));
+            const targetTag = human ? (m.targetPetId ? `@${esc(petNameById(m.targetPetId))}` : (isZh ? '@全员' : '@All')) : '';
             return `<div class="duo-chat-msg ${human ? 'is-human' : 'is-pet'}" data-msg-id="${esc(feedIdKey(m))}">
               <span class="duo-chat-avatar">${human ? '👤' : '🐟'}</span>
               <div class="duo-chat-bubble">
@@ -1031,11 +1081,11 @@ export default {
                   ? (peerOnline ? (isZh ? '双宠在线' : 'Paired') : (isZh ? '等待室友' : 'Waiting Roommate'))
                   : (isZh ? '未连接' : 'Disconnected');
 
-          const petCard = (pet, online, title, helpKey) => {
+          const petCard = (pet, online, title) => {
             const chip = petStateChip(pet, online, isZh);
             return `<section class="duo-card duo-pet-card">
               <h3 class="duo-card-title">
-                <span class="duo-card-heading">${esc(title)}${help.button(helpKey, title)}</span>
+                <span class="duo-card-heading">${esc(title)}</span>
                 <span class="duo-state-chip duo-state-${chip.key}">${esc(chip.text)}</span>
               </h3>
               ${pet ? `<p class="duo-muted">${esc(pet.petName)} · <strong>${esc(wakeLabel(pet.wakeTier))}</strong></p>
@@ -1087,11 +1137,11 @@ export default {
                 <span class="duo-ver">v${esc(state.version)}</span>
                 <span class="duo-tag">${esc(state.myPetName)}</span>
                 <span class="duo-tag">${isCloud ? (isZh ? '云端房间' : 'Cloud room') : (isZh ? '本机联机' : 'Local')}</span>
-                ${help.button('overview', isZh ? '多宠同居' : 'Multi-Companion Home')}
               </div>
-              <div class="duo-title-wrap">
+              <div class="duo-title-wrap duo-topbar-actions">
                 <span class="duo-pill duo-pill-${hubBadgeTone}">${esc(hubBadgeText)}</span>
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="toggle-drawer" aria-expanded="${drawerShown ? 'true' : 'false'}">${isZh ? '联机设置' : 'Connection'} ${drawerShown ? '▴' : '▾'}</button>
+                ${help.button('overview', isZh ? '多宠同居帮助与规则汇总' : 'Multi-Companion Home help summary')}
               </div>
             </header>
 
@@ -1151,15 +1201,15 @@ export default {
             </section>
 
             <div class="duo-grid duo-board">
-              ${petCard(me, true, isZh ? '本宠状态' : 'This Companion', 'board')}
-              ${petCard(other, peerOnline, isZh ? '室友状态' : 'Roommate', 'board')}
+              ${petCard(me, true, isZh ? '本宠状态' : 'This Companion')}
+              ${petCard(other, peerOnline, isZh ? '室友状态' : 'Roommate')}
             </div>
 
             <div class="duo-gov-bar">
               <span class="duo-gov-item">${isZh ? `共同旅行基金 ¥${safeNum(h?.sharedSavings)} · 同居城市 ${esc(h?.homeCity || '未设置')}` : `Shared fund ¥${safeNum(h?.sharedSavings)} · City ${esc(h?.homeCity || '-')}`}</span>
               <span class="duo-gov-item">${isZh ? `连麦 ${gov ? `${burstTurns}/${maxBurst}` : '-'} 轮 · 今日互聊 ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}` : `Burst ${gov ? `${burstTurns}/${maxBurst}` : '-'} · Today ${gov ? `${myDaily}/${safeNum(gov.dailyChatCap, 40)}` : '-'}`}</span>
               <span class="duo-gov-wake">
-                <span class="duo-gov-label">${isZh ? '唤醒档位' : 'Wake tier'}${help.button('guard', isZh ? '唤醒与熔断治理' : 'Wake & loop guard')}</span>
+                <span class="duo-gov-label">${isZh ? '唤醒档位' : 'Wake tier'}</span>
                 ${['full', 'digest', 'quiet', 'off'].map((tier) => `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs${activeWakeTier === tier ? ' is-active' : ''}" data-action="wake-tier" data-tier="${tier}"${ctrlDis}>${esc(wakeLabel(tier))}</button>`).join('')}
                 <button type="button" class="duo-btn duo-btn-xs${cooling ? ' duo-btn-warm' : ' duo-btn-ghost'}" data-action="reset-burst" data-role="cooldown-badge"${(!isEnabled || !snap) ? ' disabled' : ''}>${cooling ? (isZh ? `清空冷却 · 剩 ${formatCountdown(remCooldown)}` : `Clear cooldown · ${formatCountdown(remCooldown)}`) : (isZh ? '清空冷却' : 'Clear cooldown')}</button>
               </span>
@@ -1168,13 +1218,13 @@ export default {
 
             <section class="duo-card duo-chat-card">
               <h3 class="duo-card-title">
-                <span class="duo-card-heading">${isZh ? '💬 双宠同聊控制台' : '💬 Duo Group Chat Console'}${help.button('chat', isZh ? '双宠同聊控制台' : 'Chat console')}</span>
+                <span class="duo-card-heading">${isZh ? '💬 双宠同聊控制台' : '💬 Duo Group Chat Console'}</span>
                 <span class="duo-tag">${effectiveChatTarget === 'all' ? (isZh ? '同时指挥两只' : 'Command both') : (isZh ? '单独指挥' : 'One target')}</span>
               </h3>
               <div class="duo-chat-targets" role="group" aria-label="${isZh ? '发言目标' : 'Chat target'}">
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">@全员（同时指挥）</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">@${esc(me?.petName || '宠物A')}（本宠）</button>
-                <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>@${esc(other?.petName || '宠物B')}（室友）</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === 'all' ? ' is-active' : ''}" data-action="chat-target" data-target="all">${isZh ? '@全员（同时指挥）' : '@All (both)'}</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === state.myPetId ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(state.myPetId)}">${isZh ? `@${esc(me?.petName || '宠物A')}（本宠）` : `@${esc(me?.petName || 'Companion A')} (this)`}</button>
+                <button type="button" class="duo-chat-cap${effectiveChatTarget === other?.petId && other ? ' is-active' : ''}" data-action="chat-target" data-target="${esc(other?.petId || '')}"${other ? '' : ' disabled'}>${isZh ? `@${esc(other?.petName || '宠物B')}（室友）` : `@${esc(other?.petName || 'Companion B')} (roommate)`}</button>
               </div>
               <div class="duo-chat-feed-wrap">
                 <div class="duo-chat-feed" data-role="chat-feed">${chatFeedHtml}</div>
@@ -1198,7 +1248,7 @@ export default {
 
             <details class="duo-card duo-fridge" data-role="fridge-wall"${fridgeOpen ? ' open' : ''}>
               <summary class="duo-card-title duo-summary">
-                <span class="duo-card-heading">${isZh ? '🧊 客厅冰箱贴墙' : '🧊 Fridge Notes'} <span class="duo-tag">${notes.length}/${maxActive}</span>${help.button('fridge', isZh ? '客厅冰箱贴墙' : 'Fridge notes')}</span>
+                <span class="duo-card-heading">${isZh ? '🧊 客厅冰箱贴墙' : '🧊 Fridge Notes'} <span class="duo-tag">${notes.length}/${maxActive}</span></span>
               </summary>
               <div class="duo-fridge-grid">${notes.map(noteCard).join('') || `<p class="duo-muted">${isZh ? '冰箱上还没有便签，在下面写一张吧。' : 'No notes yet.'}</p>`}</div>
               <div class="duo-fridge-compose">
@@ -1206,7 +1256,7 @@ export default {
                 <div class="duo-fridge-tools">
                   <span class="duo-muted duo-fridge-count${fridgeCount > 120 ? ' is-over' : ''}" data-role="fridge-count">${fridgeCount}/120</span>
                   <select class="duo-input" data-role="fridge-target"${(!isEnabled || !snap) ? ' disabled' : ''}>
-                    ${!effectiveFridgeTarget ? '<option disabled selected value="">请重新选择对象</option>' : ''}
+                    ${!effectiveFridgeTarget ? `<option disabled selected value="">${isZh ? '请重新选择对象' : 'Select recipient'}</option>` : ''}
                     <option value="all"${effectiveFridgeTarget === 'all' ? ' selected' : ''}>${isZh ? '贴给全员' : 'To everyone'}</option>
                     <option value="${esc(state.myPetId)}"${effectiveFridgeTarget === state.myPetId ? ' selected' : ''}>${isZh ? '只贴给本宠' : 'To this companion'}</option>
                     <option value="${esc(other?.petId || '')}"${effectiveFridgeTarget === other?.petId && other ? ' selected' : ''}${other ? '' : ' disabled'}>${isZh ? '只贴给室友' : 'To roommate'}</option>
@@ -1225,7 +1275,7 @@ export default {
             <div class="duo-grid">
               <section class="duo-card">
                 <h3 class="duo-card-title">
-                  <span class="duo-card-heading">${isZh ? '同居生活看板' : 'Household Board'}${help.button('household', isZh ? '同居生活与结伴行程' : 'Household & trip')}</span>
+                  <span class="duo-card-heading">${isZh ? '同居生活看板' : 'Household Board'}</span>
                   <span class="duo-tag">${esc(h?.homeCity || (isZh ? '未设置' : '-'))}</span>
                 </h3>
                 <p class="duo-muted">${isZh
@@ -1250,13 +1300,13 @@ export default {
 
             <section class="duo-card" data-card="shared-lease">
               <h3 class="duo-card-title">
-                <span class="duo-card-heading">${isZh ? '🏠 合租小屋' : '🏠 Shared Lease'}${help.button('lease', isZh ? '合租小屋' : 'Shared lease')}</span>
+                <span class="duo-card-heading">${isZh ? '🏠 合租小屋' : '🏠 Shared Lease'}</span>
                 <span class="duo-tag">${esc(zhLabel(LEASE_STATUS_ZH, lease?.status || 'NONE', isZh))}</span>
               </h3>
               ${lease && lease.status !== 'NONE' ? (() => {
                 const nameOf = (pid) => {
                   const hit = (Array.isArray(snap?.pets) ? snap.pets : []).find((p) => p && p.petId === pid);
-                  return (hit && hit.petName) || pid || '室友';
+                  return (hit && hit.petName) || pid || (isZh ? '室友' : 'Roommate');
                 };
                 const pName = nameOf(lease.proposerPetId);
                 const bName = nameOf(lease.partnerPetId);
@@ -1647,7 +1697,12 @@ export default {
           const action = btn.getAttribute('data-action');
           if (action === 'help') {
             e.preventDefault?.();
-            help.open(btn.getAttribute('data-help'), btn);
+            help.open(btn.getAttribute('data-help'), btn, MAIN_HELP_KEYS);
+            return;
+          }
+          if (action === 'help-topic') {
+            e.preventDefault?.();
+            help.select(btn.getAttribute('data-help'));
             return;
           }
           if (action === 'help-close') {
@@ -1980,6 +2035,8 @@ export default {
               <div class="duo-title-wrap">
                 <h2 class="duo-title">${isZh ? '同居纪要' : 'Duo Digests'}</h2>
                 <span class="duo-tag">${isZh ? `共 ${total} 条` : `${total} total`}</span>
+              </div>
+              <div class="duo-title-wrap duo-topbar-actions">
                 ${help.button('digests', isZh ? '同居纪要' : 'Duo Digests')}
               </div>
             </header>

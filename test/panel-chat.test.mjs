@@ -319,30 +319,39 @@ test('面板 0.5.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 hu
   await flush();
 });
 
-test('面板 0.5.0：「？」帮助弹窗挂在 ctx.root 内，支持关闭按钮 / Esc / 遮罩关闭并归还焦点', async () => {
+test('面板 0.5.0：「？」帮助抽屉收拢为右上角单入口汇总，支持目录切换、关闭按钮 / Esc / 遮罩关闭并归还焦点', async () => {
   const h = makeCtx();
   panel.panels.main.mount(h.ctx);
   await flush();
   const inner = h.inner;
-  for (const key of ['overview', 'board', 'guard', 'chat', 'fridge', 'household', 'lease']) {
-    assert.ok(inner.innerHTML.includes(`data-help="${key}"`), `主屏应有「${key}」帮助按钮`);
-  }
-  assert.ok(inner.innerHTML.includes('aria-label="查看「客厅冰箱贴墙」说明"'), '帮助按钮带中文 aria-label');
+  const helpBtnMatches = inner.innerHTML.match(/class="duo-help-btn"/g) || [];
+  assert.equal(helpBtnMatches.length, 1, '主屏仅保留右上角 1 个汇总「？」按钮');
+  assert.ok(inner.innerHTML.includes('data-help="overview"'), '汇总帮助按钮指向总览入口');
+  assert.ok(inner.innerHTML.includes('aria-label="查看「多宠同居帮助与规则汇总」说明"'), '汇总帮助按钮带中文 aria-label');
   assert.equal(inner.children.length, 0, '未打开时不渲染弹窗');
 
-  const open = () => clickButton(inner, 'help', { 'data-help': 'fridge' });
+  const open = () => clickButton(inner, 'help', { 'data-help': 'overview' });
   const closeBtn = { getAttribute: (k) => (k === 'data-action' ? 'help-close' : null) };
   const clickClose = () => inner.fire('click', { target: { closest: (sel) => (sel === 'button[data-action]' ? closeBtn : null) } });
+  const topicBtn = (key) => ({ getAttribute: (k) => (k === 'data-action' ? 'help-topic' : k === 'data-help' ? key : null) });
+  const clickTopic = (key) => inner.fire('click', { target: { closest: (sel) => (sel === 'button[data-action]' ? topicBtn(key) : null) } });
 
-  // 打开：遮罩挂在本面板 root 内部，不触碰 document.body
+  // 打开：遮罩挂在本面板 root 内部，不触碰 document.body，目录涵盖全部 7 个主题
   const trigger = open();
   assert.equal(inner.children.length, 1, '打开后 root 内多一个遮罩节点');
   const backdrop = inner.children[0];
   assert.equal(backdrop.className, 'duo-help-backdrop');
-  assert.equal(backdrop.getAttribute('data-help'), 'fridge');
+  assert.equal(backdrop.getAttribute('data-help'), 'overview');
+  for (const key of ['overview', 'board', 'guard', 'chat', 'fridge', 'household', 'lease']) {
+    assert.ok(backdrop.innerHTML.includes(`data-help="${key}"`), `汇总目录应包含「${key}」`);
+  }
   assert.ok(backdrop.innerHTML.includes('role="dialog"'));
   assert.ok(backdrop.innerHTML.includes('aria-modal="true"'));
-  assert.ok(backdrop.innerHTML.includes('客厅冰箱贴墙'), '弹窗应展示对应说明标题');
+  assert.ok(backdrop.innerHTML.includes('role="tablist"'), '汇总抽屉带主题目录 tablist');
+  // 切换至冰箱贴墙主题
+  clickTopic('fridge');
+  assert.equal(backdrop.getAttribute('data-help'), 'fridge');
+  assert.ok(backdrop.innerHTML.includes('客厅冰箱贴墙'), '切换后应展示对应说明标题');
   assert.ok(backdrop.innerHTML.includes('120 字') && backdrop.innerHTML.includes('8 张'), '冰箱贴说明含上限');
   assert.equal(h.doc.body.touched, false);
   assert.ok(!panelCode.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '').includes('document.body'), '面板代码不得触碰 document.body');
