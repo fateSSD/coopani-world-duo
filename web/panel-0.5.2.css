@@ -628,8 +628,56 @@
   cursor: pointer;
   font-size: 12.5px;
   font-weight: 600;
-  color: var(--duo-ink-soft);
-  list-style-position: inside;
+  color: var(--duo-ink);
+  list-style: none;
+  border-radius: 8px;
+  padding: 4px 7px;
+  margin: -4px -7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.duo-details summary::-webkit-details-marker,
+.duo-fridge summary::-webkit-details-marker {
+  display: none;
+}
+
+.duo-details summary::marker,
+.duo-fridge summary::marker {
+  content: '';
+}
+
+.duo-fridge > summary {
+  list-style: none;
+  border-radius: 8px;
+  padding: 4px 7px;
+  margin: -4px -7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.duo-details > summary:hover,
+.duo-fridge > summary:hover {
+  background: var(--duo-sheet-2);
+}
+
+.duo-details > summary:hover .duo-disclosure-cue,
+.duo-fridge > summary:hover .duo-disclosure-cue {
+  border-color: var(--duo-accent);
+  color: var(--duo-accent-ink);
+  background: color-mix(in srgb, var(--duo-accent) 10%, var(--duo-sheet));
+}
+
+.duo-details > summary:focus-visible,
+.duo-fridge > summary:focus-visible {
+  outline: 2px solid var(--duo-accent);
+  outline-offset: 2px;
+  background: var(--duo-sheet-2);
+}
+
+.duo-details[open] > summary {
+  padding-bottom: 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px dashed var(--duo-line);
+  border-radius: 8px 8px 0 0;
 }
 
 .duo-summary-row {
@@ -643,13 +691,45 @@
 
 .duo-summary-row > span:first-child {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
 
-.duo-summary-row::marker,
-.duo-summary::marker {
-  color: var(--duo-ink-soft);
+.duo-summary-end {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 8px;
+  margin-left: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.duo-disclosure-cue {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--duo-line-strong);
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink);
+  font-family: var(--duo-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+details:not([open]) > summary .duo-cue-open {
+  display: none;
+}
+
+details[open] > summary .duo-cue-closed {
+  display: none;
 }
 
 .duo-summary-preview {

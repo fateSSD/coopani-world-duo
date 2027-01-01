@@ -1144,6 +1144,7 @@ export default {
             const chars = [...raw];
             return chars.length > cap ? `${chars.slice(0, cap).join('')}…` : raw;
           })();
+          const disclosureCue = () => `<span class="duo-disclosure-cue" aria-hidden="true"><span class="duo-cue-closed">${isZh ? '▸ 展开' : '▸ Expand'}</span><span class="duo-cue-open">${isZh ? '▾ 收起' : '▾ Collapse'}</span></span>`;
 
           const noteCard = (n) => {
             // 对象只看便签自己的 targetPetId，不按「是不是我贴的」去猜
@@ -1319,9 +1320,12 @@ export default {
             </section>
 
             <details class="duo-card duo-fridge" data-role="fridge-wall"${fridgeOpen ? ' open' : ''}>
-              <summary class="duo-card-title duo-summary">
+              <summary class="duo-card-title duo-summary" aria-expanded="${fridgeOpen ? 'true' : 'false'}">
                 <span class="duo-card-heading">${isZh ? '🧊 客厅冰箱贴墙' : '🧊 Fridge Notes'} <span class="duo-tag">${notes.length}/${maxActive}</span></span>
-                ${latestNotePreview ? `<span class="duo-summary-preview">${esc(isZh ? `最新：${latestNotePreview}` : `Latest: ${latestNotePreview}`)}</span>` : `<span class="duo-summary-preview">${isZh ? '暂无便签' : 'No notes yet'}</span>`}
+                <span class="duo-summary-end">
+                  ${latestNotePreview ? `<span class="duo-summary-preview">${esc(isZh ? `最新：${latestNotePreview}` : `Latest: ${latestNotePreview}`)}</span>` : `<span class="duo-summary-preview">${isZh ? '暂无便签' : 'No notes yet'}</span>`}
+                  ${disclosureCue()}
+                </span>
               </summary>
               <div class="duo-fridge-grid">${notes.map(noteCard).join('') || `<p class="duo-muted">${isZh ? '冰箱上还没有便签，在下面写一张吧。' : 'No notes yet.'}</p>`}</div>
               <div class="duo-fridge-compose">
@@ -1483,7 +1487,10 @@ export default {
             </div>
 
             <details class="duo-card duo-details" data-role="recent-log"${logOpen ? ' open' : ''}>
-              <summary class="duo-summary-row"><span>${isZh ? '最近联机对话' : 'Recent Duo Messages'}</span><span class="duo-tag">${(snap?.recentMessages || []).length}</span></summary>
+              <summary class="duo-summary-row" aria-expanded="${logOpen ? 'true' : 'false'}">
+                <span>${isZh ? '最近联机对话' : 'Recent Duo Messages'} <span class="duo-tag">${(snap?.recentMessages || []).length}</span></span>
+                <span class="duo-summary-end">${disclosureCue()}</span>
+              </summary>
               <ul class="duo-list">
                 ${(snap?.recentMessages || []).slice(0, 8).map((m) => `
                   <li>
@@ -1496,7 +1503,13 @@ export default {
             </details>
 
             <details class="duo-card duo-details" data-role="feedback-panel"${feedbackOpen ? ' open' : ''}>
-              <summary class="duo-summary-row"><span>${isZh ? '问题反馈、建议与交流群' : 'Feedback, Suggestions & Community'}</span><span class="duo-summary-preview">${isZh ? '诊断 · 建议 · QQ 群 · 邮箱' : 'Diagnostics · Email'}</span></summary>
+              <summary class="duo-summary-row" aria-expanded="${feedbackOpen ? 'true' : 'false'}">
+                <span>${isZh ? '问题反馈、建议与交流群' : 'Feedback, Suggestions & Community'}</span>
+                <span class="duo-summary-end">
+                  <span class="duo-summary-preview">${isZh ? '诊断 · 建议 · QQ 群 · 邮箱' : 'Diagnostics · Email'}</span>
+                  ${disclosureCue()}
+                </span>
+              </summary>
               <div class="duo-details-body">
                 <p class="duo-section-desc">${isZh
                   ? '遇到联机故障、连麦失灵或有新玩法建议时，先复制脱敏诊断或建议模板，再发到 QQ 交流群或反馈邮箱。'
@@ -1768,12 +1781,33 @@ export default {
           }
         }
         root.addEventListener('toggle', (e) => {
-          const role = e.target?.getAttribute?.('data-role');
-          if (role === 'fridge-wall') fridgeOpen = Boolean(e.target.open);
-          else if (role === 'feedback-panel') feedbackOpen = Boolean(e.target.open);
-          else if (role === 'recent-log') logOpen = Boolean(e.target.open);
-          else if (e.target instanceof doc.defaultView.HTMLDetailsElement && e.target.classList?.contains?.('duo-details')) logOpen = Boolean(e.target.open);
+          const target = e.target;
+          const role = target?.getAttribute?.('data-role');
+          if (role === 'fridge-wall') fridgeOpen = Boolean(target.open);
+          else if (role === 'feedback-panel') feedbackOpen = Boolean(target.open);
+          else if (role === 'recent-log') logOpen = Boolean(target.open);
+          else if (target instanceof doc.defaultView.HTMLDetailsElement && target.classList?.contains?.('duo-details')) logOpen = Boolean(target.open);
+          if (role === 'fridge-wall' || role === 'feedback-panel' || role === 'recent-log') {
+            const kids = target?.children || [];
+            for (const kid of kids) {
+              if (String(kid?.tagName || '').toUpperCase() === 'SUMMARY' && typeof kid.setAttribute === 'function') {
+                kid.setAttribute('aria-expanded', target.open ? 'true' : 'false');
+                break;
+              }
+            }
+          }
         }, { capture: true, signal: ctx.signal });
+
+        root.addEventListener('mousedown', (e) => {
+          if (ctx.signal.aborted || e.button !== 0) return;
+          const btn = e.target?.closest?.('button[data-action="chat-target"]');
+          if (!btn || btn.disabled) return;
+          const activeEl = doc.activeElement;
+          if (activeEl && activeEl.getAttribute?.('data-role') === 'chat-input' && root.contains(activeEl)) {
+            // 鼠标点选收件胶囊时不抢走输入框焦点，保留光标与选区；键盘 Tab / Enter 不受影响
+            e.preventDefault?.();
+          }
+        }, { signal: ctx.signal });
 
         root.addEventListener('input', (e) => {
           const role = e.target?.getAttribute?.('data-role');
@@ -1836,9 +1870,9 @@ export default {
             help.close();
             return;
           }
-          // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
+          // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示，收件切换不触发双次重绘丢焦点
           const isLightAction = action === 'copy-invite-code' || action === 'copy-diag' || action === 'copy-suggest' || action === 'copy-qq' || action === 'copy-email'
-            || action === 'toggle-drawer' || action === 'toggle-gov-drawer' || action === 'icebreaker' || action === 'notice-dismiss' || action === 'chat-jump-new';
+            || action === 'toggle-drawer' || action === 'toggle-gov-drawer' || action === 'chat-target' || action === 'icebreaker' || action === 'notice-dismiss' || action === 'chat-jump-new';
           if (!isLightAction) {
             if (actionBusy) return;
             actionBusy = true;
