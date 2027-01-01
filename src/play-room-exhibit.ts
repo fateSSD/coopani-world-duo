@@ -766,8 +766,8 @@ export class RoomExhibitStore {
       updatedAtMs: nowMs,
     });
     item.contentRev += 1;
-    // 若该物品尚未核准发布，改签立即令该物品在当前预览下的待签槽位失效；旧已发布快照保持不变。
-    if (rec.preview && !isItemCurrentlyDisplayed(item, rec.published)) {
+    // 改签无条件令当前预览对应槽位标 stale（与 Hub B5 fcf7c27 对齐），旧已发布快照保持不变绝不泄漏新文案。
+    if (rec.preview) {
       rec.preview = {
         ...rec.preview,
         slots: rec.preview.slots.map((slot) => (slot.itemId === itemId ? { ...slot, stale: true } : slot)),
@@ -1110,6 +1110,12 @@ export class RoomExhibitStore {
     const pubItem = rec.published.items.find((entry) => entry.itemId === item.itemId);
     if (pubItem) pubItem.allowedGuestPetIds = [...nextApproved];
     rec.published.updatedAtMs = nowMs;
+    // 与 Hub B5 fcf7c27 对齐：放行外客后递增 shareRev，便于并发冲突检测。
+    rec.shareState = {
+      ...rec.shareState,
+      shareRev: rec.shareState.shareRev + 1,
+      updatedAtMs: nowMs,
+    };
     recordHistory(rec, 'approve_share_guests', actorPetId, nowMs, item.itemId, guests.join(','));
     return this.mutationResult(rec);
   }

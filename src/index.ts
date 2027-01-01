@@ -19,6 +19,27 @@ export {
   type CloudHubAuthRecord,
 } from './cloud-client.ts';
 export {
+  assertNoExhibitSideEffects,
+  canonicalExhibitErrorCode,
+  mapExhibitHubError,
+  PLAY_EXHIBIT_ACTIONS,
+  PLAY_EXHIBIT_ERROR_CODE_ALIASES,
+  PLAY_EXHIBIT_ERROR_ZH,
+  PLAY_EXHIBIT_TERMINAL_STATUSES,
+  PlayExhibitHubClient,
+  PlayExhibitHubError,
+  toDuoGuestView,
+  type ExhibitItemRecord,
+  type ExhibitNormalizedLabel,
+  type ExhibitParticipantView,
+  type ExhibitPreviewSlotView,
+  type ExhibitPublishedItemView,
+  type ExhibitThemeProposalView,
+  type PlayExhibitAction,
+  type PlayExhibitErrorPayload,
+  type PlayExhibitView,
+} from './play-exhibit-hub-client.ts';
+export {
   advanceSaveFloorDurable,
   batchCoopReceiptsForUpload,
   buildPreauthKey,

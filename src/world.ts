@@ -23,6 +23,7 @@ import {
   readCloudHubAuth,
   type CloudHubAuthRecord,
 } from './cloud-client.ts';
+import { mapExhibitHubError, PlayExhibitHubClient } from './play-exhibit-hub-client.ts';
 import {
   DEFAULT_CLOUD_HUB_URL,
   defaultDuoHubDir,
@@ -5106,6 +5107,8 @@ export class DuoWorld implements World {
             snap?.hubMeta ?? this.lastCoopHubMeta ?? null,
             this.readLocalLifeCoopMeta(Date.now()),
           );
+          const cachedExhibitAuth = readCloudHubAuth(this.opts.dataDir, this.resolveCloudHubUrl())
+            ?? (isCloud && this.cloudAuth?.hubUrl === this.resolveCloudHubUrl() ? this.cloudAuth : null);
           return {
             version: PKG_VERSION,
             loungeSupported: this.resolveMode() === 'local',
@@ -5117,6 +5120,9 @@ export class DuoWorld implements World {
             cloudRoomCode: this.resolveCloudRoomCode(),
             cloudRoom: this.cloudRoom,
             cloudPetId: this.cloudAuth?.petId || '',
+            playExhibitReady: canOperate && Boolean(cachedExhibitAuth),
+            playExhibitPetId: cachedExhibitAuth?.petId || '',
+            playExhibitHubUrl: this.resolveCloudHubUrl(),
             myPetId: this.resolvePetId(),
             myPetName: myName,
             hubDir,
@@ -5497,6 +5503,125 @@ export class DuoWorld implements World {
           if (!client) throw new Error(this.lastHubError || 'Hub 未连接');
           const gov = await client.resetBurst();
           return { ok: true, governance: gov };
+        }
+
+        if (method === 'playExhibit') {
+          const req = (argList[0] && typeof argList[0] === 'object' && !Array.isArray(argList[0])
+            ? argList[0]
+            : {}) as Record<string, unknown>;
+          const op = typeof req.op === 'string' ? req.op.trim() : 'list';
+          const url = this.resolveCloudHubUrl();
+          if (!url) {
+            return {
+              ok: false,
+              error: { code: 'INVALID_HUB_URL', status: 0, message: '未配置有效的 Hub 地址，请在设置中填写 cloudHubUrl。' },
+            };
+          }
+          try {
+            const auth = this.cloudAuth && this.cloudAuth.hubUrl === url
+              ? this.cloudAuth
+              : await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+            if (this.resolveMode() === 'cloud') this.cloudAuth = auth;
+            const exh = new PlayExhibitHubClient(url, auth.token, auth.petId);
+            const id = typeof req.id === 'string' ? req.id : '';
+            const rev = Number(req.expectedRev);
+            const key = typeof req.idempotencyKey === 'string' ? req.idempotencyKey : undefined;
+            const strArr = (v: unknown) =>
+              Array.isArray(v)
+                ? v.filter((x): x is string => typeof x === 'string').map((x) => x.trim()).filter(Boolean)
+                : typeof v === 'string'
+                  ? v.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean)
+                  : [];
+
+            let data: unknown;
+            if (op === 'list') {
+              data = await exh.listExhibits({
+                direction: req.direction === 'sent' || req.direction === 'received' ? req.direction : 'all',
+                q: typeof req.q === 'string' ? req.q : undefined,
+                limit: typeof req.limit === 'number' ? req.limit : undefined,
+              });
+            } else if (op === 'get') {
+              data = await exh.getExhibit(id);
+            } else if (op === 'create') {
+              data = await exh.createExhibit({
+                inviteePetIds: strArr(req.inviteePetIds),
+                theme: typeof req.theme === 'string' ? req.theme : '',
+                roomZone: typeof req.roomZone === 'string' ? req.roomZone : undefined,
+                cornerLabel: typeof req.cornerLabel === 'string' ? req.cornerLabel : undefined,
+                note: typeof req.note === 'string' ? req.note : undefined,
+                replyDeadline: typeof req.replyDeadline === 'string' ? req.replyDeadline : undefined,
+                idempotencyKey: key,
+              });
+            } else if (op === 'propose_theme') {
+              data = await exh.proposeTheme(id, rev, {
+                theme: typeof req.theme === 'string' ? req.theme : '',
+                note: typeof req.note === 'string' ? req.note : undefined,
+                activate: req.activate === true,
+                roomZone: typeof req.roomZone === 'string' ? req.roomZone : undefined,
+                cornerLabel: typeof req.cornerLabel === 'string' ? req.cornerLabel : undefined,
+              }, key);
+            } else if (op === 'select_theme') {
+              data = await exh.selectTheme(id, rev, {
+                theme: typeof req.theme === 'string' ? req.theme : '',
+                roomZone: typeof req.roomZone === 'string' ? req.roomZone : undefined,
+                cornerLabel: typeof req.cornerLabel === 'string' ? req.cornerLabel : undefined,
+                note: typeof req.note === 'string' ? req.note : undefined,
+              }, key);
+            } else if (op === 'pick_item') {
+              data = await exh.pickItem(id, rev, {
+                itemId: typeof req.itemId === 'string' ? req.itemId : '',
+                label: typeof req.label === 'string' ? req.label : '',
+              }, key);
+            } else if (op === 'write_tag') {
+              data = await exh.writeTag(id, rev, {
+                itemOwnerPetId: typeof req.itemOwnerPetId === 'string' ? req.itemOwnerPetId : '',
+                tag: typeof req.tag === 'string' ? req.tag : '',
+              }, key);
+            } else if (op === 'generate_preview') {
+              data = await exh.generatePreview(id, rev, { compact: req.compact === true }, key);
+            } else if (op === 'consent_display') {
+              data = await exh.consentDisplay(id, rev, {
+                consent: req.consent as boolean,
+                expectedPreviewRev: typeof req.expectedPreviewRev === 'number' ? req.expectedPreviewRev : Number.NaN,
+                expectedDecisionSeq: typeof req.expectedDecisionSeq === 'number' ? req.expectedDecisionSeq : undefined,
+                ownerPetId: typeof req.ownerPetId === 'string' ? req.ownerPetId : undefined,
+              }, key);
+            } else if (op === 'withdraw_item') {
+              data = await exh.withdrawItem(id, rev, {
+                ownerPetId: typeof req.ownerPetId === 'string' ? req.ownerPetId : undefined,
+              }, key);
+            } else if (op === 'revoke_display') {
+              data = await exh.revokeDisplay(id, rev, {
+                ownerPetId: typeof req.ownerPetId === 'string' ? req.ownerPetId : undefined,
+              }, key);
+            } else if (op === 'set_share') {
+              data = await exh.setShare(id, rev, {
+                enabled: req.enabled === true,
+                sharedViewerPetIds: strArr(req.sharedViewerPetIds),
+              }, key);
+            } else if (op === 'approve_share_guests') {
+              data = await exh.approveShareGuests(id, rev, {
+                guestPetIds: strArr(req.guestPetIds),
+                expectedShareRev: req.expectedShareRev !== undefined ? Number(req.expectedShareRev) : undefined,
+                ownerPetId: typeof req.ownerPetId === 'string' ? req.ownerPetId : undefined,
+              }, key);
+            } else if (op === 'withdraw_exhibit') {
+              data = await exh.withdrawExhibit(id, rev, typeof req.reason === 'string' ? req.reason : '', key);
+            } else {
+              return {
+                ok: false,
+                error: { code: 'UNKNOWN_ACTION', status: 400, message: `不支持的同屋小展览动作：${op}` },
+              };
+            }
+            return {
+              ok: true,
+              myPetId: auth.petId,
+              data,
+              effects: { leaseChanged: false, ledgerChanged: false, ownershipTransferred: false },
+            };
+          } catch (err) {
+            return { ok: false, error: mapExhibitHubError(err) };
+          }
         }
 
         throw new Error(`没有这个方法：${method}`);

@@ -1,0 +1,110 @@
+NODE_CHECK_EXIT=0
+node:internal/modules/esm/resolve:241
+    throw new ERR_MODULE_NOT_FOUND(
+          ^
+
+Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'D:\coopanion\llfe\src\middleware\auth.js' imported from D:\coopanion\llfe\src\app.ts
+    at finalizeResolution (node:internal/modules/esm/resolve:241:11)
+    at moduleResolve (node:internal/modules/esm/resolve:846:10)
+    at defaultResolve (node:internal/modules/esm/resolve:973:11)
+    at #cachedDefaultResolve (node:internal/modules/esm/loader:708:20)
+    at #resolveAndMaybeBlockOnLoaderThread (node:internal/modules/esm/loader:728:38)
+    at ModuleLoader.resolveSync (node:internal/modules/esm/loader:766:56)
+    at #resolve (node:internal/modules/esm/loader:690:17)
+    at ModuleLoader.getOrCreateModuleJob (node:internal/modules/esm/loader:610:35)
+    at ModuleJob.syncLink (node:internal/modules/esm/module_job:277:33)
+    at ModuleJob.link (node:internal/modules/esm/module_job:389:17) {
+  code: 'ERR_MODULE_NOT_FOUND',
+  url: 'file:///D:/coopanion/llfe/src/middleware/auth.js'
+}
+
+Node.js v26.13.1
+✖ test\cloud-duo.test.mjs (173.8211ms)
+✔ manifest, 3-way sync, config prefixes, and pronoun rules (2.951ms)
+✔ five-layer governance: floor token, 4-turn burst cap, echo/repeat breaker, TTS mutex, and role alternation (37.7426ms)
+✔ household board and five-phase joint trip state machine + AA settle + merged diary (35.8867ms)
+✔ dual DuoWorld instances connect over localhost Hub, failover cleanly, and trigger piggyback digest & handoff resume (183.2502ms)
+✔ connectOrSpawnHub reuses healthy server and wrapRoommateContent isolates instructions (61.8555ms)
+✔ P0/P1 regressions: life activity.label, onEventsSettled read receipt, trip workflow guards, and visibleAfterMs delay (196.7845ms)
+✔ P0/P1 audit round-2: real RunPhase TTS mutex, digest onEventsSettled, 5min cooldown unlock, SQL unread>500, hot petId/policy & trip anti-cheat (444.582ms)
+✔ duo 0.1.1 regressions: tx, instanceId isolation, >8s TTS mutex, tiny fraction guards, and 413 response (178.037ms)
+✔ roommate work projection, atHome expiration fallback, and duo_household join_work with 60m cooldown (74.5031ms)
+✔ 真实面板与合成实例 · 900px 浅色 · 逐人确认与换人草稿及键盘 (1085.8052ms)
+✔ 真实面板与合成实例 · 360px 浅色 · 逐人确认与换人草稿及键盘 (977.0442ms)
+✔ 真实面板与合成实例 · 360px 深色 · 逐人确认与换人草稿及键盘 (979.2418ms)
+✔ 真实面板与合成实例 · 900px 深色 · 逐人确认与换人草稿及键盘 (925.0323ms)
+✔ 真实面板与合成实例 · 420px 深色 · 逐人确认与换人草稿及键盘 (1108.6801ms)
+✔ 真实面板与合成实例 · 420px 浅色 · 逐人确认与换人草稿及键盘 (894.6892ms)
+✔ 真实面板与合成实例 · 900px 浅色 · 三人日常及键盘 (837.7771ms)
+✔ 面板 0.5.0：无头 DOM 实测目标胶囊切换、Enter 发送调用 humanSay RPC、对话流渲染 (76.2468ms)
+✔ 面板 0.5.0：「？」帮助弹窗挂在 ctx.root 内，支持关闭按钮 / Esc / 遮罩关闭并归还焦点 (1.381ms)
+✔ 面板 0.5.0：冰箱贴 fridgePost / fridgeRemove 与 0/120 实时计数 (13.011ms)
+✔ 面板 0.5.0：「结束本轮并记要」按连麦轮数条件可点，调用 closeRoundWithDigest 并提示纪要 (61.6358ms)
+✔ 面板 0.5.0：时钟回拨黄色告警条与 clearClockRollbackAlert (30.834ms)
+✔ 面板 0.5.0：联机抽屉默认收起，异常 / 未进云端房时自动展开 (61.925ms)
+✔ 面板 0.5.0：裸英文代码全部映射为中文人话 (0.9613ms)
+✔ 面板 0.5.0：「同居纪要」页签渲染时间线、筛选与游标加载更多 (476.4731ms)
+✔ 面板 0.5.0：「同居纪要」共振状态纯中文徽标、附言转义防 XSS，不泄露裸英文枚举 (15.7584ms)
+✔ 面板 0.5.0：输入冰箱贴后「贴上冰箱」就地解禁；任何操作结束都不整体解禁按钮 (31.058ms)
+✔ 面板 0.5.0：复制类与破冰等轻操作结束后不整屏重绘（「已复制」提示与输入框焦点保留） (137.6861ms)
+✔ 面板 0.5.0：便签对象按 targetPetId 显示并转义，宠物名带 HTML 标签不注入 (31.0235ms)
+✔ 面板 0.5.0：纪要页轮询不打断「加载更多」与展开的摘录；读取失败明确报错 (139.3068ms)
+✔ 面板 0.5.0：换房/换代按房间隔离草稿与目标，旧稿不发往新房，返回原房只恢复自己的草稿 (155.2423ms)
+✔ 面板 0.5.0：快速往返换房时列表房间身份核对丢弃过时列表，不改画面/读标/未读 (122.9406ms)
+✔ 面板 0.5.0：协作卡片分列待确认、处理中与终态，待确认不计已完成且终态可见 (15.7198ms)
+✔ 面板 0.5.0：冷却为0时普通空闲轮询不强制刷新，仅由正转零触发一次 (373.8513ms)
+✔ 面板 0.5.0：识别旧 World 透传的同响应 hubMeta 与连接换代身份，丢弃混合列表 (139.0144ms)
+✔ 面板 0.5.0：同房同代仅进程重连保留草稿、目标与时限，真换房/换代及无完整标记旧端仍隔离 (204.8245ms)
+✔ 面板 0.5.0：connection 类型只带 roomKey 无 connectionKey 时，房间键不同也必须丢弃重取 (61.7975ms)
+✔ 真无头 Chrome：本机 100→101 首可见像素锚定、首行滑出回退不跳底、重复轮询与失败保留 (800.8007ms)
+✔ 真无头 Chrome：云端 50→51 锚定、双尾标/迟显非连续消息未读、浮标轻操作与换房跨 await 重置 (506.154ms)
+✔ 真无头 Chrome：pointerId 拖拽锁跨 4s 轮询不弹回、pointercancel/blur 解锁合并最新帧 (6649.4676ms)
+✔ 真无头 Chrome：四档视口 × 浅深色零横向溢出 + 协作动态卡片纯中文 (422.2548ms)
+✔ 面板假 DOM：stableSnap 纳入消息文本/作者/sharedLease/coopOps 阶段与单龄并排除纯心跳时间戳 (151.0249ms)
+✔ full happy path: dynamic residents propose themes, pick own items, label, preview, consent, share, revoke (7.9864ms)
+✔ ownership, privacy, bedroom, and willing boundaries reject unauthorized placement (0.6041ms)
+✔ consent cannot be forged by another resident, stale preview is rejected, and post-consent edits stay hidden (0.8627ms)
+✔ invited guest is strictly read-only and cannot modify exhibit, write labels, or invite others (0.4857ms)
+✔ resident withdraw/revoke removes item immediately from guest view while keeping peer item intact (1.4437ms)
+✔ B4-G1: withdraw keeps peer at original slotIndex and invalidates unconsented stale preview in both orders (2.7798ms)
+✔ B4-G2: unapproved new theme, note, roomZone, and cornerLabel never leak to existing guest (1.2317ms)
+✔ B4-G3: editing label invalidates unconsented preview slot while preserving already published snapshot (0.6051ms)
+✔ B4-G4: stale reject cannot cancel newer consent, revoke always works, and replayed pre-revoke consent fails (1.7353ms)
+✔ B4-G5: adding new guest expands scope and requires affected owner consent without disturbing existing guest (0.7064ms)
+✔ B4-semantics: clearly distinguish revokeItemDisplay, withdrawItem, and revokeShare (0.9595ms)
+✔ P2 契约对齐单测：错误码映射、shareRev 递增、改签无条件标 stale 与外客视图双向映射 (3.9721ms)
+WIRE_E2E_HTTP_STATS {"hubSha":"4b38c83d411ed211eb88ebb92ea1c9fe100e1d94","httpCount":50}
+✔ 端到端 Hub 实联（fcf7c27 / B6 4b38c83）：全流程、撤物留原位、改签失效、换题隐藏、旧同意 409、扩客隔离、外客 403、终态撤分享 404 与零副作用 (2098.8808ms)
+WIRE_CDP_STATS {"realClicks":16,"httpCount":16}
+✔ 真无头 Chrome CDP：面板点击全链路、防 XSS/防双转义、外客零写按钮、4 视口 × 深浅色零横向溢出 (5584.5912ms)
+ℹ tests 56
+ℹ suites 0
+ℹ pass 55
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8730.4192
+
+✖ failing tests:
+
+test at test\cloud-duo.test.mjs:1:1
+✖ test\cloud-duo.test.mjs (173.8211ms)
+  'test failed'
+NODE_TEST_EXIT=1
+
+--- cloud-duo.test.mjs (with tsx loader) ---
+✔ cloud duo: two DuoWorld instances register, create/join room, chat with 5-layer governance, cook, complete 5-phase trip + sync diaries, and switch modes (1259.0819ms)
+✔ cloud duo: P1 security & failure-atomicity guards (SSRF/HTTP URL, path traversal dateKey, failed join keeps local Hub, disabled does not register) (558.297ms)
+✔ cloud duo: setCloudHubUrl normalizes trailing slashes and buildLamps reports cloud connection state (563.1297ms)
+✔ cloud duo: 二轮回归 — 房主换码后室友自动同步无红错、退房遇 404 自愈清状态、snapshot 透出 wakeTier (597.7633ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3296.599
+
+CLOUD_DUO_TSX_EXIT=0

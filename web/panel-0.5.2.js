@@ -306,6 +306,7 @@ export default {
         const { doc, isZh, root, help, t, copied } = createPanelShell(ctx);
 
         const showLounge = mountLounge(ctx, root);
+        const showExhibit = mountExhibit(ctx, root);
         let state = null;
         let lastKey = '';
         let errorMsg = '';
@@ -1477,6 +1478,7 @@ export default {
               const next = await ctx.invoke('snapshot', []);
               if (ctx.signal.aborted || seq !== refreshSeq) return;
               showLounge(next);
+              showExhibit(next);
               if (next.modeError || next.mode === 'lounge' || next.pairPaused) {
                 chatFeed = [];
                 feedEl = null;
@@ -2399,5 +2401,499 @@ function mountLounge(ctx, pair) {
     if (state.modeError) box.textContent = state.modeError;
     else if (scope) void load();
     else if (!box.hidden) box.textContent = state.mode === 'cloud' ? '云端仅支持双人房。本机客厅需要新版和同一系统账户。' : state.loungeSupported ? '新住户先选「仅本机客厅」再启用多宠同居。' : '当前版本不支持本机客厅，请先更新。';
+  };
+}
+
+const EXHIBIT_STATUS_ZH = {
+  pending: '筹备中',
+  negotiating: '协商中',
+  confirmed: '已确认',
+  in_progress: '进行中',
+  completed: '已完成',
+  withdrawn: '已撤回',
+  cancelled: '已取消',
+  declined: '已婉拒',
+  expired: '已过期',
+};
+const EXHIBIT_TERMINAL = new Set(['withdrawn', 'cancelled', 'declined', 'expired', 'completed']);
+
+// 同屋小展览（12）独立兄弟挂载：避免改动主渲染与 sunlit/airy 样式分支产生冲突。
+function mountExhibit(ctx, pair) {
+  if (typeof ctx.root.insertBefore !== 'function' || typeof ctx.root.appendChild !== 'function') return () => {};
+  const doc = ctx.root.ownerDocument;
+  const box = doc.createElement('section');
+  box.className = 'duo-root duo-exhibit';
+  box.setAttribute('data-card', 'room-exhibit');
+  ctx.root.appendChild(box);
+  box.hidden = true;
+
+  let hostState = null;
+  let expanded = false;
+  let loading = false;
+  let busy = false;
+  let loadedOnce = false;
+  let myPetId = '';
+  let items = [];
+  let active = null;
+  let feedback = '';
+  let feedbackErr = false;
+  let endArmed = false;
+
+  const drafts = {
+    lookupId: '',
+    newInvitees: '',
+    newTheme: '',
+    newZone: '客厅',
+    newCorner: '',
+    newNote: '',
+    themeTitle: '',
+    themeZone: '',
+    themeCorner: '',
+    themeNote: '',
+    pickItemId: '',
+    pickLabel: '',
+    shareGuests: '',
+    tags: {},
+  };
+
+  const setMsg = (isErr, msg) => {
+    feedbackErr = isErr;
+    feedback = msg || '';
+  };
+
+  const parseIds = (raw) => [...new Set(String(raw || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean))];
+  const roleName = (v, petId) => {
+    const hit = (v?.participants || []).find((p) => p.petId === petId);
+    return hit?.displayName || petId;
+  };
+  const statusZh = (s) => EXHIBIT_STATUS_ZH[s] || s || '筹备中';
+
+  async function rpc(payload) {
+    const res = await ctx.invoke('playExhibit', [payload]);
+    if (!res || res.ok !== true) {
+      const err = res?.error || {};
+      const msg = err.message || '同屋小展览请求失败，请稍后重试。';
+      const code = err.code ? `（${err.code}）` : '';
+      const e = new Error(`${msg}${code}`);
+      e.code = err.code || '';
+      throw e;
+    }
+    if (res.myPetId) myPetId = res.myPetId;
+    return res.data;
+  }
+
+  async function loadList(quiet = false) {
+    if (loading || ctx.signal.aborted) return;
+    loading = true;
+    if (!quiet) paint();
+    try {
+      const data = await rpc({ op: 'list' });
+      if (ctx.signal.aborted) return;
+      items = Array.isArray(data?.activities) ? data.activities : [];
+      loadedOnce = true;
+      if (!quiet) setMsg(false, '');
+    } catch (err) {
+      if (ctx.signal.aborted) return;
+      setMsg(true, err?.message || String(err));
+    } finally {
+      loading = false;
+      if (!ctx.signal.aborted) paint();
+    }
+  }
+
+  async function openExhibit(idOrCode, quiet = false) {
+    const target = String(idOrCode || '').trim();
+    if (!target || ctx.signal.aborted) return;
+    loading = true;
+    if (!quiet) paint();
+    try {
+      const data = await rpc({ op: 'get', id: target });
+      if (ctx.signal.aborted) return;
+      active = data;
+      drafts.lookupId = target;
+      endArmed = false;
+      if (data.viewerRole === 'resident') {
+        drafts.shareGuests = (data.sharedViewerPetIds || []).join(', ');
+      }
+      if (!quiet) setMsg(false, '');
+    } catch (err) {
+      if (ctx.signal.aborted) return;
+      setMsg(true, err?.message || String(err));
+    } finally {
+      loading = false;
+      if (!ctx.signal.aborted) paint();
+    }
+  }
+
+  async function mutate(payload, okMsg) {
+    if (busy || ctx.signal.aborted) return;
+    busy = true;
+    paint();
+    try {
+      const data = await rpc(payload);
+      if (ctx.signal.aborted) return;
+      active = data;
+      endArmed = false;
+      if (data?.viewerRole === 'resident') {
+        drafts.shareGuests = (data.sharedViewerPetIds || []).join(', ');
+        const idx = items.findIndex((it) => it.id === data.id);
+        if (idx >= 0) items[idx] = data;
+        else items = [data, ...items];
+      }
+      if (payload.op === 'create') {
+        drafts.newTheme = '';
+        drafts.newCorner = '';
+        drafts.newNote = '';
+      } else if (payload.op === 'propose_theme' || payload.op === 'select_theme') {
+        drafts.themeTitle = '';
+        drafts.themeNote = '';
+      } else if (payload.op === 'pick_item') {
+        drafts.pickItemId = '';
+        drafts.pickLabel = '';
+      } else if (payload.op === 'write_tag' && payload.itemOwnerPetId) {
+        drafts.tags[payload.itemOwnerPetId] = '';
+      }
+      setMsg(false, okMsg);
+    } catch (err) {
+      if (ctx.signal.aborted) return;
+      setMsg(true, err?.message || String(err));
+    } finally {
+      busy = false;
+      if (!ctx.signal.aborted) paint();
+    }
+  }
+
+  function renderGuest(v) {
+    const pub = Array.isArray(v.displayedItems) ? v.displayedItems : [];
+    const hasVisible = pub.length > 0;
+    return `
+      <div class="duo-exhibit-bar">
+        <span class="duo-tag duo-exhibit-badge-ok">只读已发布展页</span>
+        <span class="duo-tag">${esc(statusZh(v.status))}</span>
+        <span class="duo-tag">编号 ${esc(v.code || v.id)}</span>
+        <span class="duo-tag">不改租约 · 不动账本 · 不转归属</span>
+      </div>
+      ${hasVisible ? `
+        <div class="duo-exhibit-block" data-exhibit-role="guest-header">
+          <strong>${esc(v.theme || '未命名主题')}</strong>
+          <p class="duo-muted">展区：${esc(v.roomZone || '公共展示角')}${v.cornerLabel ? ` · ${esc(v.cornerLabel)}` : ''}</p>
+        </div>
+        <div class="duo-exhibit-list" data-exhibit-role="guest-items">
+          ${pub.map((it) => {
+            const titleText = it.title || it.label || it.itemId;
+            const tagText = it.tag || (Array.isArray(it.labels) && it.labels.length ? it.labels.map((l) => l.text).filter(Boolean).join(' / ') : '');
+            return `
+            <article class="duo-exhibit-item" data-exhibit-guest-item="${esc(it.itemId)}">
+              <div class="duo-exhibit-item-head">
+                <strong>${esc(titleText)}</strong>
+                <span class="duo-tag">槽位 #${esc(it.slotIndex)}</span>
+                <span class="duo-tag">归原主所有</span>
+              </div>
+              <p class="duo-muted">物品编号：${esc(it.itemId)} · 物主：${esc(it.ownerPetId)}</p>
+              ${tagText ? `<p class="duo-exhibit-tag-text">展签：${esc(tagText)}</p>` : '<p class="duo-muted">暂无展签</p>'}
+            </article>`;
+          }).join('')}
+        </div>
+      ` : '<p class="duo-muted" data-exhibit-role="guest-empty">暂无对你开放的已发布展品。</p>'}
+      <div class="duo-exhibit-row">
+        <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="refresh-active"${loading || busy ? ' disabled' : ''}>刷新展页</button>
+        <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="back-list"${loading || busy ? ' disabled' : ''}>返回列表</button>
+      </div>
+    `;
+  }
+
+  function renderResident(v) {
+    const dis = loading || busy ? ' disabled' : '';
+    const isTerminal = EXHIBIT_TERMINAL.has(v.status);
+    const selfId = myPetId || hostState?.playExhibitPetId || '';
+    const slots = v.preview?.slots || {};
+    const entries = Object.values(v.items || {}).sort((a, b) => Number(a.slotIndex) - Number(b.slotIndex));
+    const invited = Array.isArray(v.sharedViewerPetIds) ? v.sharedViewerPetIds : [];
+    const myItem = selfId ? v.items?.[selfId] : null;
+    const mySlot = selfId ? slots[selfId] : null;
+    const pubList = Array.isArray(v.published?.items) ? v.published.items : [];
+    const proposals = Array.isArray(v.themeProposals) ? v.themeProposals : [];
+
+    return `
+      <div class="duo-exhibit-bar">
+        <span class="duo-tag">${esc(statusZh(v.status))}</span>
+        <span class="duo-tag">编号 ${esc(v.code || v.id)}</span>
+        <span class="duo-tag">版本 v${esc(v.rev)}</span>
+        <span class="duo-tag">预览 r${esc(v.previewRev)}</span>
+        <span class="duo-tag">分享 r${esc(v.shareRev)}</span>
+        <span class="duo-tag">不改租约 · 不动账本 · 不转归属</span>
+      </div>
+      <div class="duo-exhibit-block">
+        <strong>${esc(v.theme || '未定主题')}</strong>
+        <p class="duo-muted">展区：${esc(v.roomZone || '公共展示角')}${v.cornerLabel ? ` · ${esc(v.cornerLabel)}` : ''}${v.note ? ` · ${esc(v.note)}` : ''}</p>
+        <p class="duo-muted">同住成员：${(v.participants || []).map((p) => esc(`${p.displayName || p.petId}${p.petId === selfId ? '（我）' : ''}`)).join('、') || '无'}</p>
+      </div>
+
+      ${!isTerminal ? `
+        <div class="duo-exhibit-block">
+          <div class="duo-exhibit-sub">主题提议与切换（切换会清空旧已发布快照）</div>
+          <div class="duo-exhibit-row">
+            <input type="text" class="duo-input" data-exhibit-field="themeTitle" value="${esc(drafts.themeTitle)}" placeholder="主题标题" maxlength="60"${dis} />
+            <input type="text" class="duo-input" data-exhibit-field="themeZone" value="${esc(drafts.themeZone)}" placeholder="公共展区（如客厅）" maxlength="40"${dis} />
+            <input type="text" class="duo-input" data-exhibit-field="themeCorner" value="${esc(drafts.themeCorner)}" placeholder="展示角落" maxlength="40"${dis} />
+          </div>
+          <div class="duo-exhibit-row">
+            <input type="text" class="duo-input" data-exhibit-field="themeNote" value="${esc(drafts.themeNote)}" placeholder="主题备注（可选）" maxlength="200"${dis} />
+            <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="propose-theme"${dis}>提议主题</button>
+            <button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="select-theme"${dis}>切换主题</button>
+          </div>
+          ${proposals.length ? `<p class="duo-muted">提案记录：${proposals.map((p) => esc(`${roleName(v, p.proposedByPetId)}「${p.theme}」`)).join(' / ')}</p>` : ''}
+        </div>
+
+        <div class="duo-exhibit-block">
+          <div class="duo-exhibit-sub">摆放本人拥有物（严禁代挑或占卧室）</div>
+          <div class="duo-exhibit-row">
+            <input type="text" class="duo-input" data-exhibit-field="pickItemId" value="${esc(drafts.pickItemId)}" placeholder="物品编号（如 cup-1）" maxlength="60"${dis} />
+            <input type="text" class="duo-input" data-exhibit-field="pickLabel" value="${esc(drafts.pickLabel)}" placeholder="物品名称" maxlength="80"${dis} />
+            <button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="pick-item"${dis}>摆本人展品</button>
+          </div>
+        </div>
+      ` : '<p class="duo-muted">展览已进入终态，其余编辑已关闭；下方仍可随时撤回外客分享。</p>'}
+
+      <div class="duo-exhibit-block">
+        <div class="duo-exhibit-sub">
+          参展物品与展签（${entries.length} 件 · 已发布 ${pubList.length} 件）
+          ${!isTerminal ? `
+            <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="gen-preview"${dis}>生成预览</button>
+            <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="gen-preview-compact"${dis}>紧凑预览</button>
+          ` : ''}
+        </div>
+        ${entries.length ? `<div class="duo-exhibit-list">
+          ${entries.map((it) => {
+            const isMine = it.ownerPetId === selfId;
+            const slot = slots[it.ownerPetId];
+            const isStale = Boolean(slot?.stale);
+            const tagDraft = drafts.tags[it.ownerPetId] ?? '';
+            const unapprovedGuests = isMine && it.state === 'displayed'
+              ? invited.filter((g) => !(it.approvedGuestPetIds || []).includes(g))
+              : [];
+            return `
+              <article class="duo-exhibit-item" data-exhibit-owner="${esc(it.ownerPetId)}" data-exhibit-item="${esc(it.itemId)}">
+                <div class="duo-exhibit-item-head">
+                  <strong>${esc(it.label || it.itemId)}</strong>
+                  <span class="duo-tag">${esc(roleName(v, it.ownerPetId))}${isMine ? '（我）' : ''}</span>
+                  <span class="duo-tag">槽位 #${esc(it.slotIndex)}</span>
+                  <span class="duo-tag">内容 r${esc(it.contentRev)}</span>
+                  <span class="duo-tag">序号 #${esc(it.decisionSeq)}</span>
+                  <span class="duo-tag${it.state === 'displayed' ? ' duo-exhibit-badge-ok' : ''}">${it.state === 'displayed' ? '展示中' : '待确认'}</span>
+                  ${isStale ? '<span class="duo-tag duo-exhibit-badge-warn">预览已失效</span>' : ''}
+                </div>
+                <p class="duo-muted">编号：${esc(it.itemId)} · 归原主所有 · 已授权外客：${(it.approvedGuestPetIds || []).length ? (it.approvedGuestPetIds || []).map(esc).join('、') : '无'}</p>
+                <p class="duo-exhibit-tag-text">展签：${it.tag ? esc(it.tag) : '暂无'}</p>
+                ${!isTerminal ? `
+                  <div class="duo-exhibit-row">
+                    <input type="text" class="duo-input" data-exhibit-tag-owner="${esc(it.ownerPetId)}" value="${esc(tagDraft)}" placeholder="写或改展签（改签须重生成预览）" maxlength="120"${dis} />
+                    <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="write-tag" data-owner="${esc(it.ownerPetId)}"${dis}>写展签</button>
+                  </div>
+                  ${isMine ? `
+                    <div class="duo-exhibit-row">
+                      <button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="consent-display"${dis}>同意展示</button>
+                      <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="revoke-display"${dis}>撤展</button>
+                      <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="withdraw-item"${dis}>撤物</button>
+                    </div>
+                    ${unapprovedGuests.length ? `
+                      <div class="duo-exhibit-row">
+                        <span class="duo-muted">待你放行查看：</span>
+                        ${unapprovedGuests.map((g) => `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="approve-guest" data-guest="${esc(g)}"${dis}>放行 ${esc(g)}</button>`).join('')}
+                      </div>
+                    ` : ''}
+                  ` : ''}
+                ` : ''}
+              </article>
+            `;
+          }).join('')}
+        </div>` : '<p class="duo-muted">还没有室友放入展品。</p>'}
+        ${myItem && mySlot?.stale && !isTerminal ? '<p class="duo-muted">提示：本人槽位已失效，须先点击「生成预览」再「同意展示」。</p>' : ''}
+      </div>
+
+      <div class="duo-exhibit-block" data-exhibit-role="share-box">
+        <div class="duo-exhibit-sub">外客只读分享与撤权（终态下撤分享仍生效）</div>
+        ${!isTerminal ? `
+          <div class="duo-exhibit-row">
+            <input type="text" class="duo-input" data-exhibit-field="shareGuests" value="${esc(drafts.shareGuests)}" placeholder="受邀外客 petId（逗号分隔）"${dis} />
+            <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="set-share"${dis}>更新分享</button>
+          </div>
+        ` : ''}
+        <div class="duo-exhibit-row">
+          ${invited.length ? invited.map((g) => `
+            <span class="duo-tag duo-exhibit-guest-chip">${esc(g)} <button type="button" class="duo-exhibit-chip-x" data-exhibit-action="drop-guest" data-guest="${esc(g)}" aria-label="撤回 ${esc(g)} 分享"${dis}>撤</button></span>
+          `).join('') : '<span class="duo-muted">当前未向任何外客分享。</span>'}
+          ${v.shareEnabled || invited.length ? `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="revoke-all-share"${dis}>全部撤分享</button>` : ''}
+        </div>
+      </div>
+
+      <div class="duo-exhibit-row duo-exhibit-footer">
+        <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="refresh-active"${dis}>刷新展页</button>
+        <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="back-list"${dis}>返回列表</button>
+        ${!isTerminal ? (endArmed
+          ? `<button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="end-confirm"${dis}>确认结束展览</button>
+             <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="end-cancel"${dis}>取消</button>`
+          : `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="end-arm"${dis}>结束展览</button>`) : ''}
+      </div>
+    `;
+  }
+
+  function paint() {
+    if (ctx.signal.aborted || box.hidden) return;
+    const focused = doc.activeElement;
+    const fField = focused?.getAttribute?.('data-exhibit-field') || '';
+    const fTagOwner = focused?.getAttribute?.('data-exhibit-tag-owner') || '';
+    const selStart = typeof focused?.selectionStart === 'number' ? focused.selectionStart : null;
+    const dis = loading || busy ? ' disabled' : '';
+    const ready = Boolean(hostState?.playExhibitReady);
+    const hint = active
+      ? (active.readOnly ? '只读展页' : statusZh(active.status))
+      : loadedOnce ? `${items.length} 场` : ready ? '已接入 · 展开查看' : '按需连接 Hub';
+
+    const listHtml = `
+      <div class="duo-exhibit-block">
+        <div class="duo-exhibit-row">
+          <input type="text" class="duo-input" data-exhibit-field="lookupId" value="${esc(drafts.lookupId)}" placeholder="按展览编号/口令打开（外客只读可用）"${dis} />
+          <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="open-lookup"${dis}>打开</button>
+          <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="refresh-list"${dis}>刷新列表</button>
+        </div>
+        ${items.length ? `<div class="duo-exhibit-list">
+          ${items.map((it) => `
+            <div class="duo-exhibit-row duo-exhibit-summary-row">
+              <strong>${esc(it.theme || '未命名展览')}</strong>
+              <span class="duo-tag">${esc(statusZh(it.status))}</span>
+              <span class="duo-tag">${esc(it.code || it.id)}</span>
+              <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-exhibit-action="open-item" data-id="${esc(it.id)}"${dis}>进入</button>
+            </div>
+          `).join('')}
+        </div>` : `<p class="duo-muted">${loading ? '正在读取展览…' : '暂无同屋小展览记录。'}</p>`}
+      </div>
+      <div class="duo-exhibit-block">
+        <div class="duo-exhibit-sub">发起新展览（默认仅同住可见）</div>
+        <div class="duo-exhibit-row">
+          <input type="text" class="duo-input" data-exhibit-field="newInvitees" value="${esc(drafts.newInvitees)}" placeholder="室友 petId（逗号分隔）"${dis} />
+          <input type="text" class="duo-input" data-exhibit-field="newTheme" value="${esc(drafts.newTheme)}" placeholder="本周主题" maxlength="60"${dis} />
+        </div>
+        <div class="duo-exhibit-row">
+          <input type="text" class="duo-input" data-exhibit-field="newZone" value="${esc(drafts.newZone)}" placeholder="公共展区（如客厅）" maxlength="40"${dis} />
+          <input type="text" class="duo-input" data-exhibit-field="newCorner" value="${esc(drafts.newCorner)}" placeholder="角落（可选）" maxlength="40"${dis} />
+          <button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="create"${dis}>发起展览</button>
+        </div>
+      </div>
+    `;
+
+    box.innerHTML = `<details class="duo-card duo-exhibit-card" data-exhibit-root${expanded ? ' open' : ''}>
+      <summary class="duo-exhibit-summary"><strong>同屋小展览</strong> <span class="duo-tag">${esc(hint)}</span></summary>
+      ${feedback ? `<p class="duo-feedback${feedbackErr ? ' is-err' : ' is-ok'}" role="status" data-exhibit-role="feedback">${esc(feedback)}</p>` : ''}
+      ${active ? (active.viewerRole === 'guest' ? renderGuest(active) : renderResident(active)) : listHtml}
+    </details>`;
+
+    let nextFocus = null;
+    if (fField) nextFocus = box.querySelector(`[data-exhibit-field="${fField}"]`);
+    else if (fTagOwner) nextFocus = box.querySelector(`[data-exhibit-tag-owner="${fTagOwner}"]`);
+    if (nextFocus && typeof nextFocus.focus === 'function') {
+      nextFocus.focus({ preventScroll: true });
+      if (selStart !== null && typeof nextFocus.setSelectionRange === 'function') {
+        try { nextFocus.setSelectionRange(selStart, selStart); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  box.addEventListener('toggle', (e) => {
+    const det = e.target;
+    if (!det?.hasAttribute?.('data-exhibit-root')) return;
+    expanded = Boolean(det.open);
+    if (expanded && !loadedOnce && !active && hostState?.playExhibitReady) {
+      void loadList(true);
+    }
+  }, { capture: true, signal: ctx.signal });
+
+  box.addEventListener('input', (e) => {
+    const field = e.target?.getAttribute?.('data-exhibit-field');
+    if (field && field in drafts) {
+      drafts[field] = String(e.target.value || '');
+      return;
+    }
+    const tagOwner = e.target?.getAttribute?.('data-exhibit-tag-owner');
+    if (tagOwner) drafts.tags[tagOwner] = String(e.target.value || '');
+  }, { signal: ctx.signal });
+
+  box.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('[data-exhibit-action]');
+    if (!btn || busy) return;
+    const action = btn.getAttribute('data-exhibit-action');
+    if (action === 'refresh-list') { void loadList(false); return; }
+    if (action === 'open-lookup') { void openExhibit(drafts.lookupId, false); return; }
+    if (action === 'open-item') { void openExhibit(btn.getAttribute('data-id'), false); return; }
+    if (action === 'refresh-active' && active) { void openExhibit(active.id, false); return; }
+    if (action === 'back-list') { active = null; endArmed = false; setMsg(false, ''); paint(); return; }
+    if (action === 'create') {
+      void mutate({
+        op: 'create',
+        inviteePetIds: parseIds(drafts.newInvitees),
+        theme: drafts.newTheme,
+        roomZone: drafts.newZone,
+        cornerLabel: drafts.newCorner,
+        note: drafts.newNote,
+      }, '已发起同屋小展览。');
+      return;
+    }
+    if (!active || active.viewerRole !== 'resident') return;
+    if (action === 'propose-theme') {
+      void mutate({ op: 'propose_theme', id: active.id, expectedRev: active.rev, theme: drafts.themeTitle, note: drafts.themeNote }, '已提交主题提案。');
+    } else if (action === 'select-theme') {
+      void mutate({ op: 'select_theme', id: active.id, expectedRev: active.rev, theme: drafts.themeTitle, roomZone: drafts.themeZone, cornerLabel: drafts.themeCorner, note: drafts.themeNote }, '已切换主题，旧已发布快照已清空。');
+    } else if (action === 'pick-item') {
+      void mutate({ op: 'pick_item', id: active.id, expectedRev: active.rev, itemId: drafts.pickItemId, label: drafts.pickLabel }, '已摆放本人展品，请生成预览后再同意展示。');
+    } else if (action === 'write-tag') {
+      const owner = btn.getAttribute('data-owner') || '';
+      void mutate({ op: 'write_tag', id: active.id, expectedRev: active.rev, itemOwnerPetId: owner, tag: drafts.tags[owner] || '' }, '展签已更新，请重新生成预览后再同意。');
+    } else if (action === 'gen-preview') {
+      void mutate({ op: 'generate_preview', id: active.id, expectedRev: active.rev }, '已生成最新预览。');
+    } else if (action === 'gen-preview-compact') {
+      void mutate({ op: 'generate_preview', id: active.id, expectedRev: active.rev, compact: true }, '已紧凑重排并生成新预览。');
+    } else if (action === 'consent-display') {
+      const selfId = myPetId || hostState?.playExhibitPetId || '';
+      const mine = selfId ? active.items?.[selfId] : null;
+      void mutate({
+        op: 'consent_display',
+        id: active.id,
+        expectedRev: active.rev,
+        consent: true,
+        expectedPreviewRev: active.previewRev,
+        expectedDecisionSeq: mine?.decisionSeq,
+      }, '已同意展示本人展品。');
+    } else if (action === 'revoke-display') {
+      void mutate({ op: 'revoke_display', id: active.id, expectedRev: active.rev }, '已撤展（保留本地物品记录，外客不再可见）。');
+    } else if (action === 'withdraw-item') {
+      void mutate({ op: 'withdraw_item', id: active.id, expectedRev: active.rev }, '已撤物（其余展品保留原槽位）。');
+    } else if (action === 'set-share') {
+      const ids = parseIds(drafts.shareGuests);
+      void mutate({ op: 'set_share', id: active.id, expectedRev: active.rev, enabled: ids.length > 0, sharedViewerPetIds: ids }, ids.length ? '已更新分享名单（其他物主展品须本人另行放行）。' : '已全部撤回分享。');
+    } else if (action === 'drop-guest') {
+      const drop = btn.getAttribute('data-guest') || '';
+      const next = (active.sharedViewerPetIds || []).filter((g) => g !== drop);
+      void mutate({ op: 'set_share', id: active.id, expectedRev: active.rev, enabled: next.length > 0, sharedViewerPetIds: next }, `已撤回 ${drop} 的分享权限。`);
+    } else if (action === 'revoke-all-share') {
+      void mutate({ op: 'set_share', id: active.id, expectedRev: active.rev, enabled: false, sharedViewerPetIds: [] }, '已撤回全部外客分享。');
+    } else if (action === 'approve-guest') {
+      const guest = btn.getAttribute('data-guest') || '';
+      void mutate({ op: 'approve_share_guests', id: active.id, expectedRev: active.rev, guestPetIds: [guest], expectedShareRev: active.shareRev }, `已放行 ${guest} 查看本人展品。`);
+    } else if (action === 'end-arm') {
+      endArmed = true; paint();
+    } else if (action === 'end-cancel') {
+      endArmed = false; paint();
+    } else if (action === 'end-confirm') {
+      void mutate({ op: 'withdraw_exhibit', id: active.id, expectedRev: active.rev, reason: '面板结束展览' }, '已结束展览，撤分享仍可随时执行。');
+    }
+  }, { signal: ctx.signal });
+
+  return (state) => {
+    hostState = state;
+    const hide = !state || !state.enabled || Boolean(state.modeError) || state.mode === 'lounge' || Boolean(state.pairPaused);
+    box.hidden = hide;
+    if (hide) return;
+    if (!loadedOnce && expanded && state.playExhibitReady) void loadList(true);
+    else if (!busy && !loading && (!active || !box.querySelector('input:focus'))) paint();
   };
 }
