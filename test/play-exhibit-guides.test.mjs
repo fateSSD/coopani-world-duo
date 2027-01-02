@@ -178,9 +178,13 @@ test('D1/D2 静态与文案卫生：helpTopics 9 键含 exhibit、中英 1:1、�
   const zhFg = h.featureGuideHtml(true, 'local');
   const enFg = h.featureGuideHtml(false, 'local');
   const zhFgLounge = h.featureGuideHtml(true, 'lounge');
+  const zhFgDisabled = h.featureGuideHtml(true, 'local', false);
+  const enFgDisabled = h.featureGuideHtml(false, 'local', false);
   assert.ok(zhFg.includes('对桌宠怎么说') && zhFg.includes('去哪看') && zhFg.includes('仅本机客厅'));
   assert.ok(enFg.includes('What to say') && enFg.includes('Where to find it') && enFg.includes('Local lounge only'));
   assert.ok(zhFgLounge.includes('data-action="feature-guide-go-exhibit" disabled'));
+  assert.ok(zhFgDisabled.includes('data-action="feature-guide-go-exhibit" disabled') && zhFgDisabled.includes('未启用'));
+  assert.ok(enFgDisabled.includes('data-action="feature-guide-go-exhibit" disabled') && enFgDisabled.includes('disabled'));
 
   for (const [name, text] of [
     ['zh.exhibit', zhTopics.exhibit.html],
@@ -188,6 +192,8 @@ test('D1/D2 静态与文案卫生：helpTopics 9 键含 exhibit、中英 1:1、�
     ['zh.featureGuide', zhFg],
     ['en.featureGuide', enFg],
     ['zh.featureGuide.lounge', zhFgLounge],
+    ['zh.featureGuide.disabled', zhFgDisabled],
+    ['en.featureGuide.disabled', enFgDisabled],
   ]) {
     assert.ok(!/\bshe\b|\bher\b|她/i.test(text), `${name} 含阴性代词`);
     assert.ok(!text.includes('主人'), `${name} 含禁词「主人」`);
@@ -292,7 +298,7 @@ test('D1/D2 真无头 Chrome CDP：✨ 新玩法红点/消红点/挂 .duo-root/�
   const route = '/' + randomUUID() + '/';
   const ver = pkg.version;
 
-  const html = (lang, xssMode) => `<!doctype html><html lang="${lang}" data-color-mode="light"><meta charset="utf-8">
+  const html = (lang, xssMode, modeKind = 'local', enabled = true) => `<!doctype html><html lang="${lang}" data-color-mode="light"><meta charset="utf-8">
 <style>
   :root { --ink:#182635; --ink-soft:#4a6072; --paper:#fafafa; --sheet:#fff; --sheet-2:#f0f4f7; --line:#c8d4dd; --line-2:#b6c4cf; --accent:#19665e; --on-accent:#fff; --ok:#1f7a4c; --warn:#9a6700; --danger:#b42318; }
   :root[data-color-mode="dark"] { color-scheme:dark; --ink:#ecf0f3; --ink-soft:#bdcbd1; --paper:#101921; --sheet:#192833; --sheet-2:#203441; --line:#49606e; --line-2:#5f7887; --accent:#83dcc8; --on-accent:#101921; --ok:#5bd49a; --warn:#f3c46b; --danger:#ff8f85; }
@@ -311,15 +317,18 @@ Element.prototype.scrollIntoView = function(...args) {
 };
 const root = document.querySelector('main');
 const state = {
-  enabled: true,
+  enabled: ${JSON.stringify(enabled)},
   version: ${JSON.stringify(xssMode ? '0.5.2" A & B <img src=x onerror="window.__xss=1">' : ver)},
-  mode: 'local',
+  mode: ${JSON.stringify(modeKind === 'error' ? null : modeKind)},
+  modeError: ${JSON.stringify(modeKind === 'error' ? '联机模式无效，已暂停连接。' : '')},
+  pairPaused: ${JSON.stringify(modeKind === 'paused')},
+  hubError: ${JSON.stringify(modeKind === 'paused' ? '双人房已暂停。' : '')},
   wakeTier: 'full',
   myPetId: 'peta',
   myPetName: ${JSON.stringify(xssMode ? 'A & B "测试" <img src=x onerror="window.__xss=1">' : '小银鱼')},
   playExhibitReady: false,
   playExhibitPetId: 'peta',
-  loungeSupported: false,
+  loungeSupported: ${JSON.stringify(modeKind === 'lounge')},
   snapshot: {
     pets: [{ petId: 'peta', petName: '小银鱼', updatedAtMs: Date.now(), wakeTier: 'full' }],
     governance: { burstTurns: 0, maxBurstTurns: 4, dailyCounts: {}, dailyChatCap: 40, cooldownUntilMs: 0 },
@@ -329,13 +338,15 @@ const state = {
     latestDigestId: 0,
   },
 };
+window.__setStatePatch = (patch) => Object.assign(state, patch);
 const invoke = async (method, args) => {
   window.__rpcCalls.push(method);
   if (method === 'snapshot') return structuredClone(state);
   if (method === 'humanFeed') return { items: [] };
+  if (method === 'lounge') return { state: 'none', me: 'seat-a', key: 'l1', members: [], messages: [], unread: 0 };
   throw new Error('unexpected RPC: ' + method);
 };
-panel.panels.main.mount({ root, language: ${JSON.stringify(lang)}, signal: new AbortController().signal, invoke, interval(fn) { window.__poll = fn; } });
+panel.panels.main.mount({ root, language: ${JSON.stringify(lang)}, signal: new AbortController().signal, invoke, interval(fn, ms) { if (ms === 4000) window.__poll = fn; } });
 </script></body></html>`;
 
   const server = createServer((req, res) => {
@@ -343,7 +354,12 @@ panel.panels.main.mount({ root, language: ${JSON.stringify(lang)}, signal: new A
     if (u.pathname === route + 'panel.js') { res.setHeader('content-type', 'text/javascript; charset=utf-8'); res.end(PANEL_JS); return; }
     if (u.pathname === route + 'view') {
       res.setHeader('content-type', 'text/html; charset=utf-8');
-      res.end(html(u.searchParams.get('lang') || 'zh', u.searchParams.get('xss') === '1'));
+      res.end(html(
+        u.searchParams.get('lang') || 'zh',
+        u.searchParams.get('xss') === '1',
+        u.searchParams.get('mode') || 'local',
+        u.searchParams.get('enabled') !== '0',
+      ));
       return;
     }
     res.writeHead(404);
@@ -488,7 +504,7 @@ panel.panels.main.mount({ root, language: ${JSON.stringify(lang)}, signal: new A
   await waitFor(`document.querySelector('[data-action="feature-guide"]')`, '刷新后按钮');
   assert.equal(await browser.eval(`Boolean(document.querySelector('[data-role="feature-guide-dot"]'))`), false, '已读版本刷新后不挂红点');
 
-  // 英文模式 1:1
+  // 英文模式 1:1（含 P2-2：<details data-exhibit-guide> 渲染英文标题与 helpTopics(false).exhibit.html）
   await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=en` });
   await waitFor(`document.querySelector('[data-action="feature-guide"]')`, '英文按钮');
   await browser.eval(`document.querySelector('[data-action="feature-guide"]').click()`);
@@ -500,6 +516,141 @@ panel.panels.main.mount({ root, language: ${JSON.stringify(lang)}, signal: new A
   assert.ok(enInfo.btn.includes("What's New"));
   assert.ok(enInfo.text.includes('12 · Shared Room Exhibit') && enInfo.text.includes('01–10') && enInfo.text.includes('07 / 10 / 11'));
   assert.ok(!/\bshe\b|\bher\b|她/i.test(enInfo.text));
+  await browser.eval(`document.querySelector('[data-action="feature-guide-go-exhibit"]').click()`);
+  const enGuide = await browser.eval(`({
+    exhibitOpen: Boolean(document.querySelector('[data-exhibit-root]')?.open),
+    guideOpen: Boolean(document.querySelector('[data-exhibit-guide]')?.open),
+    summary: document.querySelector('[data-exhibit-guide] > summary')?.textContent || '',
+    body: document.querySelector('.duo-exhibit-guide-body')?.textContent || '',
+  })`);
+  assert.equal(enGuide.exhibitOpen, true);
+  assert.equal(enGuide.guideOpen, true);
+  assert.equal(enGuide.summary, 'How to play · 7 rules');
+  assert.ok(enGuide.body.includes('Public rooms only') && enGuide.body.includes('Simulated Fish Life') && enGuide.body.includes('01–10'));
+  assert.ok(!/[\u4e00-\u9fff]/.test(enGuide.summary + enGuide.body), '英文攻略条不应残留中文');
+
+  // P1-1：lounge-only 模式提供可见 ✨ 新玩法 入口、诚实不混接、零新 RPC、小展览卡隐藏、四档+360/420/900 零溢出
+  await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=zh&mode=lounge` });
+  await waitFor(`document.querySelector('.duo-lounge [data-action="feature-guide"]')`, 'lounge 新玩法按钮');
+  await browser.eval(`localStorage.removeItem('duo.featureGuideSeenVer')`);
+  await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=zh&mode=lounge` });
+  await waitFor(`document.querySelector('.duo-lounge [data-action="feature-guide"]')`, 'lounge 未读按钮');
+  const loungeMount = await browser.eval(`({
+    rpcs: [...new Set(window.__rpcCalls)].sort(),
+    btnCount: document.querySelectorAll('[data-action="feature-guide"]').length,
+    hasDot: Boolean(document.querySelector('.duo-lounge [data-role="feature-guide-dot"]')),
+    exhibitHidden: Boolean(document.querySelector('[data-card="room-exhibit"]')?.hidden),
+    roomOpen: Boolean(document.querySelector('.duo-lounge [data-room]')?.open),
+  })`);
+  assert.deepEqual(loungeMount.rpcs, ['lounge', 'snapshot'], 'lounge-only 挂载严禁新增 RPC');
+  assert.equal(loungeMount.btnCount, 1);
+  assert.equal(loungeMount.hasDot, true);
+  assert.equal(loungeMount.exhibitHidden, true);
+  assert.equal(loungeMount.roomOpen, true);
+
+  const checkLoungeViewports = async (stage) => {
+    for (const width of [1280, 900, 640, 420, 380, 360]) {
+      await browser.cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: width <= 640 });
+      for (const dark of [false, true]) {
+        await browser.eval(`document.documentElement.setAttribute('data-color-mode', ${JSON.stringify(dark ? 'dark' : 'light')})`);
+        const m = await browser.eval(`(() => {
+          const sw = document.documentElement.scrollWidth;
+          const iw = window.innerWidth;
+          let maxRight = 0;
+          for (const el of document.querySelectorAll('.duo-lounge *')) {
+            const r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.right > maxRight) maxRight = r.right;
+          }
+          return { sw, iw, maxRight };
+        })()`);
+        assert.ok(m.sw <= m.iw, `${stage} ${width}px ${dark ? '深' : '浅'} 横向溢出: sw=${m.sw} iw=${m.iw}`);
+        assert.ok(m.maxRight <= m.iw + 1, `${stage} ${width}px ${dark ? '深' : '浅'} 子元素越界: right=${m.maxRight} iw=${m.iw}`);
+      }
+    }
+    await browser.cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  };
+  await checkLoungeViewports('lounge-默认态');
+
+  await browser.eval(`document.querySelector('.duo-lounge [data-action="feature-guide"]').click()`);
+  await waitFor(`document.querySelector('.duo-lounge [data-feature-guide="1"]')`, 'lounge 新玩法弹窗');
+  const loungeOpen = await browser.eval(`(() => {
+    const dlg = document.querySelector('.duo-lounge [data-feature-guide="1"]');
+    const inner = dlg.querySelector('[role="dialog"]');
+    const go = inner.querySelector('[data-action="feature-guide-go-exhibit"]');
+    return {
+      inLoungeRoot: Boolean(dlg.parentElement?.classList?.contains('duo-lounge')),
+      bodyTags: [...document.body.children].map((el) => el.tagName),
+      roomStillOpen: Boolean(document.querySelector('.duo-lounge [data-room]')?.open),
+      hasDot: Boolean(document.querySelector('.duo-lounge [data-role="feature-guide-dot"]')),
+      seenVer: localStorage.getItem('duo.featureGuideSeenVer'),
+      goDisabled: Boolean(go?.disabled),
+      text: inner.textContent || '',
+    };
+  })()`);
+  assert.equal(loungeOpen.inLoungeRoot, true);
+  assert.deepEqual(loungeOpen.bodyTags, ['MAIN', 'SCRIPT']);
+  assert.equal(loungeOpen.roomStillOpen, true, '点击客厅标题栏新玩法按钮不得折叠客厅卡');
+  assert.equal(loungeOpen.hasDot, false);
+  assert.equal(loungeOpen.seenVer, ver);
+  assert.equal(loungeOpen.goDisabled, true);
+  assert.ok(loungeOpen.text.includes('当前为仅本机客厅，不混接云端展览'));
+
+  await checkLoungeViewports('lounge-新玩法弹窗态');
+
+  await browser.eval(`document.querySelector('.duo-lounge [data-action="feature-guide-close"]').click()`);
+  assert.deepEqual(
+    await browser.eval(`({ open: Boolean(document.querySelector('[data-feature-guide="1"]')), focusAct: document.activeElement?.getAttribute?.('data-action') })`),
+    { open: false, focusAct: 'feature-guide' },
+  );
+  await browser.eval(`document.querySelector('.duo-lounge [data-action="feature-guide"]').click(); document.querySelector('.duo-lounge [data-feature-guide="1"]').dispatchEvent(new MouseEvent('click', { bubbles: true }));`);
+  assert.deepEqual(
+    await browser.eval(`({ open: Boolean(document.querySelector('[data-feature-guide="1"]')), focusAct: document.activeElement?.getAttribute?.('data-action') })`),
+    { open: false, focusAct: 'feature-guide' },
+  );
+  await browser.eval(`document.querySelector('.duo-lounge [data-action="feature-guide"]').click(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));`);
+  assert.deepEqual(
+    await browser.eval(`({ open: Boolean(document.querySelector('[data-feature-guide="1"]')), focusAct: document.activeElement?.getAttribute?.('data-action') })`),
+    { open: false, focusAct: 'feature-guide' },
+  );
+
+  // P2-1：enabled=false 下禁用跳转按钮并提示原因，且合成点击也不丢焦点至 BODY；modeError / pairPaused 同步关闭弹窗并隐藏小展览卡
+  await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=zh&mode=local&enabled=0` });
+  await waitFor(`document.querySelector('[data-action="feature-guide"]')`, 'disabled 新玩法按钮');
+  await browser.eval(`document.querySelector('[data-action="feature-guide"]').click()`);
+  await waitFor(`document.querySelector('[data-feature-guide="1"]')`, 'disabled 新玩法弹窗');
+  const disInfo = await browser.eval(`(() => {
+    const dlg = document.querySelector('[data-feature-guide="1"]');
+    const go = dlg.querySelector('[data-action="feature-guide-go-exhibit"]');
+    const before = {
+      goDisabled: Boolean(go?.disabled),
+      exhHidden: Boolean(document.querySelector('[data-card="room-exhibit"]')?.hidden),
+      text: dlg.textContent || '',
+    };
+    go.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    return {
+      ...before,
+      dlgOpenAfter: Boolean(document.querySelector('[data-feature-guide="1"]')),
+      exhHiddenAfter: Boolean(document.querySelector('[data-card="room-exhibit"]')?.hidden),
+      activeTag: document.activeElement?.tagName,
+      activeAction: document.activeElement?.getAttribute?.('data-action'),
+    };
+  })()`);
+  assert.equal(disInfo.goDisabled, true);
+  assert.equal(disInfo.exhHidden, true);
+  assert.ok(disInfo.text.includes('当前扩展未启用或双人房已暂停'));
+  assert.equal(disInfo.dlgOpenAfter, false);
+  assert.equal(disInfo.exhHiddenAfter, true);
+  assert.notEqual(disInfo.activeTag, 'BODY', '不可用态关闭弹窗绝不得把焦点丢回 BODY');
+  assert.equal(disInfo.activeAction, 'feature-guide');
+
+  // pairPaused / modeError 动态切入：关闭已开弹窗并保持小展览卡隐藏
+  await browser.eval(`document.querySelector('[data-action="feature-guide"]').click(); window.__setStatePatch({ pairPaused: true, hubError: '双人房已暂停。' }); window.__poll();`);
+  await waitFor(`!document.querySelector('[data-feature-guide="1"]')`, 'pairPaused 关窗');
+  assert.equal(await browser.eval(`Boolean(document.querySelector('[data-card="room-exhibit"]')?.hidden)`), true);
+
+  await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=zh&mode=error` });
+  await waitFor(`document.querySelector('.duo-lounge')?.textContent?.includes('联机模式无效')`, 'modeError 文案');
+  assert.equal(await browser.eval(`Boolean(document.querySelector('[data-card="room-exhibit"]')?.hidden)`), true);
 
   // XSS 与防双重转义探针
   await browser.cdp.send('Page.navigate', { url: `${baseUrl}?lang=zh&xss=1` });

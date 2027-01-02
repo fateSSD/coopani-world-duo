@@ -288,9 +288,17 @@ function writeFeatureGuideSeenVer(doc, ver) {
   }
 }
 
-function featureGuideHtml(isZh, mode) {
+function featureGuideButtonHtml(isZh, unread) {
+  return `<button type="button" class="duo-btn duo-btn-ghost duo-btn-xs duo-whatsnew-btn" data-action="feature-guide" aria-haspopup="dialog" aria-label="${esc(isZh ? '新玩法指南' : "What's New guide")}">${isZh ? '✨ 新玩法' : "✨ What's New"}${unread ? `<span class="duo-dot" data-role="feature-guide-dot" aria-label="${isZh ? '有新内容' : 'Unread'}"></span>` : ''}</button>`;
+}
+
+function featureGuideHtml(isZh, mode, canOpenExhibit = mode !== 'lounge') {
   const isLounge = mode === 'lounge';
+  const disabled = isLounge || !canOpenExhibit;
   if (isZh) {
+    const reason = isLounge
+      ? '当前为仅本机客厅，不混接云端展览。'
+      : '当前扩展未启用或双人房已暂停，暂不可展开同屋小展览。';
     return `<section class="duo-fg-section">
       <strong>12 · 同屋小展览</strong>
       <ul>
@@ -303,8 +311,8 @@ function featureGuideHtml(isZh, mode) {
       </ul>
       <p class="duo-fg-prompt"><strong>对桌宠怎么说：</strong>「要不要在客厅办个本周小展览？主题你先提议，展品各自从自己鱼生可展示物里挑，改完展签重预览再各自同意展示。」</p>
       <div class="duo-fg-actions">
-        <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${isLounge ? ' disabled' : ''}>去哪看：展开同屋小展览</button>
-        ${isLounge ? '<span class="duo-muted">当前为仅本机客厅，不混接云端展览。</span>' : ''}
+        <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${disabled ? ' disabled' : ''}>去哪看：展开同屋小展览</button>
+        ${disabled ? `<span class="duo-muted">${reason}</span>` : ''}
       </div>
     </section>
     <section class="duo-fg-section">
@@ -312,6 +320,9 @@ function featureGuideHtml(isZh, mode) {
       <p class="duo-fg-note">玩法 01–10 在《模拟鱼生》；07 / 10 / 11 在《环游世界》；12「同屋小展览」在《多宠同居》本机双人房或云端房间开放。</p>
     </section>`;
   }
+  const reasonEn = isLounge
+    ? 'Local lounge only stays isolated and never mixes with cloud exhibits.'
+    : 'The extension is disabled or the pair room is paused; Shared Room Exhibit is unavailable right now.';
   return `<section class="duo-fg-section">
     <strong>12 · Shared Room Exhibit</strong>
     <ul>
@@ -324,8 +335,8 @@ function featureGuideHtml(isZh, mode) {
     </ul>
     <p class="duo-fg-prompt"><strong>What to say:</strong> "Let's host a small living-room exhibit this week. Propose a theme first; each of us picks from our own Simulated Fish Life exhibitable items, regenerates the preview after editing tags, and consents separately."</p>
     <div class="duo-fg-actions">
-      <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${isLounge ? ' disabled' : ''}>Where to find it: Open exhibit</button>
-      ${isLounge ? '<span class="duo-muted">Local lounge only stays isolated and never mixes with cloud exhibits.</span>' : ''}
+      <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${disabled ? ' disabled' : ''}>Where to find it: Open exhibit</button>
+      ${disabled ? `<span class="duo-muted">${reasonEn}</span>` : ''}
     </div>
   </section>
   <section class="duo-fg-section">
@@ -338,7 +349,7 @@ function featureGuideHtml(isZh, mode) {
 function createFeatureGuide(root, doc, isZh) {
   let host = null;
   let trigger = null;
-  function open(btn, ver, mode) {
+  function open(btn, ver, mode, canOpenExhibit = mode !== 'lounge') {
     close(true);
     trigger = btn || null;
     host = doc.createElement('div');
@@ -350,7 +361,7 @@ function createFeatureGuide(root, doc, isZh) {
         <span class="duo-card-heading"><strong>${esc(title)}</strong>${ver ? `<span class="duo-ver">v${esc(ver)}</span>` : ''}</span>
         <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="feature-guide-close">${isZh ? '关闭' : 'Close'}</button>
       </div>
-      <div class="duo-help-body">${featureGuideHtml(isZh, mode)}</div>
+      <div class="duo-help-body">${featureGuideHtml(isZh, mode, canOpenExhibit)}</div>
     </div>`;
     root.appendChild(host);
     host.querySelector?.('[data-action="feature-guide-close"]')?.focus?.();
@@ -1221,7 +1232,7 @@ export default {
               </div>
               <div class="duo-title-wrap">
                 <span class="duo-pill duo-pill-${hubBadgeTone}">${esc(hubBadgeText)}</span>
-                <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs duo-whatsnew-btn" data-action="feature-guide" aria-haspopup="dialog" aria-label="${esc(isZh ? '新玩法指南' : "What's New guide")}">${isZh ? '✨ 新玩法' : "✨ What's New"}${featureGuideUnread ? `<span class="duo-dot" data-role="feature-guide-dot" aria-label="${isZh ? '有新内容' : 'Unread'}"></span>` : ''}</button>
+                ${featureGuideButtonHtml(isZh, featureGuideUnread)}
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="toggle-drawer" aria-expanded="${drawerShown ? 'true' : 'false'}">${isZh ? '联机设置' : 'Connection'} ${drawerShown ? '▴' : '▾'}</button>
               </div>
             </header>
@@ -1807,7 +1818,8 @@ export default {
               if (typeof dot.remove === 'function') dot.remove();
               else dot.parentNode?.removeChild?.(dot);
             }
-            featureGuide.open(btn, ver, state?.mode || 'local');
+            const canOpenExhibit = Boolean(state?.enabled !== false && state?.mode !== 'lounge' && !state?.modeError && !state?.pairPaused);
+            featureGuide.open(btn, ver, state?.mode || 'local', canOpenExhibit);
             return;
           }
           if (action === 'feature-guide-close') {
@@ -1815,8 +1827,8 @@ export default {
             return;
           }
           if (action === 'feature-guide-go-exhibit') {
-            featureGuide.close(true);
-            showExhibit.openAndScroll?.();
+            const opened = Boolean(showExhibit.openAndScroll?.());
+            featureGuide.close(opened);
             return;
           }
           // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
@@ -2323,10 +2335,13 @@ function loungeNames(view) {
 function mountLounge(ctx, pair) {
   if (typeof ctx.root.insertBefore !== 'function') return () => {};
   const doc = ctx.root.ownerDocument;
+  const isZh = !ctx.language || String(ctx.language).startsWith('zh');
   const box = doc.createElement('section');
   box.className = 'duo-root duo-lounge';
   ctx.root.insertBefore(box, pair);
   box.hidden = true;
+  const loungeFeatureGuide = createFeatureGuide(box, doc, isZh);
+  let loungeGuideSeenVer = readFeatureGuideSeenVer(doc);
   let view = null;
   let scope = '';
   let code = '';
@@ -2380,8 +2395,10 @@ function mountLounge(ctx, pair) {
       </li>`;
     }).join('');
     const notice = `<span role="status" data-lounge="notice">${esc(feedback)}</span>`;
+    const guideVer = String(version || '');
+    const guideUnread = Boolean(guideVer && loungeGuideSeenVer !== guideVer);
     box.innerHTML = `<details class="duo-card" data-room ${expanded ? 'open' : ''}>
-      <summary><strong>${title}</strong> <span class="duo-tag">${hint}</span>${only && version ? ` <small class="duo-muted">v${esc(version)}</small>` : ''}</summary>
+      <summary><strong>${title}</strong> <span class="duo-tag">${hint}</span>${only && version ? ` <small class="duo-muted">v${esc(version)}</small>` : ''}${only ? ` ${featureGuideButtonHtml(isZh, guideUnread)}` : ''}</summary>
       <details data-guide ${helpOpen ? 'open' : ''}><summary>怎么用 · 谁能看见</summary>
         <p>原两位保留本机双人房。新住户先选「仅本机客厅」再启用。各端需更新至同一新版，同一系统账户最多三位。合租与结伴旅行继续限原双人房。云端仅限两位，不支持客厅。</p>
         <p>回退旧版前先退出客厅，新住户还需停用扩展，避免旧版误入双人房。</p>
@@ -2448,6 +2465,7 @@ function mountLounge(ctx, pair) {
       q(focused).focus({ preventScroll: true });
       if (typeof selection === 'number') q(focused).setSelectionRange(selection, selection);
     }
+    loungeFeatureGuide.reattach();
   }
 
   async function load(op = 'refresh') {
@@ -2517,6 +2535,7 @@ function mountLounge(ctx, pair) {
   }
 
   box.addEventListener('keydown', e => {
+    if (loungeFeatureGuide.esc(e)) return;
     if (e.target !== q('draft') || e.key !== 'Enter' || (!e.ctrlKey && !e.metaKey) || e.isComposing || e.repeat) return;
     e.preventDefault();
     if (!busy && !box.querySelector('[data-lounge-action=send]')?.disabled) void load('send');
@@ -2542,6 +2561,34 @@ function mountLounge(ctx, pair) {
     nonce = '';
   }, { signal: ctx.signal });
   box.addEventListener('click', e => {
+    if (loungeFeatureGuide.isBackdrop(e.target)) {
+      loungeFeatureGuide.close();
+      return;
+    }
+    const fgBtn = e.target?.closest?.('button[data-action]');
+    const fgAct = fgBtn?.getAttribute?.('data-action');
+    if (fgAct === 'feature-guide') {
+      e.preventDefault();
+      e.stopPropagation();
+      const ver = String(version || '');
+      if (ver) {
+        loungeGuideSeenVer = ver;
+        writeFeatureGuideSeenVer(doc, ver);
+      }
+      const dot = fgBtn.querySelector?.('[data-role="feature-guide-dot"]') || box.querySelector?.('[data-role="feature-guide-dot"]');
+      if (dot) {
+        if (typeof dot.remove === 'function') dot.remove();
+        else dot.parentNode?.removeChild?.(dot);
+      }
+      loungeFeatureGuide.open(fgBtn, ver, 'lounge', false);
+      return;
+    }
+    if (fgAct === 'feature-guide-close') {
+      e.preventDefault();
+      e.stopPropagation();
+      loungeFeatureGuide.close();
+      return;
+    }
     const op = e.target.closest('[data-lounge-action]')?.getAttribute('data-lounge-action');
     if (!op || busy) return;
     if (op === 'filter') { unreadOnly = !unreadOnly; paint(); void load(); return; }
@@ -2556,13 +2603,17 @@ function mountLounge(ctx, pair) {
       busy = unreadOnly = leaveArmed = false;
       view = null;
       feedback = code = draft = inputCode = target = nonce = '';
+      loungeFeatureGuide.close(true);
       box.replaceChildren();
     }
     only = state.mode === 'lounge' || Boolean(state.modeError);
     version = state.version;
     box.hidden = false;
     pair.hidden = only;
-    if (state.modeError) box.textContent = state.modeError;
+    if (state.modeError) {
+      loungeFeatureGuide.close(true);
+      box.textContent = state.modeError;
+    }
     else if (scope) void load();
     else if (!box.hidden) box.textContent = state.mode === 'cloud' ? '云端仅支持双人房。本机客厅需要新版和同一系统账户。' : state.loungeSupported ? '新住户先选「仅本机客厅」再启用多宠同居。' : '当前版本不支持本机客厅，请先更新。';
   };
@@ -2585,6 +2636,7 @@ const EXHIBIT_TERMINAL = new Set(['withdrawn', 'cancelled', 'declined', 'expired
 function mountExhibit(ctx, pair) {
   if (typeof ctx.root.insertBefore !== 'function' || typeof ctx.root.appendChild !== 'function') return () => {};
   const doc = ctx.root.ownerDocument;
+  const isZh = !ctx.language || String(ctx.language).startsWith('zh');
   const box = doc.createElement('section');
   box.className = 'duo-root duo-exhibit';
   box.setAttribute('data-card', 'room-exhibit');
@@ -2953,8 +3005,8 @@ function mountExhibit(ctx, pair) {
     box.innerHTML = `<details class="duo-card duo-exhibit-card" data-exhibit-root${expanded ? ' open' : ''}>
       <summary class="duo-exhibit-summary"><strong>同屋小展览</strong> <span class="duo-tag">${esc(hint)}</span></summary>
       <details class="duo-exhibit-guide" data-exhibit-guide${guideOpen ? ' open' : ''}>
-        <summary>怎么玩 · 七条规则</summary>
-        <div class="duo-exhibit-guide-body">${helpTopics(true).exhibit.html}</div>
+        <summary>${isZh ? '怎么玩 · 七条规则' : 'How to play · 7 rules'}</summary>
+        <div class="duo-exhibit-guide-body">${helpTopics(isZh).exhibit.html}</div>
       </details>
       ${feedback ? `<p class="duo-feedback${feedbackErr ? ' is-err' : ' is-ok'}" role="status" data-exhibit-role="feedback">${esc(feedback)}</p>` : ''}
       ${active ? (active.viewerRole === 'guest' ? renderGuest(active) : renderResident(active)) : listHtml}
