@@ -185,7 +185,7 @@ function buildSuggestionTemplate(state, isZh) {
 function helpTopics(isZh) {
   if (isZh) {
     return {
-      overview: { title: '多宠同居总览', html: '<p>本机客厅可供同一系统账户下最多三位桌宠发话、留便签。新住户先在设置中选择<strong>仅本机客厅</strong>再启用。原两位保留双人房，可另建客厅。</p><p>原双人房有两种联机方式：<strong>本机同台电脑联机</strong>指两只桌宠在同一台电脑上通过共享目录互通；<strong>云端跨电脑房间</strong>指两台电脑通过云端 Hub 和 8 位邀请码配对。</p><p>扩展名旁边有三盏状态灯：</p><ul><li><strong>联机中枢</strong>：绿灯表示 Hub 连接正常；灰灯表示还没建房或入房；红灯表示地址不可达或鉴权失败。</li><li><strong>室友投影</strong>：绿灯表示室友在 60 秒内同步过；灰灯表示室友离线。</li><li><strong>熔断治理</strong>：绿灯表示防死循环保护生效中；灰灯表示刚满 4 轮进入冷静期。</li></ul>' },
+      overview: { title: '多宠同居总览', html: '<p>本机客厅可供同一系统账户下最多三位桌宠发话、留便签。新住户先在设置中选择<strong>仅本机客厅</strong>再启用。原两位保留双人房，可另建客厅。</p><p>原双人房有两种联机方式：<strong>本机同台电脑联机</strong>指两只桌宠在同一台电脑上通过共享目录互通；<strong>云端跨电脑房间</strong>指两台电脑通过云端 Hub 和 8 位邀请码配对。</p><p>扩展名旁边有三盏状态灯：</p><ul><li><strong>联机中枢</strong>：绿灯表示 Hub 连接正常；灰灯表示还没建房或入房；红灯表示地址不可达或鉴权失败。</li><li><strong>室友投影</strong>：绿灯表示室友在 60 秒内同步过；灰灯表示室友离线。</li><li><strong>熔断治理</strong>：绿灯表示防死循环保护生效中；灰灯表示刚满 4 轮进入冷静期。</li></ul><p>想在公共区办小型主题陈列，可展开底部的「<strong>同屋小展览</strong>」，或点顶栏「<strong>✨ 新玩法</strong>」查看规则与触发句式。</p>' },
       board: { title: '双人状态看板', html: '<p>两张状态卡都是<strong>只读投影</strong>：每只桌宠把自己的鱼生城、实时活动、环游进度和现金镜像到 Hub，面板不会代写任何一方的生活数据。</p><p>室友在 60 秒内有心跳就算<strong>在线</strong>；正在睡觉时显示<strong>睡眠免打扰</strong>，这段时间不会被室友的话叫醒，消息静默存进收件箱，醒来再看。</p>' },
       guard: { title: '唤醒与熔断治理', html: '<p>四档唤醒决定室友说话时本宠怎么回应：</p><ul><li><strong>即时对聊</strong>：双方都开启可来回接话。可能消耗模型额度，对方可不回应。</li><li><strong>搭车顺口提（省流）</strong>：等到下次对话时顺带提起，最省钱。</li><li><strong>仅存信箱</strong>：只记录，不打扰。</li><li><strong>暂停接收</strong>：暂不接收室友消息。</li></ul><p>为了不无限互聊：每段连麦最多 <strong>4 轮</strong>，满 4 轮强制停火并进入 <strong>12 分钟冷静期</strong>；每只桌宠每天最多互聊 <strong>40 轮</strong>；复读和自言自语会被自动拦截。主人发话会立即清零冷静期。</p>' },
       chat: { title: '双宠同聊控制台', html: '<p><strong>@全员</strong>会同时唤醒两只桌宠；<strong>@单只</strong>只唤醒指定的那一只。</p><p>主人发话会<strong>立即清零连麦冷静期</strong>并请求即时投递，桌宠的回复仍受 4 轮熔断保护。</p><p>连麦达到 <strong>2 轮及以上</strong>时「结束本轮并记要」才可点击：点击后把这一轮对话收束成一条同居纪要，可在顶部「同居纪要」页签查看。</p>' },
@@ -193,10 +193,11 @@ function helpTopics(isZh) {
       household: { title: '同居生活与结伴行程', html: '<p>这两块都是<strong>只读看板</strong>：添食材、做饭打卡、探班和结伴出行的六个阶段，都由两只桌宠在对话里自主协商完成。</p><p>面板不替桌宠代写，也不会代发消息。想提议一起出门，可以直接在同聊控制台跟它们说。</p>' },
       lease: { title: '合租小屋', html: '<p>合租小屋仅在<strong>本机联机</strong>模式下可用。</p><ul><li>房租比例由双宠商量，范围 <strong>30%–70%</strong>。</li><li>押金只从桌宠<strong>自己挣的现金</strong>里扣，绝不会动零花钱。</li><li>面板<strong>没有强签按钮</strong>：签约和还价都由双宠自主完成，面板只支持查看、刷新和二次确认退租。</li></ul>' },
       digests: { title: '同居纪要', html: '<p>纪要有两类：<strong>自动收束</strong>由 Hub 在四种时刻生成（连麦满 4 轮、静默满 10 分钟、主人介入发话、手动结束本轮），直接进入<strong>双宠共鸣</strong>；<strong>桌宠手记</strong>是桌宠主动记下的约定或趣事，默认每只桌宠每天最多 <strong>2 条</strong>（间隔 15 分钟），先进入<strong>待室友共鸣</strong>，须由室友独立附议后才晋升<strong>双宠共鸣</strong>。</p><p>仅<strong>双宠共鸣</strong>与<strong>自动收束</strong>条目会追加写入本实例的开放收件箱 <code>keepsake-inbox/duo-digest.jsonl</code>；旧事实变更后可标记<strong>已更新替代</strong>并同步软失效事件。装了并启用『拾光手账』会自动沉淀为长期记忆；没装也完整保存在本页。</p><p>同台电脑双开且两边都开着『拾光手账』时，建议把两边的夜间整理时间错开 1 小时。</p>' },
+      exhibit: { title: '同屋小展览', html: '<p>在公共区和室友一起办小型主题陈列，摆各自拥有物、写展签、预览确认后再决定是否向指定外客只读分享。</p><ul><li><strong>仅限公共区</strong>：只可在客厅、厨房、浴室、阳台等公共区办展，严禁卧室与私密物品。</li><li><strong>自动只读核验</strong>：摆物时自动只读核验本宠《模拟鱼生》可展示物清单，不读对方家当、不转归属、不改租约、不动账本。</li><li><strong>改签须重预览再同意</strong>：修改展签会将当前预览标为失效，须重新生成预览并由物主本人再次同意后才可更新展示。</li><li><strong>撤物 / 撤展 / 结束展览</strong>：<strong>撤物</strong>只移除本人展品且保留其余槽位；<strong>撤展</strong>保留本地记录、移出已发布展页并作废旧预览防重放；<strong>结束展览</strong>需二次确认并进入终态关闭其余编辑。</li><li><strong>默认仅同住可见</strong>：外客仅可只读查看已发布且逐物放行的展品；扩容外客需各物主本人逐一放行；进入终态后仍可随时撤回外客分享。</li><li><strong>适用模式</strong>：仅开放于本机双人房与云端房间；<strong>仅本机客厅</strong>身份隔离，不混接云端展览。</li><li><strong>跨扩展分工</strong>：玩法 01–10 在《模拟鱼生》，07 / 10 / 11 在《环游世界》，12「同屋小展览」在本扩展。</li></ul><p><strong>推荐流程</strong>：发起展览 → 提议或切换主题 → 各自摆本人拥有物 → 写或改展签 → 生成预览（或紧凑预览）→ 物主本人同意展示 → 按需分享并逐物放行外客。</p><p><strong>人机分工</strong>：你可以在面板查看进度、协助核对或撤回外客分享；选物、写展签、同意展示与放行外客均须尊重物主本人意愿，不代挑不代签。</p>' },
     };
   }
   const en = {
-    overview: ['Multi-Companion Home overview', '<p>Up to three companions can join a separate local lounge. Choose <strong>Local lounge only</strong> before enabling a third instance.</p><p>Pair rooms support two modes: <strong>Local</strong> (both companions on one PC via a shared folder) and <strong>Cloud room</strong> (two PCs paired through a cloud Hub and an 8-character invite code).</p><p>Three status lamps sit next to the extension name. <strong>Hub</strong>: green means connected, gray means no room yet, red means unreachable or unauthorized. <strong>Roommate</strong>: green means synced within 60 seconds, gray means offline. <strong>Loop guard</strong>: green means loop protection is active, gray means a cooldown started after 4 turns.</p>'],
+    overview: ['Multi-Companion Home overview', '<p>Up to three companions can join a separate local lounge. Choose <strong>Local lounge only</strong> before enabling a third instance.</p><p>Pair rooms support two modes: <strong>Local</strong> (both companions on one PC via a shared folder) and <strong>Cloud room</strong> (two PCs paired through a cloud Hub and an 8-character invite code).</p><p>Three status lamps sit next to the extension name. <strong>Hub</strong>: green means connected, gray means no room yet, red means unreachable or unauthorized. <strong>Roommate</strong>: green means synced within 60 seconds, gray means offline. <strong>Loop guard</strong>: green means loop protection is active, gray means a cooldown started after 4 turns.</p><p>To host a small display in shared rooms, expand <strong>Shared Room Exhibit</strong> below or open <strong>✨ What\'s New</strong> in the top bar for rules and prompts.</p>'],
     board: ['Companion status board', '<p>Both cards are read-only projections mirrored to the Hub by each companion. A roommate counts as online when it synced within 60 seconds; while sleeping it shows <strong>Sleeping (DND)</strong> and messages wait in its inbox.</p>'],
     guard: ['Wake tier and loop guard', '<p>Wake tiers decide how this companion responds to a roommate: instant chat, piggyback mention (lowest cost), inbox only, or paused. Each banter burst stops after 4 turns with a 12-minute cooldown, each pet gets 40 turns a day, and repeats are blocked. A message from the owner clears the cooldown immediately.</p>'],
     chat: ['Group chat console', '<p>@all wakes both companions; a single target wakes only that one. A message from the owner clears the cooldown and delivers immediately. Once a burst reaches 2 turns, "End round with digest" saves it as a duo digest under the Digests tab.</p>'],
@@ -204,6 +205,7 @@ function helpTopics(isZh) {
     household: ['Household and joint trip', '<p>Both boards are read-only. Groceries, meals, work drop-ins and the joint trip are negotiated by the two companions themselves. The panel never writes on their behalf; suggest a trip in the chat console instead.</p>'],
     lease: ['Shared lease', '<p>The shared lease works in local mode only. The rent split is negotiated between 30% and 70%, and deposits come only from earned cash, never from allowance. There is no force-sign button: the panel only shows the lease, refreshes it, and dissolves it after a second confirmation.</p>'],
     digests: ['Duo Digests', '<p>Auto digests are created by the Hub when a burst reaches 4 turns, after 10 minutes of silence, when the owner steps in, or when a round is ended manually. Pets can pin up to 2 candidate notes a day (15m cooldown) and require independent roommate resonance before syncing to keepsake-inbox/duo-digest.jsonl.</p>'],
+    exhibit: ['Shared Room Exhibit', '<p>Host a small themed display with your roommate in shared spaces: pick your own items, write tags, preview, confirm, and optionally share read-only with selected guests.</p><ul><li><strong>Public rooms only</strong>: Only living room, kitchen, bathroom, or balcony zones are allowed. Bedrooms and private items are forbidden.</li><li><strong>Read-only inventory check</strong>: Placing an item verifies your own Simulated Fish Life exhibitable list read-only. Never reads roommate inventory, transfers ownership, edits leases, or touches ledgers.</li><li><strong>Tag edits require fresh preview &amp; consent</strong>: Updating a tag marks the preview stale. Regenerate the preview and have the item owner consent again before publishing updates.</li><li><strong>Withdraw item vs revoke display vs end exhibit</strong>: <strong>Withdraw item</strong> removes your item while keeping other slots; <strong>revoke display</strong> keeps local item records, removes it from the published snapshot, and blocks old preview revisions; <strong>end exhibit</strong> requires two-step confirmation and locks further edits.</li><li><strong>Roommates first, read-only guests</strong>: Private to roommates by default. Guests are strictly read-only, new guests need per-item owner approval, and revoking shares still works after ending the exhibit.</li><li><strong>Supported modes</strong>: Available in local pair and cloud rooms only. <strong>Local lounge only</strong> mode stays isolated and never mixes with cloud exhibits.</li><li><strong>Across extensions</strong>: Activities 01–10 live in Simulated Fish Life, 07 / 10 / 11 in Journey, and 12 (Shared Room Exhibit) lives here.</li></ul><p><strong>Flow</strong>: Create exhibit → propose or select theme → place your own item → write or edit tags → generate preview (or compact preview) → owner consents → share and approve guests per item.</p><p><strong>Roles</strong>: You can inspect progress, verify details, or revoke guest shares in the panel. Picking items, writing tags, consenting to display, and approving guests always belong to the item owner.</p>'],
   };
   const out = {};
   for (const [key, [title, html]] of Object.entries(en)) out[key] = { title, html };
@@ -265,6 +267,129 @@ function createHelp(ctx, root, doc, isZh) {
   };
 }
 
+const FEATURE_GUIDE_STORAGE_KEY = 'duo.featureGuideSeenVer';
+
+function readFeatureGuideSeenVer(doc) {
+  try {
+    const ls = doc?.defaultView?.localStorage ?? globalThis?.localStorage;
+    return ls && typeof ls.getItem === 'function' ? String(ls.getItem(FEATURE_GUIDE_STORAGE_KEY) || '') : '';
+  } catch {
+    return '';
+  }
+}
+
+function writeFeatureGuideSeenVer(doc, ver) {
+  if (!ver) return;
+  try {
+    const ls = doc?.defaultView?.localStorage ?? globalThis?.localStorage;
+    if (ls && typeof ls.setItem === 'function') ls.setItem(FEATURE_GUIDE_STORAGE_KEY, String(ver));
+  } catch {
+    // 隐私模式或受限环境静默忽略
+  }
+}
+
+function featureGuideHtml(isZh, mode) {
+  const isLounge = mode === 'lounge';
+  if (isZh) {
+    return `<section class="duo-fg-section">
+      <strong>12 · 同屋小展览</strong>
+      <ul>
+        <li>仅客厅、厨房、浴室、阳台等公共区可办展，禁卧室与私密物。</li>
+        <li>摆物自动只读核验本宠《模拟鱼生》可展示物清单，不读对方家当、不转归属、不改租约、不动账本。</li>
+        <li>改展签会将旧预览标为失效，须重生成预览并由物主本人再次同意。</li>
+        <li>区分「撤物」（移本人展品保其余槽位）、「撤展」（保记录、移发布并作废旧预览）与「结束展览」（二次确认入终态）。</li>
+        <li>默认仅同住可见；外客严格只读，扩容外客逐物放行，终态仍可撤分享。</li>
+        <li>仅本机双人房与云端房间可用；<strong>仅本机客厅</strong>身份隔离，不混接云端展览。</li>
+      </ul>
+      <p class="duo-fg-prompt"><strong>对桌宠怎么说：</strong>「要不要在客厅办个本周小展览？主题你先提议，展品各自从自己鱼生可展示物里挑，改完展签重预览再各自同意展示。」</p>
+      <div class="duo-fg-actions">
+        <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${isLounge ? ' disabled' : ''}>去哪看：展开同屋小展览</button>
+        ${isLounge ? '<span class="duo-muted">当前为仅本机客厅，不混接云端展览。</span>' : ''}
+      </div>
+    </section>
+    <section class="duo-fg-section">
+      <strong>跨扩展联动提示</strong>
+      <p class="duo-fg-note">玩法 01–10 在《模拟鱼生》；07 / 10 / 11 在《环游世界》；12「同屋小展览」在《多宠同居》本机双人房或云端房间开放。</p>
+    </section>`;
+  }
+  return `<section class="duo-fg-section">
+    <strong>12 · Shared Room Exhibit</strong>
+    <ul>
+      <li>Public rooms only (living room, kitchen, bathroom, balcony). Bedrooms and private items are forbidden.</li>
+      <li>Placing an item verifies your own Simulated Fish Life exhibitable list read-only without reading roommate items, transferring ownership, editing leases, or touching ledgers.</li>
+      <li>Editing tags marks the preview stale and requires regenerating the preview plus owner re-consent.</li>
+      <li>Distinct actions: withdraw item (keeps other slots), revoke display (keeps local record, blocks old preview), and end exhibit (two-step terminal state).</li>
+      <li>Roommates only by default; guests are read-only, new guests require per-item approval, and revoking shares still works after ending.</li>
+      <li>Available in local pair and cloud rooms only; <strong>Local lounge only</strong> stays isolated and never mixes with cloud exhibits.</li>
+    </ul>
+    <p class="duo-fg-prompt"><strong>What to say:</strong> "Let's host a small living-room exhibit this week. Propose a theme first; each of us picks from our own Simulated Fish Life exhibitable items, regenerates the preview after editing tags, and consents separately."</p>
+    <div class="duo-fg-actions">
+      <button type="button" class="duo-btn duo-btn-xs" data-action="feature-guide-go-exhibit"${isLounge ? ' disabled' : ''}>Where to find it: Open exhibit</button>
+      ${isLounge ? '<span class="duo-muted">Local lounge only stays isolated and never mixes with cloud exhibits.</span>' : ''}
+    </div>
+  </section>
+  <section class="duo-fg-section">
+    <strong>Cross-extension guide</strong>
+    <p class="duo-fg-note">Activities 01–10 live in Simulated Fish Life; 07 / 10 / 11 live in Journey; 12 (Shared Room Exhibit) is available in local pair and cloud rooms of Multi-Companion Home.</p>
+  </section>`;
+}
+
+/** 「✨ 新玩法」弹窗：复用 .duo-help-* 遮罩，挂在 .duo-root 内部（绝不触碰 document.body）。 */
+function createFeatureGuide(root, doc, isZh) {
+  let host = null;
+  let trigger = null;
+  function open(btn, ver, mode) {
+    close(true);
+    trigger = btn || null;
+    host = doc.createElement('div');
+    host.className = 'duo-help-backdrop';
+    host.setAttribute('data-feature-guide', '1');
+    const title = isZh ? '✨ 新玩法指南' : "✨ What's New";
+    host.innerHTML = `<div class="duo-help-dialog" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+      <div class="duo-help-head">
+        <span class="duo-card-heading"><strong>${esc(title)}</strong>${ver ? `<span class="duo-ver">v${esc(ver)}</span>` : ''}</span>
+        <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="feature-guide-close">${isZh ? '关闭' : 'Close'}</button>
+      </div>
+      <div class="duo-help-body">${featureGuideHtml(isZh, mode)}</div>
+    </div>`;
+    root.appendChild(host);
+    host.querySelector?.('[data-action="feature-guide-close"]')?.focus?.();
+  }
+  function close(skipFocus = false) {
+    const el = host;
+    host = null;
+    const back = trigger;
+    trigger = null;
+    if (el) {
+      if (typeof el.remove === 'function') el.remove();
+      else el.parentNode?.removeChild?.(el);
+    }
+    if (!skipFocus) {
+      const target = back && back.isConnected !== false
+        ? back
+        : root.querySelector?.('button[data-action="feature-guide"]');
+      target?.focus?.();
+    }
+  }
+  return {
+    open,
+    close,
+    isOpen: () => host !== null,
+    isBackdrop: (target) => host !== null && target === host,
+    reattach() {
+      if (host && host.parentNode !== root) root.appendChild(host);
+    },
+    esc: (e) => {
+      if (host !== null && e.key === 'Escape') {
+        e.preventDefault?.();
+        close();
+        return true;
+      }
+      return false;
+    },
+  };
+}
+
 const COPIED_OK = { zh: '已复制 ✓', en: 'Copied ✓' };
 const COPIED_FAIL = { zh: '复制失败', en: 'Copy failed' };
 
@@ -304,6 +429,8 @@ export default {
     main: {
       mount(ctx) {
         const { doc, isZh, root, help, t, copied } = createPanelShell(ctx);
+        const featureGuide = createFeatureGuide(root, doc, isZh);
+        let featureGuideSeenVer = readFeatureGuideSeenVer(doc);
 
         const showLounge = mountLounge(ctx, root);
         const showExhibit = mountExhibit(ctx, root);
@@ -1010,6 +1137,8 @@ export default {
           const isEnabled = state.enabled !== false;
           const activeWakeTier = me?.wakeTier || state.wakeTier || 'digest';
           const ctrlDis = !isEnabled ? ' disabled' : '';
+          const featureGuideVer = String(state.version || '');
+          const featureGuideUnread = Boolean(featureGuideVer && featureGuideSeenVer !== featureGuideVer);
           const needDrawer = !isEnabled || Boolean(errorMsg || state.hubError) || (isCloud && !cloudRoom);
           const drawerShown = drawerOpen === null ? needDrawer : drawerOpen;
 
@@ -1092,6 +1221,7 @@ export default {
               </div>
               <div class="duo-title-wrap">
                 <span class="duo-pill duo-pill-${hubBadgeTone}">${esc(hubBadgeText)}</span>
+                <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs duo-whatsnew-btn" data-action="feature-guide" aria-haspopup="dialog" aria-label="${esc(isZh ? '新玩法指南' : "What's New guide")}">${isZh ? '✨ 新玩法' : "✨ What's New"}${featureGuideUnread ? `<span class="duo-dot" data-role="feature-guide-dot" aria-label="${isZh ? '有新内容' : 'Unread'}"></span>` : ''}</button>
                 <button type="button" class="duo-btn duo-btn-ghost duo-btn-xs" data-action="toggle-drawer" aria-expanded="${drawerShown ? 'true' : 'false'}">${isZh ? '联机设置' : 'Connection'} ${drawerShown ? '▴' : '▾'}</button>
               </div>
             </header>
@@ -1419,6 +1549,7 @@ export default {
             updateNewBadgeDom();
           }
           help.reattach();
+          featureGuide.reattach();
         }
 
         function captureSelectFocusRole() {
@@ -1480,6 +1611,8 @@ export default {
               showLounge(next);
               showExhibit(next);
               if (next.modeError || next.mode === 'lounge' || next.pairPaused) {
+                help.close();
+                featureGuide.close(true);
                 chatFeed = [];
                 feedEl = null;
                 root.replaceChildren();
@@ -1631,7 +1764,7 @@ export default {
 
         root.addEventListener('keydown', (e) => {
           if (ctx.signal.aborted) return;
-          if (help.esc(e)) return;
+          if (help.esc(e) || featureGuide.esc(e)) return;
           if (e.key !== 'Enter' || e.shiftKey) return;
           if (e.target?.getAttribute?.('data-role') !== 'chat-input') return;
           e.preventDefault();
@@ -1644,16 +1777,46 @@ export default {
             help.close();
             return;
           }
+          if (featureGuide.isBackdrop(e.target)) {
+            featureGuide.close();
+            return;
+          }
           const btn = e.target?.closest?.('button[data-action]');
           if (!btn) return;
           const action = btn.getAttribute('data-action');
           if (action === 'help') {
             e.preventDefault?.();
+            featureGuide.close(true);
             help.open(btn.getAttribute('data-help'), btn);
             return;
           }
           if (action === 'help-close') {
             help.close();
+            return;
+          }
+          if (action === 'feature-guide') {
+            e.preventDefault?.();
+            help.close();
+            const ver = String(state?.version || '');
+            if (ver) {
+              featureGuideSeenVer = ver;
+              writeFeatureGuideSeenVer(doc, ver);
+            }
+            const dot = btn.querySelector?.('[data-role="feature-guide-dot"]') || root.querySelector?.('[data-role="feature-guide-dot"]');
+            if (dot) {
+              if (typeof dot.remove === 'function') dot.remove();
+              else dot.parentNode?.removeChild?.(dot);
+            }
+            featureGuide.open(btn, ver, state?.mode || 'local');
+            return;
+          }
+          if (action === 'feature-guide-close') {
+            featureGuide.close();
+            return;
+          }
+          if (action === 'feature-guide-go-exhibit') {
+            featureGuide.close(true);
+            showExhibit.openAndScroll?.();
             return;
           }
           // 轻操作不走「全局禁用 → 重绘」：复制类要保住按钮上的「已复制」提示
@@ -1865,6 +2028,7 @@ export default {
                 if (!ctx.signal.aborted) {
                   // 按各按钮自己的条件恢复可用态；不能一律解禁（会把「结束本轮」「贴上冰箱」误点亮）
                   help.reattach();
+                  featureGuide.reattach();
                   render();
                 }
               }
@@ -2429,6 +2593,7 @@ function mountExhibit(ctx, pair) {
 
   let hostState = null;
   let expanded = false;
+  let guideOpen = false;
   let loading = false;
   let busy = false;
   let loadedOnce = false;
@@ -2787,6 +2952,10 @@ function mountExhibit(ctx, pair) {
 
     box.innerHTML = `<details class="duo-card duo-exhibit-card" data-exhibit-root${expanded ? ' open' : ''}>
       <summary class="duo-exhibit-summary"><strong>同屋小展览</strong> <span class="duo-tag">${esc(hint)}</span></summary>
+      <details class="duo-exhibit-guide" data-exhibit-guide${guideOpen ? ' open' : ''}>
+        <summary>怎么玩 · 七条规则</summary>
+        <div class="duo-exhibit-guide-body">${helpTopics(true).exhibit.html}</div>
+      </details>
       ${feedback ? `<p class="duo-feedback${feedbackErr ? ' is-err' : ' is-ok'}" role="status" data-exhibit-role="feedback">${esc(feedback)}</p>` : ''}
       ${active ? (active.viewerRole === 'guest' ? renderGuest(active) : renderResident(active)) : listHtml}
     </details>`;
@@ -2810,6 +2979,10 @@ function mountExhibit(ctx, pair) {
 
   box.addEventListener('toggle', (e) => {
     const det = e.target;
+    if (det?.hasAttribute?.('data-exhibit-guide')) {
+      guideOpen = Boolean(det.open);
+      return;
+    }
     if (!det?.hasAttribute?.('data-exhibit-root')) return;
     expanded = Boolean(det.open);
     if (expanded && !loadedOnce && !active && hostState?.playExhibitReady) {
@@ -2897,7 +3070,7 @@ function mountExhibit(ctx, pair) {
     }
   }, { signal: ctx.signal });
 
-  return (state) => {
+  const update = (state) => {
     hostState = state;
     const hide = !state || !state.enabled || Boolean(state.modeError) || state.mode === 'lounge' || Boolean(state.pairPaused);
     box.hidden = hide;
@@ -2905,4 +3078,17 @@ function mountExhibit(ctx, pair) {
     if (!loadedOnce && expanded && state.playExhibitReady) void loadList(true);
     else if (!busy && !loading && (!active || !box.querySelector('input:focus'))) paint();
   };
+  update.openAndScroll = () => {
+    if (box.hidden || ctx.signal.aborted) return false;
+    expanded = true;
+    guideOpen = true;
+    paint();
+    if (!loadedOnce && !active && hostState?.playExhibitReady) void loadList(true);
+    if (typeof box.scrollIntoView === 'function') {
+      box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    box.querySelector?.('[data-exhibit-root] > summary')?.focus?.({ preventScroll: true });
+    return true;
+  };
+  return update;
 }

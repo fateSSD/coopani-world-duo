@@ -501,6 +501,8 @@ export interface DuoRuntimeMeta {
   playExhibitCursorScope?: string;
   lastPlayExhibitEventId?: number;
   lastPlayExhibitPendingSig?: string;
+  /** 已实际投递过新玩法一次性备忘的版本号（去空白截断 32 字）。 */
+  lastFeatureGuideVer?: string;
 }
 
 export const FRIDGE_TEXT_MAX = 120;
@@ -1001,6 +1003,9 @@ export function loadDuoRuntimeMeta(dataDir: string): DuoRuntimeMeta {
         ? raw.lastPlayExhibitEventId
         : 0,
       lastPlayExhibitPendingSig: typeof raw.lastPlayExhibitPendingSig === 'string' ? raw.lastPlayExhibitPendingSig : '',
+      lastFeatureGuideVer: typeof raw.lastFeatureGuideVer === 'string'
+        ? clipChars(raw.lastFeatureGuideVer.trim(), 32)
+        : '',
     };
   } catch {
     return base;

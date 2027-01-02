@@ -973,3 +973,18 @@
 .duo-exhibit-guest-chip { display: inline-flex; align-items: center; gap: 4px; }
 .duo-exhibit-chip-x { border: 0; background: transparent; color: var(--danger); cursor: pointer; font: inherit; font-weight: 700; padding: 0 2px; }
 .duo-exhibit-footer { justify-content: flex-start; border-top: 1px solid var(--line); padding-top: 8px; margin-bottom: 0; }
+.duo-whatsnew-btn { position: relative; display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; white-space: nowrap; }
+.duo-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--danger); flex: 0 0 6px; }
+.duo-fg-section { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet-2); }
+.duo-fg-section > strong { display: block; font-size: 13px; color: var(--ink); margin-bottom: 4px; }
+.duo-fg-section ul { margin: 4px 0 6px; padding-left: 18px; }
+.duo-fg-section li { margin: 3px 0; }
+.duo-fg-prompt { margin: 6px 0; padding: 6px 8px; border-inline-start: 3px solid var(--accent); background: var(--sheet); border-radius: 4px; color: var(--ink); }
+.duo-fg-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.duo-fg-note { margin: 4px 0 0; color: var(--ink-soft); }
+.duo-exhibit-guide { margin: 6px 0 2px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--sheet-2); font-size: 12px; color: var(--ink-soft); }
+.duo-exhibit-guide > summary { cursor: pointer; font-weight: 600; color: var(--ink); }
+.duo-exhibit-guide-body { margin-top: 6px; line-height: 1.6; }
+.duo-exhibit-guide-body p { margin: 4px 0; }
+.duo-exhibit-guide-body ul { margin: 4px 0; padding-left: 18px; }
+.duo-exhibit-guide-body li { margin: 2px 0; }

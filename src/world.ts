@@ -323,6 +323,8 @@ export class DuoWorld implements World {
   private playExhibitPendingSigMem = '';
   private playExhibitBackoffUntilMs = 0;
   private playExhibitFailStreak = 0;
+  /** 新玩法一次性备忘在途防重（仅 render() 触发后才写入 runtimeMeta 并落盘）。 */
+  private featureGuideQueuedVer = '';
 
   constructor(opts: DuoWorldOptions) {
     this.opts = opts;
@@ -1882,6 +1884,7 @@ export class DuoWorld implements World {
       this.lastSnapshot = null;
       return;
     }
+    this.maybePushFeatureGuideDeferred();
     if (this.resolveMode() === 'cloud') {
       if (nowMs < this.cloudBackoffUntilMs) return;
       try {
@@ -2088,6 +2091,7 @@ export class DuoWorld implements World {
     this.playExhibitPendingSigMem = '';
     this.playExhibitBackoffUntilMs = 0;
     this.playExhibitFailStreak = 0;
+    this.featureGuideQueuedVer = '';
     this.connectedMode = null;
     this.cloudRoom = null;
     this.connectedCloudKey = '';
@@ -5981,6 +5985,43 @@ export class DuoWorld implements World {
     } catch (err) {
       return { ok: false, error: mapExhibitHubError(err) };
     }
+  }
+
+  /** 仅在 local/cloud 且尚未送达当前版本备忘时，复走 duo.message(piggyback) 投递 1 条 <=180 字纯中文备忘；仅 render() 实际触发才落盘。 */
+  private maybePushFeatureGuideDeferred(): void {
+    if (this.stopped || !this.cfg.enabled || !this.host || typeof this.host.pushDeferred !== 'function') return;
+    const mode = this.resolveMode();
+    if (!mode || mode === 'lounge') return;
+    const ver = clipChars(PKG_VERSION.trim(), 32);
+    if (!ver || ver === '未知') return;
+    const seen = clipChars(String(this.runtimeMeta.lastFeatureGuideVer ?? '').trim(), 32);
+    if (seen === ver || this.featureGuideQueuedVer === ver) return;
+    this.featureGuideQueuedVer = ver;
+    const text = `[新玩法 v${ver}] 新增「同屋小展览」：可用 duo_exhibit 与室友在客厅、厨房、阳台等公共区筹备小展（禁卧室与私密物）。摆物自动只读核验本宠鱼生可展示物，不改租约、账本或归属；改展签须重生成预览并由物主本人同意。区分撤物、撤展与结束展览；默认仅同住可见，外客只读且逐物放行，终态仍可撤分享。`;
+    this.host.pushDeferred(
+      {
+        type: 'duo.message',
+        senderKey: `duo:feature_guide:${ver}`,
+        meta: { instanceId: this.instanceId, kind: 'feature_guide', version: ver },
+        render: () => {
+          const curMode = this.resolveMode();
+          if (this.stopped || !this.cfg.enabled || !curMode || curMode === 'lounge') {
+            this.featureGuideQueuedVer = '';
+            return null;
+          }
+          const curSeen = clipChars(String(this.runtimeMeta.lastFeatureGuideVer ?? '').trim(), 32);
+          if (curSeen === ver) {
+            this.featureGuideQueuedVer = '';
+            return null;
+          }
+          this.featureGuideQueuedVer = '';
+          this.runtimeMeta.lastFeatureGuideVer = ver;
+          this.saveRuntimeMeta(Date.now(), true);
+          return text;
+        },
+      },
+      { trigger: 'piggyback' },
+    );
   }
 
   /** 仅按 kinds=room_exhibit 拉取并精确 ack 事件，复用 duo.message + piggyback 推送轻量待办（不内联展签正文）。 */

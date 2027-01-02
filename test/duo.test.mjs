@@ -413,6 +413,7 @@ test('dual DuoWorld instances connect over localhost Hub, failover cleanly, and 
 
     await wA.start(hA.host);
     await wB.start(hB.host);
+    hB.deferred.length = 0; // ignore startup one-time feature guide memo
 
     // 工具端调用互聊：A 发给 B，因 B 为 digest 档应进入 piggyback 延迟投递队列
     const sayToolA = wA.tools().find((t) => t.name === 'duo_say');
@@ -501,6 +502,7 @@ test('P0/P1 regressions: life activity.label, onEventsSettled read receipt, trip
 
     await wA.start(hA.host);
     await wB.start(hB.host);
+    hB.deferred.length = 0; // ignore startup one-time feature guide memo
 
     const snapA = await wA.webUi('zh').invoke('main', 'snapshot', []);
     assert.ok(snapA.snapshot.pets.some((p) => p.petName === '克罗艾' && p.activityLabel === '喝下午茶'), 'must read activity.label');
@@ -878,6 +880,7 @@ test('duo 0.1.1 regressions: tx, instanceId isolation, >8s TTS mutex, tiny fract
       });
       await wA.start(hA.host);
       await wB.start(hB.host);
+      hB.deferred.length = 0; // ignore startup one-time feature guide memo
 
       // Foreign instanceId in onEventsSettled must be ignored
       const conn = await connectOrSpawnHub(sb2.hubDir, 'pet-a');

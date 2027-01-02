@@ -280,6 +280,7 @@ test('cloud duo: two DuoWorld instances register, create/join room, chat with 5-
     assert.equal(bViewOnA?.journeyCity, '成都');
 
     // 4. duo_say + digest delivery + onEventsSettled discarded retry -> delivered mark-read
+    hB.deferred.length = 0; // ignore startup one-time feature guide memo
     const sayA = wA.tools().find((t) => t.name === 'duo_say');
     const sayOut = await sayA.handler({ text: '小银鱼，这边的汤快熬好了，成都雨停了吗？', topic: 'daily' });
     assert.ok(sayOut.text.includes('digest'));
