@@ -1,6 +1,6 @@
 {
   "name": "coopani-world-duo",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "type": "module",
   "description": "多宠同居（原双宠同居，需 Coopanion 0.2.22+）。若使用模拟鱼生，请先更新鱼生，再在各端安装同版多宠同居。同一系统账户下，最多三位桌宠可自愿加入本机客厅发话、留便签，双方可开启定向对聊。原双人房保留聊天、结伴旅行与本机合租，云端仍限两位。",
   "author": {
@@ -29,8 +29,8 @@
     "displayName": "多宠同居",
     "describe": "describe.json",
     "icon": "assets/icon.svg",
-    "webUiClient": "web/panel-0.5.2.js",
-    "webUiStyle": "web/panel-0.5.2.css",
+    "webUiClient": "web/panel-0.5.3.js",
+    "webUiStyle": "web/panel-0.5.3.css",
     "tags": [
       "companion",
       "internal-state"

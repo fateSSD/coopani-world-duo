@@ -1,0 +1,1830 @@
+/* ===== coopani-world-duo v0.5.2 · 清爽排版（宿主变量驱动 + 暖纸兜底 + 暗色三件套） ===== */
+
+.duo-root,
+.duo-root * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.duo-root {
+  --duo-paper: var(--paper, #fff8f4);
+  --duo-paper-2: var(--paper-2, #fcf2eb);
+  --duo-sheet: var(--sheet, #fffdf9);
+  --duo-sheet-2: var(--sheet-2, #f6ece5);
+  --duo-ink: var(--ink, #1f1b17);
+  --duo-ink-soft: var(--ink-soft, #58423b);
+  --duo-ink-dim: var(--ink-dim, #6b564e);
+  --duo-line: var(--line, #dfc0b7);
+  --duo-line-2: var(--line-2, var(--line, #dfc0b7));
+  --duo-line-strong: var(--line-strong, #8b716a);
+  --duo-accent: var(--accent, #a43712);
+  --duo-on-accent: var(--on-accent, #fffdfa);
+  --duo-accent-ink: color-mix(in srgb, var(--duo-accent) 58%, var(--duo-ink));
+  --duo-ok: var(--ok, #286957);
+  --duo-warn: var(--warn, #835100);
+  --duo-danger: var(--danger, #a8463a);
+  --duo-danger-fg: #fffdfa;
+  --duo-btn-bg: var(--duo-accent);
+  --duo-btn-fg: var(--duo-on-accent);
+  --duo-lip-primary: color-mix(in srgb, var(--duo-btn-bg) 72%, #1f1b17);
+  --duo-lip-danger: color-mix(in srgb, var(--duo-danger) 72%, #1f1b17);
+  --duo-shadow-soft: 0 2px 10px -6px rgba(31, 27, 23, 0.1);
+  --duo-shadow-dialog: 0 18px 40px -14px rgba(31, 27, 23, 0.24), 0 4px 12px -4px rgba(31, 27, 23, 0.08);
+  --duo-font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  --duo-font-sans: var(--sans, "Noto Sans SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  --duo-font-mono: var(--mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+
+  container-type: inline-size;
+  container-name: duo;
+  position: relative;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+  padding: 10px 14px 18px;
+  color: var(--duo-ink);
+  background: var(--duo-paper);
+  font-family: var(--duo-font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* 本机 journey-warm 浅色宿主实心主按钮微压深（#c06a35/#fffaf4 3.78:1 → ~5.06:1 AA） */
+:root[data-theme-scheme="journey-warm"][data-color-mode="light"] .duo-root {
+  --duo-btn-bg: color-mix(in srgb, var(--duo-accent) 80%, #1f1b17);
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme-scheme="journey-warm"]:not([data-color-mode="dark"]):not([data-theme="dark"]):not([style*="color-scheme: dark"]):not([style*="color-scheme:dark"]) .duo-root {
+    --duo-btn-bg: color-mix(in srgb, var(--duo-accent) 80%, #1f1b17);
+  }
+}
+
+/* 暗色三件套 ① & ②：宿主显式暗色属性 + 兼容别名（优先级高于系统偏好） */
+:root[data-color-mode="dark"] .duo-root,
+:root[style*="color-scheme: dark"] .duo-root,
+:root[style*="color-scheme:dark"] .duo-root,
+:root[data-theme="dark"] .duo-root {
+  --duo-paper: var(--paper, #171411);
+  --duo-paper-2: var(--paper-2, #1f1b17);
+  --duo-sheet: var(--sheet, #221e1a);
+  --duo-sheet-2: var(--sheet-2, #27221d);
+  --duo-ink: var(--ink, #f9efe8);
+  --duo-ink-soft: var(--ink-soft, #cbbeb4);
+  --duo-ink-dim: var(--ink-dim, #a6978d);
+  --duo-line: var(--line, #3f352e);
+  --duo-line-2: var(--line-2, var(--line, #3f352e));
+  --duo-line-strong: var(--line-strong, #6c5b53);
+  --duo-accent: var(--accent, #e06d44);
+  --duo-on-accent: var(--on-accent, #171411);
+  --duo-ok: var(--ok, #76cbb1);
+  --duo-warn: var(--warn, #f0b156);
+  --duo-danger: var(--danger, #df9488);
+  --duo-danger-fg: #171411;
+  --duo-btn-bg: var(--duo-accent);
+  --duo-btn-fg: var(--duo-on-accent);
+  --duo-shadow-soft: 0 4px 14px -8px rgba(0, 0, 0, 0.45);
+  --duo-shadow-dialog: 0 20px 44px -12px rgba(0, 0, 0, 0.62);
+}
+
+/* 暗色三件套 ③：系统暗色偏好（完整浅色排除守卫，防宿主手动切浅色仍变黑） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-mode="light"]):not([style*="color-scheme: light"]):not([style*="color-scheme:light"]):not([data-theme="light"]) .duo-root {
+    --duo-paper: var(--paper, #171411);
+    --duo-paper-2: var(--paper-2, #1f1b17);
+    --duo-sheet: var(--sheet, #221e1a);
+    --duo-sheet-2: var(--sheet-2, #27221d);
+    --duo-ink: var(--ink, #f9efe8);
+    --duo-ink-soft: var(--ink-soft, #cbbeb4);
+    --duo-ink-dim: var(--ink-dim, #a6978d);
+    --duo-line: var(--line, #3f352e);
+    --duo-line-2: var(--line-2, var(--line, #3f352e));
+    --duo-line-strong: var(--line-strong, #6c5b53);
+    --duo-accent: var(--accent, #e06d44);
+    --duo-on-accent: var(--on-accent, #171411);
+    --duo-ok: var(--ok, #76cbb1);
+    --duo-warn: var(--warn, #f0b156);
+    --duo-danger: var(--danger, #df9488);
+    --duo-danger-fg: #171411;
+    --duo-btn-bg: var(--duo-accent);
+    --duo-btn-fg: var(--duo-on-accent);
+    --duo-shadow-soft: 0 4px 14px -8px rgba(0, 0, 0, 0.45);
+    --duo-shadow-dialog: 0 20px 44px -12px rgba(0, 0, 0, 0.62);
+  }
+}
+
+.duo-root[hidden] {
+  display: none;
+}
+
+/* ===== 顶部轻标题条（去厚重卡片框与阴影，克制底分隔线） ===== */
+.duo-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  min-height: 40px;
+  margin-bottom: 10px;
+  padding: 2px 2px 9px;
+  border-bottom: 1px solid var(--duo-line);
+}
+
+.duo-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+}
+
+.duo-title-wrap:first-child {
+  flex: 1 1 auto;
+}
+
+.duo-topbar-actions {
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.duo-title {
+  margin: 0;
+  font-family: var(--duo-font-serif);
+  font-size: 21px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.015em;
+  color: var(--duo-ink);
+}
+
+.duo-mode-meta {
+  font-size: 12px;
+  color: var(--duo-ink-soft);
+  white-space: nowrap;
+}
+
+.duo-ver {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--duo-line);
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.duo-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.duo-pill-ok {
+  background: color-mix(in srgb, var(--duo-ok) 15%, var(--duo-sheet));
+  color: color-mix(in srgb, var(--duo-ok) 68%, var(--duo-ink));
+}
+
+.duo-pill-off {
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+}
+
+.duo-pill-err {
+  background: color-mix(in srgb, var(--duo-danger) 17%, var(--duo-sheet));
+  color: color-mix(in srgb, var(--duo-danger) 68%, var(--duo-ink));
+}
+
+/* ===== 双方在线 / 地点轻摘要带（合一单面 + 细中线） ===== */
+.duo-board {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 8px;
+  background: var(--duo-sheet);
+  border: 1px solid var(--duo-line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.duo-board .duo-seat {
+  margin: 0;
+  padding: 9px 13px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  height: auto;
+}
+
+.duo-board .duo-seat + .duo-seat {
+  border-left: 1px solid var(--duo-line);
+}
+
+.duo-seat-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.duo-seat-role {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--duo-ink-soft);
+  white-space: nowrap;
+}
+
+.duo-seat-name {
+  font-family: var(--duo-font-serif);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--duo-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.duo-seat-head .duo-state-chip {
+  margin-left: auto;
+}
+
+.duo-seat-meta {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--duo-ink-soft);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* ===== 紧凑治理 / 唤醒摘要条与可展开抽屉 ===== */
+.duo-gov-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+  padding: 5px 12px;
+  border-radius: 10px;
+  background: var(--duo-sheet-2);
+  border: 1px solid color-mix(in srgb, var(--duo-line) 75%, transparent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--duo-ink-soft);
+}
+
+.duo-gov-brief {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+}
+
+.duo-gov-brief strong {
+  color: var(--duo-ink);
+  font-weight: 600;
+}
+
+.duo-sep {
+  color: var(--duo-ink-soft);
+  user-select: none;
+}
+
+.duo-gov-item {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.duo-gov-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.duo-gov-drawer {
+  margin-bottom: 10px;
+  padding: 11px 14px;
+  background: var(--duo-sheet);
+  border: 1px solid var(--duo-line);
+  border-radius: 12px;
+}
+
+.duo-gov-drawer-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.duo-wake-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.duo-gov-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--duo-ink-soft);
+  white-space: nowrap;
+}
+
+.duo-gov-drawer-meta {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--duo-line);
+}
+
+.duo-pet-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--duo-line);
+}
+
+.duo-pet-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+  color: var(--duo-ink);
+}
+
+/* ===== 栅格与轻量卡片 ===== */
+.duo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.duo-grid-start {
+  align-items: start;
+}
+
+.duo-card {
+  background: var(--duo-sheet);
+  border: 1px solid var(--duo-line);
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.duo-card-flat {
+  box-shadow: none;
+}
+
+.duo-grid .duo-card {
+  margin-bottom: 0;
+}
+
+.duo-card-title {
+  margin: 0 0 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--duo-ink);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.duo-card-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.duo-muted {
+  color: var(--duo-ink-soft);
+  font-size: 12px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.duo-mt-sm {
+  margin-top: 5px;
+}
+
+.duo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 8px;
+}
+
+/* ===== 按钮（主按钮保留按压唇边，次按钮克制扁平线框） ===== */
+.duo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--duo-btn-bg);
+  color: var(--duo-btn-fg);
+  font-family: var(--duo-font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: 0 2px 0 0 var(--duo-lip-primary);
+  transition: transform 0.08s ease, box-shadow 0.08s ease, filter 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+  cursor: pointer;
+}
+
+.duo-btn:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.duo-btn:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow: 0 0 0 0 transparent;
+}
+
+.duo-btn-ghost {
+  background: transparent;
+  color: var(--duo-ink);
+  border-color: var(--duo-line-strong);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+.duo-btn-ghost:hover:not(:disabled) {
+  background: var(--duo-sheet-2);
+  border-color: var(--duo-accent);
+  filter: none;
+}
+
+.duo-btn-ghost:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.duo-btn-warm {
+  background: var(--duo-danger);
+  border-color: transparent;
+  color: var(--duo-danger-fg);
+  font-weight: 700;
+  box-shadow: 0 2px 0 0 var(--duo-lip-danger);
+}
+
+.duo-btn-warm:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.duo-btn.is-active {
+  background: var(--duo-btn-bg);
+  border-color: transparent;
+  color: var(--duo-btn-fg);
+  font-weight: 700;
+  box-shadow: 0 2px 0 0 var(--duo-lip-primary);
+}
+
+.duo-btn.is-active:hover:not(:disabled) {
+  background: var(--duo-btn-bg);
+  filter: brightness(0.95);
+}
+
+.duo-btn:disabled {
+  opacity: 0.52;
+  box-shadow: none;
+  transform: none;
+  cursor: not-allowed;
+}
+
+.duo-btn-xs {
+  min-height: 25px;
+  padding: 2px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+}
+
+/* 键盘聚焦环 */
+.duo-btn:focus-visible,
+.duo-chat-cap:focus-visible,
+.duo-chat-new-badge:focus-visible,
+.duo-help-btn:focus-visible,
+.duo-help-tab:focus-visible,
+.duo-input:focus-visible,
+.duo-chat-input:focus-visible,
+.duo-root select:focus-visible,
+.duo-details summary:focus-visible,
+.duo-summary:focus-visible,
+.duo-lounge summary:focus-visible {
+  outline: 2px solid var(--duo-accent);
+  outline-offset: 2px;
+}
+
+.duo-btn-warm:focus-visible {
+  outline-color: var(--duo-danger);
+}
+
+/* ===== 表单控件 ===== */
+.duo-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--duo-line-2);
+  border-radius: 9px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink);
+  font-family: var(--duo-font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.duo-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+}
+
+.duo-list li {
+  padding: 7px 0;
+  border-top: 1px dashed var(--duo-line);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-list li:first-child {
+  border-top: 0;
+}
+
+.duo-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--duo-accent) 12%, var(--duo-sheet-2));
+  color: var(--duo-ink);
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.duo-tag-sans {
+  font-family: var(--duo-font-sans);
+}
+
+.duo-feedback {
+  margin: 8px 0 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--duo-ok) 14%, var(--duo-sheet));
+  color: var(--duo-ink);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-feedback.is-err {
+  background: color-mix(in srgb, var(--duo-danger) 15%, var(--duo-sheet));
+  color: color-mix(in srgb, var(--duo-danger) 68%, var(--duo-ink));
+}
+
+.duo-details {
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: var(--duo-sheet);
+  border: 1px solid var(--duo-line);
+}
+
+.duo-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--duo-ink);
+  list-style: none;
+  border-radius: 8px;
+  padding: 4px 7px;
+  margin: -4px -7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.duo-details summary::-webkit-details-marker,
+.duo-fridge summary::-webkit-details-marker {
+  display: none;
+}
+
+.duo-details summary::marker,
+.duo-fridge summary::marker {
+  content: '';
+}
+
+.duo-fridge > summary {
+  list-style: none;
+  border-radius: 8px;
+  padding: 4px 7px;
+  margin: -4px -7px;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.duo-details > summary:hover,
+.duo-fridge > summary:hover {
+  background: var(--duo-sheet-2);
+}
+
+.duo-details > summary:hover .duo-disclosure-cue,
+.duo-fridge > summary:hover .duo-disclosure-cue {
+  border-color: var(--duo-accent);
+  color: var(--duo-accent-ink);
+  background: color-mix(in srgb, var(--duo-accent) 10%, var(--duo-sheet));
+}
+
+.duo-details > summary:focus-visible,
+.duo-fridge > summary:focus-visible {
+  outline: 2px solid var(--duo-accent);
+  outline-offset: 2px;
+  background: var(--duo-sheet-2);
+}
+
+.duo-details[open] > summary {
+  padding-bottom: 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px dashed var(--duo-line);
+  border-radius: 8px 8px 0 0;
+}
+
+.duo-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  cursor: pointer;
+}
+
+.duo-summary-row > span:first-child {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.duo-summary-end {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 8px;
+  margin-left: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.duo-disclosure-cue {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--duo-line-strong);
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink);
+  font-family: var(--duo-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+
+details:not([open]) > summary .duo-cue-open {
+  display: none;
+}
+
+details[open] > summary .duo-cue-closed {
+  display: none;
+}
+
+.duo-summary-preview {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--duo-ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.duo-details-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--duo-line);
+  font-size: 12px;
+}
+
+.duo-section-desc {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--duo-ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.duo-inline-code {
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--duo-sheet-2);
+  border: 1px solid var(--duo-line);
+  color: var(--duo-ink);
+  overflow-wrap: anywhere;
+}
+
+.duo-fb-channels {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  margin-top: 10px;
+}
+
+.duo-fb-ch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.duo-mode-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.duo-cloud-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.duo-input-code {
+  flex: 0 1 160px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.duo-room-code-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--duo-line);
+  background: color-mix(in srgb, var(--duo-accent) 8%, var(--duo-sheet-2));
+}
+
+.duo-room-code {
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--duo-ink);
+}
+
+.duo-room-meta {
+  font-size: 12px;
+  color: var(--duo-ink-soft);
+}
+
+/* ===== 💬 双宠同聊控制台（视觉中心：消息流 + 紧邻收件切换与输入区） ===== */
+.duo-chat-card {
+  margin: 0 0 10px;
+  padding: 12px 14px 13px;
+  border-color: color-mix(in srgb, var(--duo-accent) 28%, var(--duo-line));
+  box-shadow: var(--duo-shadow-soft);
+}
+
+.duo-chat-head {
+  margin-bottom: 8px;
+}
+
+.duo-audience-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--duo-accent) 14%, var(--duo-sheet-2));
+  color: var(--duo-ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.duo-chat-feed-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+.duo-chat-feed {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  min-height: 184px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 10px 10px;
+  border: 1px solid var(--duo-line);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+  background: var(--duo-paper-2);
+}
+
+.duo-chat-dock {
+  padding: 9px 10px 10px;
+  border: 1px solid var(--duo-line);
+  border-radius: 0 0 10px 10px;
+  background: var(--duo-sheet);
+}
+
+.duo-chat-scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 7px;
+}
+
+.duo-scope-label {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--duo-ink-soft);
+  white-space: nowrap;
+}
+
+.duo-chat-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+}
+
+.duo-chat-cap {
+  padding: 3px 10px;
+  border: 1px solid var(--duo-line);
+  border-radius: 999px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+  font-family: var(--duo-font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.duo-chat-cap:hover:not(:disabled) {
+  border-color: var(--duo-accent);
+  color: var(--duo-ink);
+}
+
+.duo-chat-cap.is-active {
+  background: color-mix(in srgb, var(--duo-accent) 16%, var(--duo-sheet));
+  border-color: var(--duo-accent);
+  color: var(--duo-ink);
+  font-weight: 700;
+}
+
+.duo-chat-cap:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.duo-chat-new-badge {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 2;
+  max-width: calc(100% - 24px);
+  padding: 4px 11px;
+  border: 1px solid color-mix(in srgb, var(--duo-accent) 45%, var(--duo-line));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--duo-accent) 18%, var(--duo-sheet));
+  color: var(--duo-ink);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.duo-chat-new-badge[hidden] {
+  display: none;
+}
+
+.duo-anchor-notice {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--duo-warn) 12%, var(--duo-sheet));
+  color: var(--duo-ink-soft);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-chat-empty {
+  margin: auto;
+  text-align: center;
+  color: var(--duo-ink-soft);
+  font-size: 12.5px;
+}
+
+.duo-chat-msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 9px;
+  border-left: 3px solid transparent;
+  border-radius: 0 8px 8px 0;
+}
+
+.duo-chat-msg.is-human {
+  border-left-color: var(--duo-accent);
+  background: color-mix(in srgb, var(--duo-accent) 7%, var(--duo-sheet));
+}
+
+.duo-chat-msg.is-pet {
+  border-left-color: var(--duo-warn);
+  background: var(--duo-sheet);
+}
+
+.duo-chat-avatar {
+  flex: 0 0 auto;
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+.duo-chat-bubble {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.duo-chat-meta {
+  font-size: 11.5px;
+  color: var(--duo-ink-soft);
+}
+
+.duo-chat-meta strong {
+  color: var(--duo-ink);
+}
+
+.duo-chat-target {
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--duo-accent) 13%, var(--duo-sheet-2));
+  color: var(--duo-ink);
+  font-weight: 600;
+}
+
+.duo-chat-time {
+  margin-left: 6px;
+  color: var(--duo-ink-soft);
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+
+.duo-chat-text {
+  margin-top: 2px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  color: var(--duo-ink);
+}
+
+.duo-chat-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 0;
+}
+
+.duo-chat-input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--duo-line-2);
+  border-radius: 9px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink);
+  font-family: var(--duo-font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.duo-chat-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.duo-compose-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--duo-ink-soft);
+  white-space: nowrap;
+}
+
+/* ===== 同居协作动态（去嵌套厚框，改细分割行） ===== */
+.duo-coop-sec-title {
+  margin-top: 6px;
+}
+
+.duo-coop-section:first-of-type .duo-coop-sec-title {
+  margin-top: 2px;
+}
+
+.duo-coop-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 2px;
+}
+
+.duo-coop-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 6px 0;
+  border-top: 1px dashed var(--duo-line);
+  color: var(--duo-ink);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-coop-item:first-child {
+  border-top: 0;
+}
+
+.duo-coop-item .duo-muted {
+  font-size: 11.5px;
+}
+
+/* ===== 「？」帮助弹窗 ===== */
+.duo-help-btn {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--duo-line-strong);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--duo-ink-soft);
+  font-family: var(--duo-font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 20px;
+  cursor: pointer;
+}
+
+.duo-help-btn:hover {
+  color: var(--duo-ink);
+  border-color: var(--duo-accent);
+  background: var(--duo-sheet-2);
+}
+
+.duo-help-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 18px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--duo-ink) 34%, transparent);
+}
+
+.duo-help-dialog {
+  width: 100%;
+  max-width: 560px;
+  max-height: min(82vh, 100%);
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--duo-line);
+  border-radius: 14px;
+  background: var(--duo-sheet);
+  color: var(--duo-ink);
+  box-shadow: var(--duo-shadow-dialog);
+}
+
+.duo-help-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0 0 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px dashed var(--duo-line);
+}
+
+.duo-help-tab {
+  padding: 3px 9px;
+  border: 1px solid var(--duo-line);
+  border-radius: 999px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+  font-family: var(--duo-font-sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.duo-help-tab:hover {
+  border-color: var(--duo-accent);
+  color: var(--duo-ink);
+}
+
+.duo-help-tab.is-active {
+  background: var(--duo-btn-bg);
+  border-color: transparent;
+  color: var(--duo-btn-fg);
+}
+
+.duo-help-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-family: var(--duo-font-serif);
+  font-size: 15px;
+}
+
+.duo-help-body {
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+
+.duo-help-body p {
+  margin: 6px 0;
+}
+
+.duo-help-body ul {
+  margin: 6px 0;
+  padding-left: 18px;
+}
+
+.duo-help-body li {
+  margin: 3px 0;
+}
+
+/* ===== 告警条、状态芯片 ===== */
+.duo-clock-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1.5px dashed var(--duo-warn);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--duo-warn) 14%, var(--duo-sheet));
+  color: var(--duo-ink);
+  font-size: 12px;
+}
+
+.duo-drawer[hidden] {
+  display: none;
+}
+
+.duo-state-chip {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.duo-state-online {
+  background: color-mix(in srgb, var(--duo-ok) 15%, var(--duo-sheet));
+  color: color-mix(in srgb, var(--duo-ok) 68%, var(--duo-ink));
+}
+
+.duo-state-sleep,
+.duo-state-offline {
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+}
+
+.duo-icebreakers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin: auto;
+}
+
+.duo-round-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--duo-accent) 13%, var(--duo-sheet));
+  color: var(--duo-ink);
+  font-size: 12px;
+}
+
+/* ===== 🧊 冰箱贴墙 ===== */
+.duo-fridge {
+  padding: 9px 14px;
+}
+
+.duo-fridge[open] {
+  padding: 11px 14px 13px;
+}
+
+.duo-summary {
+  margin-bottom: 0;
+  cursor: pointer;
+}
+
+.duo-fridge[open] .duo-summary {
+  margin-bottom: 8px;
+}
+
+.duo-fridge-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.duo-note {
+  padding: 9px 11px;
+  border: 1px dashed color-mix(in srgb, var(--duo-warn) 46%, var(--duo-line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--duo-warn) 9%, var(--duo-sheet));
+  color: var(--duo-ink);
+  overflow-wrap: anywhere;
+}
+
+:root[data-color-mode="dark"] .duo-note,
+:root[style*="color-scheme: dark"] .duo-note,
+:root[style*="color-scheme:dark"] .duo-note,
+:root[data-theme="dark"] .duo-note {
+  background: color-mix(in srgb, var(--duo-warn) 13%, var(--duo-sheet));
+  color: var(--duo-ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-color-mode="light"]):not([style*="color-scheme: light"]):not([style*="color-scheme:light"]):not([data-theme="light"]) .duo-note {
+    background: color-mix(in srgb, var(--duo-warn) 13%, var(--duo-sheet));
+    color: var(--duo-ink);
+  }
+}
+
+.duo-note-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.duo-note-head .duo-btn {
+  margin-left: auto;
+}
+
+.duo-note-text {
+  margin: 5px 0;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+
+.duo-note-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  color: var(--duo-ink-soft);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+}
+
+.duo-fridge-compose {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.duo-fridge-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.duo-fridge-tools .duo-input {
+  flex: 0 1 auto;
+  width: auto;
+}
+
+.duo-fridge-count {
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.duo-fridge-count.is-over {
+  color: color-mix(in srgb, var(--duo-warn) 68%, var(--duo-ink));
+  font-weight: 700;
+}
+
+/* ===== 同居纪要 ===== */
+.duo-digest-guide {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px dashed color-mix(in srgb, var(--duo-accent) 42%, var(--duo-line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--duo-accent) 8%, var(--duo-sheet));
+  color: var(--duo-ink);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.duo-digest-filters {
+  margin-bottom: 10px;
+}
+
+.duo-digest-filters .duo-input {
+  width: 100%;
+  margin-bottom: 7px;
+}
+
+.duo-digest-filters .duo-chat-targets {
+  margin-bottom: 6px;
+}
+
+.duo-digest-day {
+  margin: 12px 0 6px;
+  font-family: var(--duo-font-serif);
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  color: var(--duo-ink-soft);
+}
+
+.duo-digest-card {
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--duo-line);
+  border-radius: 12px;
+  background: var(--duo-sheet);
+  overflow-wrap: anywhere;
+}
+
+.duo-digest-card.is-superseded {
+  border-style: dashed;
+  background: var(--duo-sheet-2);
+}
+
+.duo-digest-meta-note {
+  margin: 6px 0;
+  padding: 6px 9px;
+  border-radius: 9px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink-soft);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.duo-digest-title {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  color: var(--duo-ink);
+}
+
+.duo-digest-title .duo-tag {
+  margin-left: 6px;
+}
+
+.duo-digest-summary {
+  margin: 6px 0;
+  font-size: 12.5px;
+  color: var(--duo-ink);
+  white-space: pre-wrap;
+}
+
+.duo-digest-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 4px 0 6px;
+}
+
+.duo-digest-raw {
+  margin-bottom: 8px;
+  font-size: 12px;
+}
+
+.duo-digest-raw summary {
+  cursor: pointer;
+  color: var(--duo-ink-soft);
+}
+
+.duo-digest-pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--duo-sheet-2);
+  color: var(--duo-ink);
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ===== 本机三人客厅（纯单行提示或折叠态收紧） ===== */
+.duo-lounge {
+  padding: 6px 14px 0;
+  overflow-wrap: anywhere;
+}
+
+.duo-lounge > .duo-card {
+  margin-bottom: 0;
+}
+
+.duo-lounge > .duo-card:not([open]) {
+  padding: 6px 12px;
+  border-radius: 10px;
+}
+
+.duo-lounge > .duo-card:not([open]) > summary {
+  padding: 0;
+}
+
+.duo-lounge:not(:has(> .duo-card)) {
+  padding: 4px 14px 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--duo-ink-soft);
+}
+
+.duo-lounge:not(:has(> .duo-card)) + .duo-root {
+  padding-top: 8px;
+}
+
+.duo-lounge summary {
+  cursor: pointer;
+  padding: 3px 0;
+}
+
+.duo-lounge summary strong {
+  font-family: var(--duo-font-serif);
+  font-size: 14px;
+  margin-right: 6px;
+}
+
+.duo-lounge [data-guide],
+.duo-lounge [data-verify],
+.duo-lounge small {
+  color: var(--duo-ink-soft);
+}
+
+.duo-lounge [data-verify]:not([open]) > :not(summary) {
+  display: none;
+}
+
+.duo-lounge [data-verify] ul {
+  padding: 0;
+  list-style: none;
+}
+
+.duo-lounge [data-verify] samp {
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--duo-ink);
+  user-select: all;
+}
+
+.duo-lounge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.duo-lounge-row > *,
+.duo-lounge select {
+  max-width: 100%;
+}
+
+.duo-lounge-row .duo-tag {
+  white-space: normal;
+}
+
+.duo-lounge-row code {
+  font-family: var(--duo-font-mono);
+  font-variant-numeric: tabular-nums;
+  user-select: all;
+  color: var(--duo-accent-ink);
+}
+
+.duo-lounge label {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 140px;
+}
+
+.duo-lounge .duo-lounge-people {
+  margin: 8px 0 0;
+}
+
+.duo-lounge-people .duo-tag {
+  font-family: var(--duo-font-sans);
+  font-size: 12.5px;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.duo-lounge-compose {
+  padding-top: 10px;
+  border-top: 1px solid var(--duo-line);
+}
+
+.duo-lounge-compose label:first-child {
+  flex: 3 1 165px;
+}
+
+.duo-lounge-compose label:last-child {
+  flex: 1 1 85px;
+}
+
+.duo-lounge .duo-input {
+  font: inherit;
+}
+
+.duo-lounge textarea {
+  width: 100%;
+  resize: vertical;
+  font: inherit;
+}
+
+.duo-lounge-actions .duo-muted {
+  margin-inline-start: auto;
+}
+
+.duo-lounge-actions [role="status"]:not(:empty) {
+  flex: 1 1 195px;
+}
+
+.duo-lounge-actions [role="status"]:not(:empty) + .duo-muted {
+  display: none;
+}
+
+.duo-lounge-recent {
+  margin-top: 14px;
+}
+
+.duo-lounge-recent strong {
+  font-size: 14px;
+}
+
+.duo-lounge-footer {
+  justify-content: space-between;
+  margin-bottom: 0;
+}
+
+.duo-lounge-address {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 5px;
+}
+
+.duo-lounge-address strong {
+  color: var(--duo-accent-ink);
+  font-size: 14px;
+}
+
+.duo-lounge small {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.duo-lounge-feed {
+  padding: 0;
+  list-style: none;
+  max-height: 315px;
+  overflow-y: auto;
+}
+
+.duo-lounge-post {
+  padding: 10px 12px;
+  margin: 6px 0;
+  background: var(--duo-sheet-2);
+  border-radius: 10px;
+}
+
+.duo-lounge-post.is-new {
+  border-inline-start: 3px solid var(--duo-accent);
+}
+
+.duo-lounge-post p {
+  margin: 5px 0;
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+
+.duo-lounge [role="status"] {
+  color: var(--duo-ink);
+}
+
+/* ===== 容器查询 + 视口兜底（适配宿主 520px 窄容器与 380px 手机） ===== */
+@container duo (max-width: 620px) {
+  .duo-board,
+  .duo-grid,
+  .duo-fridge-grid,
+  .duo-pet-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .duo-board .duo-seat + .duo-seat {
+    border-left: 0;
+    border-top: 1px solid var(--duo-line);
+  }
+
+  .duo-compose-hint {
+    display: none;
+  }
+}
+
+@container duo (max-width: 480px) {
+  .duo-cloud-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .duo-input-code {
+    flex: 1 1 auto;
+  }
+
+  .duo-room-code-box {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .duo-gov-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .duo-chat-actions {
+    justify-content: stretch;
+  }
+
+  .duo-chat-actions .duo-btn {
+    flex: 1 1 auto;
+  }
+
+  .duo-btn {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 640px) {
+  .duo-board,
+  .duo-grid,
+  .duo-fridge-grid,
+  .duo-pet-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .duo-board .duo-seat + .duo-seat {
+    border-left: 0;
+    border-top: 1px solid var(--duo-line);
+  }
+
+  .duo-compose-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .duo-root {
+    padding: 8px 10px 16px;
+  }
+
+  .duo-lounge:not(:has(> .duo-card)) {
+    padding: 4px 10px 0;
+  }
+
+  .duo-card,
+  .duo-digest-card,
+  .duo-fridge {
+    padding: 10px 12px;
+  }
+
+  .duo-title {
+    font-size: 19px;
+  }
+}
+
+@media (max-width: 480px) {
+  .duo-cloud-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .duo-input-code {
+    flex: 1 1 auto;
+  }
+
+  .duo-room-code-box {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  .duo-gov-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .duo-chat-actions .duo-btn {
+    flex: 1 1 auto;
+  }
+
+  .duo-btn {
+    white-space: normal;
+  }
+}
+
+/* ===== 通用无障碍减弱动效 ===== */
+@media (prefers-reduced-motion: reduce) {
+  .duo-root *,
+  .duo-root *::before,
+  .duo-root *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
