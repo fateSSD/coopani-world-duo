@@ -26,6 +26,7 @@ import {
 import {
   mapExhibitHubError,
   PLAY_EXHIBIT_ERROR_ZH,
+  PLAY_EXHIBIT_TERMINAL_STATUSES,
   PlayExhibitHubClient,
   type PlayExhibitView,
 } from './play-exhibit-hub-client.ts';
@@ -5684,7 +5685,9 @@ export class DuoWorld implements World {
       const scanned = scanEntries(ex.items);
       if (scanned.privateHit) return fail('PRIVATE_ITEM_FORBIDDEN', 403);
       if (scanned.hit) return { ok: true, ...scanned.hit, source: 'exhibitableItems' };
-      return ex.truncated ? fail('LIFE_INVENTORY_TRUNCATED', 409) : fail('ITEM_NOT_OWNED', 403);
+      return ex.truncated
+        ? fail('LIFE_INVENTORY_TRUNCATED', 409, '新版 exhibitableItems 清单已标记 truncated=true 且未包含该项，无法确认归属，已暂停摆放。')
+        : fail('ITEM_NOT_OWNED', 403);
     }
 
     if (!isFreshTs(topUpdatedMs)) return fail('LIFE_SNAPSHOT_STALE', 409);
@@ -5702,7 +5705,11 @@ export class DuoWorld implements World {
     if (hit) return { ok: true, ...hit, source: 'legacy' };
     const gsCount = Number(gs?.count);
     if (Number.isFinite(gsCount) && gsCount > gsItems.length) {
-      return fail('LIFE_INVENTORY_TRUNCATED', 409);
+      return fail(
+        'LIFE_INVENTORY_TRUNCATED',
+        409,
+        '当前旧版快照仅导出前 40 件可赠物品且未包含该项，无法确认归属（请升级模拟鱼生以导出完整 exhibitableItems 清单）。',
+      );
     }
     return fail('ITEM_NOT_OWNED', 403);
   }
@@ -5739,7 +5746,12 @@ export class DuoWorld implements World {
     }
     return {
       ...view,
+      participants: (view.participants || []).map((p) => ({
+        ...p,
+        displayName: wrapPlain(p.petId || '成员昵称', p.displayName),
+      })),
       theme: wrapStr('展览主题', view.theme),
+      roomZone: wrapStr('展览展区', view.roomZone),
       cornerLabel: wrapPlain('展览角落', view.cornerLabel),
       note: wrapPlain('展览备注', view.note),
       themeProposals: (view.themeProposals || []).map((tp) => ({
@@ -5752,6 +5764,7 @@ export class DuoWorld implements World {
         ? {
             ...view.preview,
             theme: wrapStr('预览主题', view.preview.theme),
+            roomZone: wrapStr('预览展区', view.preview.roomZone),
             cornerLabel: wrapPlain('预览角落', view.preview.cornerLabel),
             note: wrapPlain('预览备注', view.preview.note),
           }
@@ -5760,6 +5773,7 @@ export class DuoWorld implements World {
         ? {
             ...view.published,
             theme: wrapStr('已发布主题', view.published.theme),
+            roomZone: wrapStr('已发布展区', view.published.roomZone),
             cornerLabel: wrapPlain('已发布角落', view.published.cornerLabel),
             items: (view.published.items || []).map(wrapPubItem),
           }
@@ -5783,6 +5797,18 @@ export class DuoWorld implements World {
         error: { code: 'UNKNOWN_ACTION', status: 400, message: '已禁用旧 approve_display 别名，请统一使用强制校号的 consent_display。' },
       };
     }
+    const knownOps = new Set([
+      'list', 'get', 'create', 'propose_theme', 'select_theme',
+      'pick_item', 'write_tag', 'generate_preview', 'consent_display',
+      'withdraw_item', 'revoke_display', 'set_share', 'approve_share_guests',
+      'withdraw_exhibit',
+    ]);
+    if (!knownOps.has(op)) {
+      return {
+        ok: false,
+        error: { code: 'UNKNOWN_ACTION', status: 400, message: `不支持的同屋小展览动作：${op}` },
+      };
+    }
     const url = this.resolveCloudHubUrl();
     if (!url) {
       return {
@@ -5790,11 +5816,64 @@ export class DuoWorld implements World {
         error: { code: 'INVALID_HUB_URL', status: 0, message: '未配置有效的 Hub 地址，请在设置中填写 cloudHubUrl。' },
       };
     }
+    const isPosInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 1;
+    const isNonNegInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    const id = typeof req.id === 'string' ? req.id : '';
+    const revRequiredOps = new Set([
+      'propose_theme', 'select_theme', 'pick_item', 'write_tag', 'generate_preview',
+      'consent_display', 'withdraw_item', 'revoke_display', 'set_share',
+      'approve_share_guests', 'withdraw_exhibit',
+    ]);
+    // 纯本地参数与背包校验前置到 ensureCloudHubAuth 之前，冷启动无凭证缓存时非法调用严格 0 HTTP。
+    if ((op === 'get' || revRequiredOps.has(op)) && !id.trim()) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION_ERROR', status: 400, message: '缺少展览编号。' },
+      };
+    }
+    if (revRequiredOps.has(op) && !isPosInt(req.expectedRev)) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION_ERROR', status: 400, message: 'expectedRev 必须为正整数。' },
+      };
+    }
+    if (op === 'consent_display') {
+      if (typeof req.consent !== 'boolean' || !isPosInt(req.expectedPreviewRev)) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION_ERROR', status: 400, message: 'consent_display 必须显式传入布尔值 consent 与正整数 expectedPreviewRev。' },
+        };
+      }
+      if (req.expectedDecisionSeq !== undefined && !isNonNegInt(req.expectedDecisionSeq)) {
+        return {
+          ok: false,
+          error: { code: 'VALIDATION_ERROR', status: 400, message: 'expectedDecisionSeq 必须为非负整数。' },
+        };
+      }
+    }
+    if (op === 'approve_share_guests' && req.expectedShareRev !== undefined && !isNonNegInt(req.expectedShareRev)) {
+      return {
+        ok: false,
+        error: { code: 'VALIDATION_ERROR', status: 400, message: 'expectedShareRev 必须为非负整数。' },
+      };
+    }
+    const cachedAuth = this.cloudAuth && this.cloudAuth.hubUrl === url
+      ? this.cloudAuth
+      : readCloudHubAuth(this.opts.dataDir, url);
+    let verifiedPick: { itemId: string; name: string } | null = null;
+    if (op === 'pick_item') {
+      const checked = this.resolveLocalExhibitItem(typeof req.itemId === 'string' ? req.itemId : '', cachedAuth?.petId);
+      if (!checked.ok) {
+        return {
+          ok: false,
+          error: { code: checked.code, status: checked.status, message: checked.message },
+        };
+      }
+      verifiedPick = { itemId: checked.itemId, name: checked.name };
+    }
     try {
       const myName = this.resolvePetName();
-      const auth = this.cloudAuth && this.cloudAuth.hubUrl === url
-        ? this.cloudAuth
-        : await ensureCloudHubAuth(this.opts.dataDir, url, myName);
+      const auth = cachedAuth ?? await ensureCloudHubAuth(this.opts.dataDir, url, myName);
       if (this.resolveMode() === 'cloud') this.cloudAuth = auth;
       const ownerBoundOps = ['consent_display', 'withdraw_item', 'revoke_display', 'approve_share_guests'];
       if (opts.caller === 'tool' && ownerBoundOps.includes(op)) {
@@ -5810,8 +5889,7 @@ export class DuoWorld implements World {
         ? auth.petId
         : (typeof req.ownerPetId === 'string' ? req.ownerPetId : undefined);
       const exh = new PlayExhibitHubClient(url, auth.token, auth.petId);
-      const id = typeof req.id === 'string' ? req.id : '';
-      const rev = Number(req.expectedRev);
+      const rev = req.expectedRev as number;
       const key = typeof req.idempotencyKey === 'string' ? req.idempotencyKey : undefined;
       const strArr = (v: unknown) =>
         Array.isArray(v)
@@ -5856,15 +5934,8 @@ export class DuoWorld implements World {
           note: typeof req.note === 'string' ? req.note : undefined,
         }, key);
       } else if (op === 'pick_item') {
-        const checked = this.resolveLocalExhibitItem(typeof req.itemId === 'string' ? req.itemId : '', auth.petId);
-        if (!checked.ok) {
-          return {
-            ok: false,
-            error: { code: checked.code, status: checked.status, message: checked.message },
-          };
-        }
-        const label = typeof req.label === 'string' && req.label.trim() ? req.label.trim() : checked.name;
-        data = await exh.pickItem(id, rev, { itemId: checked.itemId, label }, key);
+        const label = typeof req.label === 'string' && req.label.trim() ? req.label.trim() : verifiedPick!.name;
+        data = await exh.pickItem(id, rev, { itemId: verifiedPick!.itemId, label }, key);
       } else if (op === 'write_tag') {
         data = await exh.writeTag(id, rev, {
           itemOwnerPetId: typeof req.itemOwnerPetId === 'string' ? req.itemOwnerPetId : '',
@@ -5875,8 +5946,8 @@ export class DuoWorld implements World {
       } else if (op === 'consent_display') {
         data = await exh.consentDisplay(id, rev, {
           consent: req.consent as boolean,
-          expectedPreviewRev: typeof req.expectedPreviewRev === 'number' ? req.expectedPreviewRev : Number.NaN,
-          expectedDecisionSeq: typeof req.expectedDecisionSeq === 'number' ? req.expectedDecisionSeq : undefined,
+          expectedPreviewRev: req.expectedPreviewRev as number,
+          expectedDecisionSeq: req.expectedDecisionSeq as number | undefined,
           ownerPetId: boundOwnerPetId,
         }, key);
       } else if (op === 'withdraw_item') {
@@ -5891,16 +5962,15 @@ export class DuoWorld implements World {
       } else if (op === 'approve_share_guests') {
         data = await exh.approveShareGuests(id, rev, {
           guestPetIds: strArr(req.guestPetIds),
-          expectedShareRev: req.expectedShareRev !== undefined ? Number(req.expectedShareRev) : undefined,
+          expectedShareRev: req.expectedShareRev as number | undefined,
           ownerPetId: boundOwnerPetId,
         }, key);
-      } else if (op === 'withdraw_exhibit') {
-        data = await exh.withdrawExhibit(id, rev, typeof req.reason === 'string' ? req.reason : '', key);
       } else {
-        return {
-          ok: false,
-          error: { code: 'UNKNOWN_ACTION', status: 400, message: `不支持的同屋小展览动作：${op}` },
-        };
+        data = await exh.withdrawExhibit(id, rev, typeof req.reason === 'string' ? req.reason : '', key);
+      }
+      if (op !== 'list' && op !== 'get') {
+        this.playExhibitPushGen += 1;
+        this.playExhibitPendingSigMem = '';
       }
       return {
         ok: true,
@@ -5967,6 +6037,7 @@ export class DuoWorld implements World {
           throw err;
         }
         if (this.stopped || gen !== this.runGen) return;
+        if (PLAY_EXHIBIT_TERMINAL_STATUSES.has(view.status)) continue;
         const label = view.code || view.id;
         if (view.viewerRole === 'guest') {
           if (view.displayedItems.length > 0) {
@@ -5988,6 +6059,7 @@ export class DuoWorld implements World {
           mine &&
           mySlot &&
           view.previewRev > 0 &&
+          !(mine.revokedPreviewRevs || []).includes(view.previewRev) &&
           (mine.state !== 'displayed' || mine.publishedPreviewRev !== view.previewRev)
         ) {
           todos.push({
@@ -6028,7 +6100,8 @@ export class DuoWorld implements World {
           },
           { trigger: 'piggyback' },
         );
-      } else if (!sig && prevSig) {
+      } else if (!sig) {
+        this.playExhibitPushGen += 1;
         this.playExhibitPendingSigMem = '';
         this.runtimeMeta.lastPlayExhibitPendingSig = '';
       }

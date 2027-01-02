@@ -91,7 +91,7 @@ export const PLAY_EXHIBIT_ERROR_ZH: Readonly<Record<string, string>> = {
   LIFE_SNAPSHOT_STALE: '模拟鱼生背包快照已超过 24 小时未更新，已暂停摆放，请先刷新模拟鱼生。',
   LIFE_SNAPSHOT_CORRUPT: '模拟鱼生背包快照（life-public.json）已损坏，无法核验归属，已暂停摆放。',
   LIFE_QUARANTINED: '模拟鱼生当前处于对账隔离状态，暂不可核验背包或摆放物品。',
-  LIFE_INVENTORY_TRUNCATED: '当前旧版快照仅导出前 40 件可赠物品且未包含该项，无法确认归属（请升级模拟鱼生以导出完整 exhibitableItems 清单）。',
+  LIFE_INVENTORY_TRUNCATED: '本实例模拟鱼生背包快照已截断且未包含该项，无法确认归属，已暂停摆放。',
   LIFE_INVENTORY_UNAVAILABLE: '当前未启用模拟鱼生或缺少 life-public.json，无法核验背包归属，已暂停摆放。',
   SLOT_OCCUPIED_WAIT_PEER: '目标展位正被其他已发布展品占用，请等待对方确认新排位或重新生成预览后再确认。',
   ACK_KINDS_REQUIRED: '批量确认事件游标时必须显式指定 kinds，严禁跨扩展盲吞未读事件。',
@@ -753,7 +753,7 @@ export class PlayExhibitHubClient {
     if (!(PLAY_EXHIBIT_ACTIONS as readonly string[]).includes(action)) {
       throw new PlayExhibitHubError('UNKNOWN_ACTION', `${PLAY_EXHIBIT_ERROR_ZH.UNKNOWN_ACTION}（${action}）`, 400);
     }
-    if (!Number.isInteger(expectedRev) || expectedRev < 1) {
+    if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 1) {
       throw new PlayExhibitHubError('VALIDATION_ERROR', 'expectedRev 必须为正整数。', 400);
     }
     const id = idOrCode.trim();
@@ -824,7 +824,7 @@ export class PlayExhibitHubClient {
     if (typeof input.consent !== 'boolean') {
       throw new PlayExhibitHubError('VALIDATION_ERROR', 'consent 必须为布尔值。', 400);
     }
-    if (!Number.isInteger(input.expectedPreviewRev) || input.expectedPreviewRev < 1) {
+    if (typeof input.expectedPreviewRev !== 'number' || !Number.isSafeInteger(input.expectedPreviewRev) || input.expectedPreviewRev < 1) {
       throw new PlayExhibitHubError('VALIDATION_ERROR', 'consent_display 必须显式传入正整数 expectedPreviewRev。', 400);
     }
     return this.runAction(id, rev, 'consent_display', {
@@ -860,12 +860,18 @@ export class PlayExhibitHubClient {
   }
 
   /** 扩客逐物放行：仅物主本人可放行已受邀名单内的外客查看自己已展示物品。 */
-  approveShareGuests(
+  async approveShareGuests(
     id: string,
     rev: number,
     input: { guestPetIds: string[]; expectedShareRev?: number; ownerPetId?: string },
     key?: string,
   ): Promise<PlayExhibitView> {
+    if (
+      input.expectedShareRev !== undefined
+      && (typeof input.expectedShareRev !== 'number' || !Number.isSafeInteger(input.expectedShareRev) || input.expectedShareRev < 0)
+    ) {
+      throw new PlayExhibitHubError('VALIDATION_ERROR', 'expectedShareRev 必须为非负整数。', 400);
+    }
     const guestPetIds = [...new Set((input.guestPetIds || []).map((x) => x.trim()).filter(Boolean))];
     return this.runAction(id, rev, 'approve_share_guests', {
       guestPetIds,
@@ -878,6 +884,9 @@ export class PlayExhibitHubClient {
   async withdrawExhibit(idOrCode: string, expectedRev: number, reason = '', key?: string): Promise<PlayExhibitView> {
     const id = idOrCode.trim();
     if (!id) throw new PlayExhibitHubError('VALIDATION_ERROR', '缺少展览编号。', 400);
+    if (typeof expectedRev !== 'number' || !Number.isSafeInteger(expectedRev) || expectedRev < 1) {
+      throw new PlayExhibitHubError('VALIDATION_ERROR', 'expectedRev 必须为正整数。', 400);
+    }
     const out = await this.request<unknown>('POST', `/v1/play/activities/${encodeURIComponent(id)}/withdraw`, {
       idempotencyKey: makeIdempotencyKey(key),
       body: {
