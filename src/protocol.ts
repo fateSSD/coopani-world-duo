@@ -497,6 +497,12 @@ export interface DuoRuntimeMeta {
   lastSyncedDigestUpdatedAtMs: number;
   /** 防重复推同一批未读冰箱贴快照。 */
   lastFridgeUnreadSig: string;
+  /** 同屋小展览（room_exhibit）事件游标作用域、游标与待办轻提示指纹。 */
+  playExhibitCursorScope?: string;
+  lastPlayExhibitEventId?: number;
+  lastPlayExhibitPendingSig?: string;
+  /** 已实际投递过新玩法一次性备忘的版本号（去空白截断 32 字）。 */
+  lastFeatureGuideVer?: string;
 }
 
 export const FRIDGE_TEXT_MAX = 120;
@@ -1017,6 +1023,14 @@ export function loadDuoRuntimeMeta(dataDir: string): DuoRuntimeMeta {
       lastSyncedDigestUpdatedAtMs: typeof raw.lastSyncedDigestUpdatedAtMs === 'number' && Number.isFinite(raw.lastSyncedDigestUpdatedAtMs)
         ? raw.lastSyncedDigestUpdatedAtMs
         : 0,
+      playExhibitCursorScope: typeof raw.playExhibitCursorScope === 'string' ? raw.playExhibitCursorScope : '',
+      lastPlayExhibitEventId: typeof raw.lastPlayExhibitEventId === 'number' && Number.isSafeInteger(raw.lastPlayExhibitEventId) && raw.lastPlayExhibitEventId >= 0
+        ? raw.lastPlayExhibitEventId
+        : 0,
+      lastPlayExhibitPendingSig: typeof raw.lastPlayExhibitPendingSig === 'string' ? raw.lastPlayExhibitPendingSig : '',
+      lastFeatureGuideVer: typeof raw.lastFeatureGuideVer === 'string'
+        ? clipChars(raw.lastFeatureGuideVer.trim(), 32)
+        : '',
     };
   } catch {
     return base;
