@@ -428,6 +428,13 @@ test('端到端 Hub 实联（fcf7c27 / B6 4b38c83）：全流程、撤物留原�
   const authG = await ensureCloudHubAuth(g.dataDir, hub.url, '旧友G');
   const authH = await ensureCloudHubAuth(h.dataDir, hub.url, '新友H');
   const authS = await ensureCloudHubAuth(s.dataDir, hub.url, '路人S');
+  const seedLife = (dir, items) => writeFileSync(join(dir, 'life-public.json'), JSON.stringify({
+    updatedAtMs: Date.now(),
+    exhibitableItems: { version: 1, sampledAtMs: Date.now(), truncated: false, items },
+  }), 'utf8');
+  seedLife(a.dataDir, [{ id: 'bm-1', name: '铜书签', category: 'collectible' }]);
+  seedLife(b.dataDir, [{ id: 'cup-1', name: '白瓷杯', category: 'decor' }]);
+  seedLife(g.dataDir, [{ id: 'hack', name: '外客私物', category: 'collectible' }]);
 
   for (const u of [a, b, g, h, s]) await u.world.start({ log: { info() {}, warn() {}, error() {} } });
 
@@ -648,6 +655,10 @@ test('真无头 Chrome CDP：面板点击全链路、防 XSS/防双转义、外�
   const authA = await ensureCloudHubAuth(a.dataDir, hub.url, '小银鱼');
   const authB = await ensureCloudHubAuth(b.dataDir, hub.url, '克罗艾');
   const authG = await ensureCloudHubAuth(g.dataDir, hub.url, '友G');
+  writeFileSync(join(a.dataDir, 'life-public.json'), JSON.stringify({
+    updatedAtMs: Date.now(),
+    exhibitableItems: { version: 1, sampledAtMs: Date.now(), truncated: false, items: [{ id: 'shell-1', name: '贝壳', category: 'collectible' }] },
+  }), 'utf8');
   for (const u of [a, b, g]) await u.world.start({ log: { info() {}, warn() {}, error() {} } });
 
   const actors = { a, b, g };

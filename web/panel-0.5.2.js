@@ -2777,6 +2777,9 @@ function mountExhibit(ctx, pair) {
         <div class="duo-exhibit-row">
           <input type="text" class="duo-input" data-exhibit-field="newZone" value="${esc(drafts.newZone)}" placeholder="公共展区（如客厅）" maxlength="40"${dis} />
           <input type="text" class="duo-input" data-exhibit-field="newCorner" value="${esc(drafts.newCorner)}" placeholder="角落（可选）" maxlength="40"${dis} />
+        </div>
+        <div class="duo-exhibit-row">
+          <input type="text" class="duo-input" data-exhibit-field="newNote" value="${esc(drafts.newNote)}" placeholder="备注（可选，200 字内）" maxlength="200"${dis} />
           <button type="button" class="duo-btn duo-btn-xs" data-exhibit-action="create"${dis}>发起展览</button>
         </div>
       </div>
@@ -2788,9 +2791,15 @@ function mountExhibit(ctx, pair) {
       ${active ? (active.viewerRole === 'guest' ? renderGuest(active) : renderResident(active)) : listHtml}
     </details>`;
 
+    const findByAttr = (attr, val) => {
+      for (const el of box.querySelectorAll(`[${attr}]`)) {
+        if (el.getAttribute(attr) === val) return el;
+      }
+      return null;
+    };
     let nextFocus = null;
-    if (fField) nextFocus = box.querySelector(`[data-exhibit-field="${fField}"]`);
-    else if (fTagOwner) nextFocus = box.querySelector(`[data-exhibit-tag-owner="${fTagOwner}"]`);
+    if (fField) nextFocus = findByAttr('data-exhibit-field', fField);
+    else if (fTagOwner) nextFocus = findByAttr('data-exhibit-tag-owner', fTagOwner);
     if (nextFocus && typeof nextFocus.focus === 'function') {
       nextFocus.focus({ preventScroll: true });
       if (selStart !== null && typeof nextFocus.setSelectionRange === 'function') {

@@ -80,6 +80,21 @@ export const PLAY_EXHIBIT_ERROR_ZH: Readonly<Record<string, string>> = {
   RESPONSE_TOO_LARGE: 'Hub 响应体超过 1MB 上限。',
   INVALID_JSON: 'Hub 返回了非 JSON 响应。',
   SIDE_EFFECT_INVARIANT_VIOLATION: 'Hub 返回了非法的租约/账本/归属副作用标志，已拒绝采信。',
+  ITEM_NOT_OWNED: '本实例模拟鱼生背包中未找到该物品，仅可摆放本人真实拥有的物品。',
+  PRIVATE_ITEM_FORBIDDEN: '卧室或私密物品严禁用于同屋小展览。',
+  NOT_ITEM_OWNER: '仅物主本人可操作该物品。',
+  ITEM_NOT_WILLING_TO_DISPLAY: '该物品尚未标记为可展示，已暂停摆放。',
+  ITEM_ALREADY_EXHIBITED: '该物品已在当前展览中，请勿重复摆放。',
+  LABEL_NOT_ALLOWED: '当前展签内容或权限不符合要求，未能写入。',
+  PREVIEW_REQUIRED: '请先生成布局预览并核对后再确认展示。',
+  ITEM_NOT_IN_PREVIEW: '该物品不在当前预览中，请重新生成预览。',
+  LIFE_SNAPSHOT_STALE: '模拟鱼生背包快照已超过 24 小时未更新，已暂停摆放，请先刷新模拟鱼生。',
+  LIFE_SNAPSHOT_CORRUPT: '模拟鱼生背包快照（life-public.json）已损坏，无法核验归属，已暂停摆放。',
+  LIFE_QUARANTINED: '模拟鱼生当前处于对账隔离状态，暂不可核验背包或摆放物品。',
+  LIFE_INVENTORY_TRUNCATED: '当前旧版快照仅导出前 40 件可赠物品且未包含该项，无法确认归属（请升级模拟鱼生以导出完整 exhibitableItems 清单）。',
+  LIFE_INVENTORY_UNAVAILABLE: '当前未启用模拟鱼生或缺少 life-public.json，无法核验背包归属，已暂停摆放。',
+  SLOT_OCCUPIED_WAIT_PEER: '目标展位正被其他已发布展品占用，请等待对方确认新排位或重新生成预览后再确认。',
+  ACK_KINDS_REQUIRED: '批量确认事件游标时必须显式指定 kinds，严禁跨扩展盲吞未读事件。',
 };
 
 export interface PlayExhibitErrorPayload {
@@ -122,6 +137,19 @@ export function mapExhibitHubError(err: unknown): PlayExhibitErrorPayload {
     status: 0,
     message: err instanceof Error ? err.message : String(err),
   };
+}
+
+export interface PlayHubEvent {
+  id: number;
+  activityId: string;
+  activityRev: number;
+  eventType: string;
+  kind: string;
+  code: string;
+  activityStatus: string;
+  currentRev: number;
+  payload: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface ExhibitParticipantView {
@@ -574,7 +602,7 @@ export class PlayExhibitHubClient {
     return (parsed.data !== undefined ? parsed.data : parsed) as T;
   }
 
-  async listExhibits(opts: { direction?: 'all' | 'sent' | 'received'; statuses?: string[]; q?: string; limit?: number } = {}): Promise<{
+  async listExhibits(opts: { direction?: 'all' | 'sent' | 'received'; statuses?: string[]; q?: string; limit?: number; includeSharedGuest?: boolean } = {}): Promise<{
     serverNow: string;
     activities: PlayExhibitView[];
   }> {
@@ -582,12 +610,89 @@ export class PlayExhibitHubClient {
     if (opts.direction) q.set('direction', opts.direction);
     if (opts.statuses?.length) q.set('status', opts.statuses.join(','));
     if (opts.q?.trim()) q.set('q', opts.q.trim());
+    if (opts.includeSharedGuest === true) q.set('includeSharedGuest', 'true');
     if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) q.set('limit', String(Math.floor(opts.limit)));
     const data = await this.request<{ serverNow?: string; activities?: unknown[] }>('GET', `/v1/play/activities?${q.toString()}`);
     return {
       serverNow: asStr(data.serverNow),
       activities: Array.isArray(data.activities) ? data.activities.map(normalizeExhibitView) : [],
     };
+  }
+
+  async syncEvents(opts: { afterId?: number; limit?: number; kinds?: string[] } = {}): Promise<{
+    serverNow: string;
+    events: PlayHubEvent[];
+    nextAfterId: number;
+    hasMore: boolean;
+    unackedCount: number;
+  }> {
+    const kinds = (opts.kinds && opts.kinds.length > 0 ? opts.kinds : [ROOM_EXHIBIT_KIND])
+      .map((s) => s.trim()).filter(Boolean);
+    const q = new URLSearchParams();
+    if (typeof opts.afterId === 'number' && Number.isSafeInteger(opts.afterId) && opts.afterId >= 0) {
+      q.set('after_id', String(opts.afterId));
+    }
+    if (typeof opts.limit === 'number' && Number.isFinite(opts.limit)) {
+      q.set('limit', String(Math.max(1, Math.min(100, Math.floor(opts.limit)))));
+    }
+    if (kinds.length > 0) q.set('kinds', kinds.join(','));
+    const data = await this.request<{
+      serverNow?: string;
+      events?: unknown[];
+      nextAfterId?: number;
+      hasMore?: boolean;
+      unackedCount?: number;
+    }>('GET', `/v1/play/events?${q.toString()}`);
+    const events: PlayHubEvent[] = Array.isArray(data.events)
+      ? data.events.map((raw) => {
+          const e = asObj(raw);
+          return {
+            id: asNum(e.id, 0),
+            activityId: asStr(e.activityId),
+            activityRev: asNum(e.activityRev, 1),
+            eventType: asStr(e.eventType),
+            kind: asStr(e.kind),
+            code: asStr(e.code),
+            activityStatus: asStr(e.activityStatus),
+            currentRev: asNum(e.currentRev, 1),
+            payload: asObj(e.payload),
+            createdAt: asStr(e.createdAt),
+          };
+        })
+      : [];
+    return {
+      serverNow: asStr(data.serverNow),
+      events,
+      nextAfterId: asNum(data.nextAfterId, opts.afterId ?? 0),
+      hasMore: data.hasMore === true,
+      unackedCount: asNum(data.unackedCount, 0),
+    };
+  }
+
+  async ackEvents(input: { eventIds?: number[]; upToId?: number; kinds?: string[] }): Promise<{ ackedCount: number }> {
+    const eventIds = Array.isArray(input.eventIds)
+      ? [...new Set(input.eventIds.filter((n) => Number.isSafeInteger(n) && n > 0))]
+      : [];
+    if (eventIds.length > 0) {
+      const out = await this.request<{ ackedCount?: number }>('POST', '/v1/play/events/ack', {
+        body: { eventIds },
+      });
+      return { ackedCount: asNum(out.ackedCount, 0) };
+    }
+    if (input.upToId !== undefined) {
+      const kinds = Array.isArray(input.kinds) ? input.kinds.map((s) => s.trim()).filter(Boolean) : [];
+      if (kinds.length === 0) {
+        throw new PlayExhibitHubError('ACK_KINDS_REQUIRED', PLAY_EXHIBIT_ERROR_ZH.ACK_KINDS_REQUIRED, 400);
+      }
+      if (!Number.isSafeInteger(input.upToId) || input.upToId <= 0) {
+        throw new PlayExhibitHubError('VALIDATION_ERROR', 'upToId 必须为正整数。', 400);
+      }
+      const out = await this.request<{ ackedCount?: number }>('POST', '/v1/play/events/ack', {
+        body: { upToId: input.upToId, kinds },
+      });
+      return { ackedCount: asNum(out.ackedCount, 0) };
+    }
+    return { ackedCount: 0 };
   }
 
   async getExhibit(idOrCode: string): Promise<PlayExhibitView> {
@@ -719,8 +824,8 @@ export class PlayExhibitHubClient {
     if (typeof input.consent !== 'boolean') {
       throw new PlayExhibitHubError('VALIDATION_ERROR', 'consent 必须为布尔值。', 400);
     }
-    if (!Number.isInteger(input.expectedPreviewRev)) {
-      throw new PlayExhibitHubError('VALIDATION_ERROR', 'consent_display 必须显式传入整数 expectedPreviewRev。', 400);
+    if (!Number.isInteger(input.expectedPreviewRev) || input.expectedPreviewRev < 1) {
+      throw new PlayExhibitHubError('VALIDATION_ERROR', 'consent_display 必须显式传入正整数 expectedPreviewRev。', 400);
     }
     return this.runAction(id, rev, 'consent_display', {
       consent: input.consent,

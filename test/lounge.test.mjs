@@ -515,7 +515,7 @@ test('三个实例走面板与八工具。原房两人继续，第三位只开�
   await a.world.tick();
   const c = await open('c');
   assert.ok(!existsSync(loungeDir));
-  assert.equal(c.world.tools().length, 8);
+  assert.equal(c.world.tools().length, 9);
   assert.deepEqual(c.world.webUi('zh').panels.map(p => p.id), ['main']);
   assert.deepEqual((await a.invoke('snapshot')).snapshot.pets.map(s => s.petId).sort(), ['a', 'b']);
   await a.invoke('humanSay', '仅双人房旧记录', 'all');

@@ -206,7 +206,7 @@ async function runTransferToApplied(a, b, hubDir, id, args = {}) {
 
 test('真实世界两阶段：预占空 ID 不建单；双端肯定回执后建单发 out→in→escrow_release；ACK 成对合并、零 SSE/互醒', async () => {
   await withPair(async ({ a, b, hubDir, server }) => {
-    assert.equal(a.world.tools().length, 8, '顶层 8 工具');
+    assert.equal(a.world.tools().length, 9, '顶层 9 工具');
     const hh = a.world.tools().find((t) => t.name === 'duo_household');
     assert.deepEqual(hh.parameters.properties.action.enum, ['add_pantry', 'cook_meal', 'deposit_savings', 'toggle_chore', 'leave_fridge_note', 'set_home_city', 'join_work', 'share_meal', 'care_sick', 'gift_roommate', 'help_farm', 'help_pet', 'coop_status']);
     a.events.length = 0; b.events.length = 0; a.deferred.length = 0; b.deferred.length = 0;

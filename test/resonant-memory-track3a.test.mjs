@@ -756,8 +756,8 @@ test('轨道三 A-6b（P2-3）：环缓冲满 500 条淘汰旧共振键后软失
   }
 });
 
-test('轨道三 A-7：旧版 v0.3.0 数据库零侵入增量迁移 + Cloud 模式 404/405 优雅降级 + 维持 8 顶层工具', async () => {
-  assert.equal(DUO_DESCRIBE.tools.length, 8, '硬红线：维持 8 个顶层工具');
+test('轨道三 A-7：旧版 v0.3.0 数据库零侵入增量迁移 + Cloud 模式 404/405 优雅降级 + 维持 9 顶层工具', async () => {
+  assert.equal(DUO_DESCRIBE.tools.length, 9, '硬红线：维持 9 个顶层工具（含 duo_exhibit）');
 
   // 1. 模拟 v0.3.0 旧表结构 + 历史记录，验证零侵入迁移后默认 T2_RESONANT
   const sb = makeSandbox();
